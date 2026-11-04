@@ -21,8 +21,10 @@ import tempfile
 import numpy as np
 
 # Ensure clean isolated test db
-os.environ["DATABASE_PATH"] = os.path.join(tempfile.mkdtemp(), "eval_baseline.db")
-os.environ["VF_OFFLINE"] = "1"
+if __name__ == "__main__":
+    os.environ["DATABASE_PATH"] = os.path.join(tempfile.mkdtemp(), "eval_baseline.db")
+    os.environ["VF_OFFLINE"] = "1"
+
 
 sys.path.insert(0, os.path.dirname(__file__))
 

@@ -665,7 +665,8 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
             history_turns = session.history[:-1]
             recent_user = [m["content"] for m in session.history if m["role"] == "user"][-2:]
             retrieval_query = " ".join(recent_user) or heard
-            kb_context = kb.context_block(agent_id, retrieval_query)
+            import rag
+            kb_context = rag.rag_context_block(agent_id, retrieval_query, channel="webcall", language=session.language)
         prompt = session.prompt
         if session.assistant and (p := tools_ctx.get("_pending")):
             # Still waiting for a yes, and this wasn't one: it may be a fix
