@@ -383,7 +383,8 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
     # answered by that agent, with the goal the owner gave it.
     brief = db.conversation_brief(sender)
     agent = (db.get_agent(brief["agent_id"]) if brief["agent_id"] else None) or db.get_agent() or {}
-    kb_context = kb.context_block(agent.get("id"), incoming)
+    import rag
+    kb_context = rag.rag_context_block(agent.get("id"), incoming, channel="whatsapp", language=agent.get("language", "Hindi"))
     answer = await brain.reply(
         sender, incoming, customer=name, kb_context=kb_context,
         prompt=brain.system_prompt(name, agent, brief["goal"]),
