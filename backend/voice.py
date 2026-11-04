@@ -127,6 +127,7 @@ DEFAULT_LANGUAGE = os.getenv("VOICE_LANGUAGE", "hi")
 
 # Our dashboard language labels -> locale.
 LANGUAGE_CODES = {
+    "hi": "hi", "en": "en", "mr": "mr", "ta": "ta", "te": "te",
     "Hindi": "hi", "Hinglish": "hi", "English": "en",
     "Marathi": "mr", "Tamil": "ta", "Telugu": "te",
 }
@@ -457,6 +458,22 @@ async def _clone_speak(text: str, vid: str, locale: str) -> bytes:
         return base
 
 
+# In-memory audio cache for synthesized common phrases (greetings, fillers, confirmations).
+# Key: (clean_text, voice_id, rate, pitch) -> bytes
+_PHRASE_CACHE: dict[tuple[str, str, str, str], bytes] = {}
+_MAX_PHRASE_CACHE = 128
+
+
+def clear_phrase_cache() -> None:
+    """Clear phrase cache between benchmark runs or tests."""
+    global _PHRASE_CACHE
+    _PHRASE_CACHE.clear()
+
+
+def phrase_cache_size() -> int:
+    return len(_PHRASE_CACHE)
+
+
 async def _edge_speak(text: str, vid: str, locale: str) -> bytes:
     import edge_tts
 
@@ -467,30 +484,44 @@ async def _edge_speak(text: str, vid: str, locale: str) -> bytes:
         vid = by_language[locale]
 
     t = tuning()
-    fallback = by_language.get(locale)
+    alt_map = EDGE_BY_LANGUAGE if gender(vid) == "male" else EDGE_MALE_BY_LANGUAGE
+    fallback = alt_map.get(locale)
 
-    # Edge hands back an empty stream now and then — no error, just no audio.
-    # Mid-call that is a turn the caller never hears an answer to, which reads
-    # as "the agent randomly stops replying". Retry, then try the language's
-    # standard voice before giving up on the turn.
+    cache_key = (text.strip(), vid, t["rate"], t["pitch"])
+    if cache_key in _PHRASE_CACHE:
+        log.debug("Edge TTS cache hit for phrase: %s", text[:30])
+        return _PHRASE_CACHE[cache_key]
+
+    # Edge hands back an empty stream or stalls now and then — no error, just no audio.
+    # Apply a length-scaled hard timeout per attempt so an edge spike doesn't stall the call for 13-20s.
     attempts = [vid, vid] + ([fallback] if fallback and fallback != vid else [])
+    base_timeout = float(os.getenv("EDGE_TTS_TIMEOUT", "0.0"))
+    chunk_timeout = base_timeout if base_timeout > 0 else max(3.0, 1.5 + len(text) * 0.03)
     last = ""
     for attempt, voice_id_ in enumerate(attempts, 1):
-        audio = bytearray()
-        try:
+        async def _fetch():
+            audio_buf = bytearray()
             async for chunk in edge_tts.Communicate(
                 text, voice_id_, rate=t["rate"], pitch=t["pitch"]
             ).stream():
                 if chunk["type"] == "audio":
-                    audio += chunk["data"]
+                    audio_buf += chunk["data"]
+            return bytes(audio_buf)
+
+        try:
+            audio_res = await asyncio.wait_for(_fetch(), timeout=chunk_timeout)
+            if audio_res:
+                if attempt > 1:
+                    log.info("Edge TTS needed %s attempts (voice %s)", attempt, voice_id_)
+                if len(text) <= 180:
+                    if len(_PHRASE_CACHE) >= _MAX_PHRASE_CACHE:
+                        _PHRASE_CACHE.pop(next(iter(_PHRASE_CACHE)))
+                    _PHRASE_CACHE[cache_key] = audio_res
+                return audio_res
+            last = f"empty stream from {voice_id_}"
         except Exception as e:  # noqa: BLE001 - any failure is worth one more try
             last = f"{type(e).__name__}: {e}"
             continue
-        if audio:
-            if attempt > 1:
-                log.info("Edge TTS needed %s attempts (voice %s)", attempt, voice_id_)
-            return bytes(audio)
-        last = f"empty stream from {voice_id_}"
 
     if "Cannot connect to host" in last or "ClientConnector" in last or "getaddrinfo failed" in last:
         raise RuntimeError(f"Edge TTS failed (no internet / speech.platform.bing.com unreachable): {last}")

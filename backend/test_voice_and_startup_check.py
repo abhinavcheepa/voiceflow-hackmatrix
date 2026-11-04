@@ -88,6 +88,36 @@ async def test_edge_tts_failure_provides_clear_error_message(monkeypatch):
         assert "no internet" in str(exc_info.value) or "unreachable" in str(exc_info.value)
 
 
+@pytest.mark.anyio
+async def test_edge_tts_attempts_fallback_voice_on_primary_failure(monkeypatch):
+    """When primary voice fails, _edge_speak attempts fallback voice before giving up."""
+    calls = []
+
+    class MockComm:
+        def __init__(self, text, voice_id, rate="+0%", pitch="+0Hz"):
+            self.voice_id = voice_id
+            calls.append(voice_id)
+
+        async def stream(self):
+            if len(calls) < 3:
+                # Primary voice fails on attempt 1 & 2
+                raise RuntimeError("Primary voice error")
+            # Fallback voice succeeds on attempt 3
+            yield {"type": "audio", "data": b"fallback_audio_bytes"}
+
+    monkeypatch.setattr("edge_tts.Communicate", MockComm)
+    voice.clear_phrase_cache()
+    # Call _edge_speak with primary hi-IN-SwaraNeural and locale hi
+    res = await voice._edge_speak("Namaste", "hi-IN-SwaraNeural", "hi")
+    assert res == b"fallback_audio_bytes"
+    assert len(calls) == 3
+    # First two attempts use primary voice; third attempt uses fallback alternate voice
+    assert calls[0] == "hi-IN-SwaraNeural"
+    assert calls[1] == "hi-IN-SwaraNeural"
+    assert calls[2] == voice.EDGE_MALE_BY_LANGUAGE["hi"]
+
+
+
 
 def test_mask_error_masks_sensitive_tokens():
     """mask_error prevents API keys and bearer tokens from leaking into logs or errors."""

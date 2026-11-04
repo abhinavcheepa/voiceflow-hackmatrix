@@ -153,10 +153,12 @@ export default function WebCall() {
   const playStartedAt = useRef(0);
   const echoPeak = useRef(0);
   const bargeMs = useRef(0);
+  const audioQueue = useRef([]);
 
   const cleanup = useCallback(() => {
     cancelAnimationFrame(raf.current);
     clearInterval(pingTimer.current);
+    audioQueue.current = [];
     // Discard, don't send — hanging up must not fire one last turn.
     dropNext.current = true;
     recorder.current?.state === "recording" && recorder.current.stop();
@@ -212,6 +214,7 @@ export default function WebCall() {
 
   /** Stop whatever the agent is currently saying. */
   const stopPlayback = useCallback(() => {
+    audioQueue.current = [];
     const p = player.current;
     player.current = null;
     if (!p) return;
@@ -439,50 +442,61 @@ export default function WebCall() {
 
     socket.onmessage = (e) => {
       if (e.data instanceof ArrayBuffer) {
-        // Replacing player.current only drops the reference — the old clip
-        // keeps playing, which is how two replies ended up talking over each
-        // other. Stop it properly first.
-        stopPlayback();
+        audioQueue.current.push(e.data);
+        if (player.current) {
+          // A sentence chunk is currently playing: enqueue so it plays seamlessly next
+          return;
+        }
 
-        agentSpeaking.current = true;
-        setStatus("speaking");
-
-        // Throw away whatever the mic caught, don't send it. Plain stop() runs
-        // onstop, which ships the blob — that buffer is the tail of the agent's
-        // own previous sentence, and sending it is how it "heard" itself.
-        discardTurn();
-
-        const url = URL.createObjectURL(new Blob([e.data], { type: "audio/mpeg" }));
-        const audio = new Audio(url);
-        player.current = audio;
-        playStartedAt.current = performance.now();
-        echoPeak.current = 0;
-        bargeMs.current = 0;
-
-        const finished = () => {
-          URL.revokeObjectURL(url);
-          if (player.current !== audio) return; // superseded by a newer clip
-          player.current = null;
-          agentSpeaking.current = false;
-          turnInFlight.current = false;
-          resetTurnDetection();
-          if (ws.current?.readyState === WebSocket.OPEN) {
-            setStatus("listening");
-            startRecorder();
+        const playNext = () => {
+          if (audioQueue.current.length === 0) {
+            player.current = null;
+            agentSpeaking.current = false;
+            turnInFlight.current = false;
+            resetTurnDetection();
+            if (ws.current?.readyState === WebSocket.OPEN) {
+              setStatus("listening");
+              startRecorder();
+            }
+            return;
           }
+
+          agentSpeaking.current = true;
+          setStatus("speaking");
+          discardTurn();
+
+          const chunkData = audioQueue.current.shift();
+          const url = URL.createObjectURL(new Blob([chunkData], { type: "audio/mpeg" }));
+          const audio = new Audio(url);
+          player.current = audio;
+          playStartedAt.current = performance.now();
+          echoPeak.current = 0;
+          bargeMs.current = 0;
+
+          const finished = () => {
+            URL.revokeObjectURL(url);
+            if (player.current !== audio) return; // superseded or barged
+            playNext();
+          };
+          audio.onended = finished;
+          audio.onerror = finished;
+          audio.play().catch(finished);
         };
-        audio.onended = finished;
-        audio.onerror = finished;
-        audio.play().catch(finished);
+
+        playNext();
         return;
       }
 
       const msg = JSON.parse(e.data);
       if (msg.type === "pong") return; // ignore pong
       if (msg.type === "connected") setCallId(msg.callId);
-      else if (msg.type === "caller") setTurns((t) => [...t, { who: "caller", ...msg }]);
-      else if (msg.type === "agent") setTurns((t) => [...t, { who: "agent", ...msg }]);
-      else if (msg.type === "handoff")
+      else if (msg.type === "caller") {
+        setError(null);
+        setTurns((t) => [...t, { who: "caller", ...msg }]);
+      } else if (msg.type === "agent") {
+        setError(null);
+        setTurns((t) => [...t, { who: "agent", ...msg }]);
+      } else if (msg.type === "handoff")
         setTurns((t) => [...t, { who: "event", text: `Transferred to ${msg.agent}` }]);
       else if (msg.type === "thinking") setStatus("thinking");
       else if (msg.type === "idle") {
@@ -492,6 +506,7 @@ export default function WebCall() {
         setStatus("listening");
       } else if (msg.type === "warning" || msg.type === "error") {
         setError(msg.text);
+        setTimeout(() => setError((curr) => (curr === msg.text ? null : curr)), 5000);
         // A failed turn sends no audio, so nothing else would hand the mic
         // back — without this the call sits on "Thinking…" forever.
         turnInFlight.current = false;
