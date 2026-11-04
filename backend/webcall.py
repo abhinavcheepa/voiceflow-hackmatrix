@@ -141,6 +141,30 @@ FALLBACK = {
 }
 
 
+def get_fallback_text(language: str | None, heard: str = "") -> str:
+    """Return language- and script-appropriate fallback message on LLM/system errors."""
+    is_dev = brain.is_devanagari(heard) or brain.is_devanagari(language or "")
+    if is_dev:
+        return "अभी थोड़ी परेशानी है, कृपया थोड़ी देर में दोबारा कोशिश करें।"
+    lang = (language or "").strip().lower()
+    if lang in ("english", "en"):
+        return "Sorry, we are experiencing technical difficulties. Please try again shortly."
+    return LLM_FALLBACK_TEXT
+
+
+def get_refusal_text(language: str | None, heard: str = "") -> str:
+    """Return language- and script-appropriate safe refusal text for missing business facts."""
+    lang = (language or "Hinglish").strip().lower()
+    is_dev = brain.is_devanagari(heard) or brain.is_devanagari(language or "")
+    if is_dev or lang in ("hindi", "hi"):
+        if is_dev:
+            return "माफ़ कीजिए, यह जानकारी मेरे पास अभी उपलब्ध नहीं है। मैं मालिक से पुष्टि करके आपको बताऊंगा।"
+        return "Maaf kijiye, ye jaankari mere paas abhi uplabdh nahi hai. Main owner se confirm karke aapko bataunga."
+    elif lang in ("english", "en"):
+        return "I apologize, I do not have this information right now. I will confirm with the owner and update you."
+    return "Maaf kijiye, ye jaankari mere paas abhi uplabdh nahi hai. Main owner se confirm karke aapko bataunga."
+
+
 def mask_error(err: Any) -> str:
     """Mask sensitive tokens (API keys, bearer auth) in error messages."""
     s = str(err)
@@ -160,6 +184,8 @@ class Session:
         self.log: list[tuple[float, str, str]] = []
         self.started = time.time()
         self.turns = 0
+        self.active_turn_task: asyncio.Task | None = None
+        self._interrupted_turn: bool = False
         # Whichever agent is selected supplies the persona; falls back to the
         # module defaults if the table is somehow empty.
         self.agent = db.get_agent(agent_id) or {}
@@ -178,6 +204,7 @@ class Session:
         self.vocab = stt_vocab(self.agent, with_contacts=assistant)
         self.tools_ctx = {"channel": "assistant", "owner": True, "agent_id": self.agent.get("id"),
                           "_turn": 0} if assistant else None
+        self._interrupted_turn = False
 
         # The voice is fixed for the whole call, on purpose. `language` follows
         # whatever the caller last spoke, and TTS used to follow it too — so a
@@ -238,7 +265,12 @@ class Session:
 
     def interrupted(self) -> None:
         """The caller talked over the agent's last line. Tell the model, so it
-        doesn't assume they heard the rest of it."""
+        doesn't assume they heard the rest of it. Cancels in-flight LLM stream
+        and TTS synthesis tasks immediately."""
+        self._interrupted_turn = True
+        if self.active_turn_task and not self.active_turn_task.done():
+            log.info("Cancelling active turn task for session %s on barge-in", self.id)
+            self.active_turn_task.cancel()
         for m in reversed(self.history):
             if m["role"] == "assistant":
                 if not m["content"].endswith(INTERRUPTED):
@@ -475,6 +507,51 @@ async def speak(ws, session: Session, text: str, stt_ms: int = 0) -> None:
     log.info("TURN: stt_ms=%d prompt_tokens=%d llm_status=%s tts_ms=%d", stt_ms, prompt_toks, llm_stat, tts_ms)
 
 
+async def speak_stream(ws, session: Session, sentence_gen, stt_ms: int = 0) -> str:
+    """Stream sentence chunks to TTS as they arrive from LLM, and send audio chunks to WS.
+    Preserves barge-in: aborts remaining TTS if session is interrupted.
+    """
+    chunks = []
+    chunk_idx = 0
+    t0 = time.perf_counter()
+    first_audio_sent = False
+    session._interrupted_turn = False
+
+    async for sentence in sentence_gen:
+        if getattr(session, "_interrupted_turn", False):
+            log.info("Session %s interrupted during speech streaming; aborting remaining chunks.", session.id)
+            break
+
+        sentence = brain.sanitize_output(sentence, is_owner=session.assistant)
+        if not sentence.strip():
+            continue
+
+        chunks.append(sentence)
+        chunk_idx += 1
+
+        try:
+            audio_bytes = await voice.synthesize(sentence, session.voice_language)
+            session.recorder.add("agent", audio_bytes, voice.OUTPUT_EXT)
+
+            if getattr(session, "_interrupted_turn", False):
+                log.info("Session %s interrupted after chunk %d synthesis; dropping audio chunk.", session.id, chunk_idx)
+                break
+
+            await ws.send_bytes(audio_bytes)
+
+            if not first_audio_sent:
+                first_audio_sent = True
+                ttfa_ms = int((time.perf_counter() - t0) * 1000) + stt_ms
+                log.info("TURN STREAMED TTFA: %d ms (chunk 1) on %s", ttfa_ms, session.id)
+        except Exception as e:
+            log.warning("TTS chunk %d failed on %s: %s", chunk_idx, session.id, mask_error(e))
+
+    full_text = " ".join(chunks).strip()
+    session.add("assistant", full_text)
+    await ws.send_json({"type": "agent", "text": full_text, "agent": session.agent.get("name")})
+    return full_text
+
+
 async def handle_turn(ws, session: Session, audio: bytes) -> None:
     """One caller turn, start to finish."""
     if len(audio) < MIN_AUDIO_BYTES:
@@ -485,7 +562,13 @@ async def handle_turn(ws, session: Session, audio: bytes) -> None:
 
     t_stt_0 = time.perf_counter()
     try:
-        stt_lang = brain.to_iso_lang(session.language)
+        # Decouple STT language from dynamic turn-level text detection.
+        # Force an STT language ONLY for agents flagged strict single-language
+        # (e.g. strict_language: True). Otherwise use None (auto-detect) plus the
+        # Hinglish vocab prompt hint to prevent language lockouts.
+        cfg_lang = (session.agent or {}).get("language")
+        is_strict = bool((session.agent or {}).get("strict_language") or (session.agent or {}).get("strict_single_language"))
+        stt_lang = brain.to_iso_lang(cfg_lang) if (is_strict and cfg_lang) else None
         brain.last_stt_status = "rejected"
         heard = await brain.transcribe(
             audio,
@@ -536,7 +619,12 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
     if not heard:
         return
     session.turns += 1
-    session.language = brain.detect_language(heard)
+    # Only update session.language from caller speech if it is substantial (>=3 words),
+    # ignoring short fragments, misdetections, or background noise.
+    if len(heard.strip().split()) >= 3:
+        detected = brain.detect_language(heard)
+        if detected:
+            session.language = detected
     session.add("user", heard)
     await ws.send_json({"type": "caller", "text": heard, "language": session.language})
 
@@ -566,6 +654,8 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
                 tools_ctx.pop("_pending", None)  # cancelled; the model just acknowledges or applies edit
     else:
         tools_ctx = {"channel": "call", "agent_id": agent_id, "squad": session.squad()}
+
+    session.active_turn_task = asyncio.current_task()
     try:
         # Context trimming: owner assistant gets capped history and no KB dump
         if session.assistant:
@@ -585,18 +675,31 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
         if session.assistant and (hints := tools.contact_hints(heard)):
             prompt += "\nCONTACTS the owner may mean (saved): " + ", ".join(
                 f"{name} = {phone[-10:-5]} {phone[-5:]}" for name, phone in hints)
+        if not session.assistant:
+            sentence_gen = brain.reply_stream("", heard, history=history_turns,
+                                               prompt=prompt, kb_context=kb_context,
+                                               tools_ctx=tools_ctx, agent_id=agent_id)
+            await speak_stream(ws, session, sentence_gen, stt_ms=stt_ms)
+            return
+
         answer = await brain.reply("", heard, history=history_turns,
                                    prompt=prompt, kb_context=kb_context,
                                    tools_ctx=tools_ctx, agent_id=agent_id)
+    except asyncio.CancelledError:
+        log.info("respond() turn task cancelled (barge-in) on %s", session.id)
+        raise
     except Exception as e:  # noqa: BLE001
         # Free LLM endpoints rate-limit under load. Say something rather than
         # leaving the caller in silence — the call stays up either way.
         masked_err = mask_error(e)
         log.warning("LLM failed on %s: %s", session.id, masked_err)
-        await ws.send_json({"type": "error", "text": "Abhi thodi takleef hai, thodi der mein try karein."})
-        fallback_msg = os.getenv("WEBCALL_FALLBACK") or LLM_FALLBACK_TEXT
+        fallback_msg = os.getenv("WEBCALL_FALLBACK") or get_fallback_text(session.language, heard)
+        await ws.send_json({"type": "error", "text": fallback_msg})
         await speak(ws, session, fallback_msg, stt_ms=stt_ms)
         return
+    finally:
+        if session.active_turn_task == asyncio.current_task():
+            session.active_turn_task = None
 
     # An outward action parked this turn: speak its exact question, whatever
     # the model wrote — it has claimed "sent" over a NOT SENT YET before.

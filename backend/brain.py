@@ -463,7 +463,9 @@ ALLOWED_STT_LANGUAGES = {"hi", "en", "ur", "hindi", "english", "urdu"}
 
 
 def to_iso_lang(lang: str | None) -> str | None:
-    """Normalize language names ('English', 'Hindi', 'hi', etc.) to 2-letter ISO codes."""
+    """Normalize language names ('English', 'Hindi', 'hi', etc.) to 2-letter ISO codes.
+    Returns None for unknown or unmapped languages so STT runs in auto mode.
+    """
     if not lang:
         return None
     l = str(lang).strip().lower()
@@ -479,7 +481,7 @@ def to_iso_lang(lang: str | None) -> str | None:
         "kn": "kn", "kannada": "kn",
         "ml": "ml", "malayalam": "ml",
     }
-    return mapping.get(l, l[:2] if len(l) >= 2 else None)
+    return mapping.get(l)
 
 
 def _effective_fallback_lang(fallback_language: str | None = None) -> str:
@@ -1243,12 +1245,141 @@ async def reply(phone: str, message: str, history: list[dict] | None = None,
     raise RuntimeError("model kept calling tools without answering")
 
 
+_DEFAULT_REPLY_FN = reply
+
+
+async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False):
+    """Stream sentence chunks from the primary or fallback LLM provider.
+    Yields clean sentence chunks suitable for sentence-chunked TTS.
+    """
+    providers = chat_providers()
+    last = "no chat provider configured"
+    gender = agent_gender()
+
+    for i, p in enumerate(providers):
+        if not p["key"]:
+            continue
+        url = f"{p['base']}/chat/completions"
+        headers = {"Authorization": f"Bearer {p['key']}", "Content-Type": "application/json"}
+        body = _chat_body(p, messages, with_tools=False, is_owner=is_owner)
+        body["stream"] = True
+
+        try:
+            async with http().stream("POST", url, headers=headers, json=body, timeout=45) as response:
+                if response.status_code != 200:
+                    err_body = await response.aread()
+                    log.warning("Stream failed on %s (HTTP %d): %s", p["model"], response.status_code, err_body[:100])
+                    continue
+
+                buffer = ""
+                chunk_count = 0
+                abbrev_re = re.compile(r"\b(?:rs|dr|prof|mr|mrs|ms|vs|approx|min|sec|st|e\.g|i\.e)$|\d$", re.I)
+
+                async for line in response.aiter_lines():
+                    if not line.startswith("data: "):
+                        continue
+                    data_str = line[6:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        parsed = json.loads(data_str)
+                        delta = parsed["choices"][0].get("delta", {}).get("content", "")
+                        if not delta:
+                            continue
+                        buffer += delta
+
+                        # First chunk clause boundary optimization:
+                        # If first chunk has accumulated >= 20 chars and hits a clause boundary (, ; —),
+                        # emit it immediately to jumpstart TTS. Never split on decimals or abbreviations (Rs., Dr.)
+                        if chunk_count == 0 and len(buffer) >= 20:
+                            m_clause = re.search(r"[,;—]\s+", buffer)
+                            if m_clause and m_clause.start() >= 20:
+                                prefix = buffer[:m_clause.start()].strip()
+                                if not abbrev_re.search(prefix):
+                                    s_clean = sanitize_output(fix_gender(prefix, gender), is_owner=is_owner)
+                                    if s_clean and len(s_clean.split()) >= 2:
+                                        chunk_count += 1
+                                        buffer = buffer[m_clause.end():]
+                                        yield s_clean
+
+                        # Standard sentence boundary detection: . ? ! । \n
+                        m_sent = re.search(r"[.?!।\n]\s*", buffer)
+                        if m_sent and m_sent.start() > 0:
+                            prefix = buffer[:m_sent.start()].strip()
+                            if not abbrev_re.search(prefix):
+                                s_clean = sanitize_output(fix_gender(prefix, gender), is_owner=is_owner)
+                                if s_clean and len(s_clean.split()) >= 2:
+                                    chunk_count += 1
+                                    buffer = buffer[m_sent.end():]
+                                    yield s_clean
+                    except Exception:
+                        pass
+
+                remaining = buffer.strip()
+                if remaining:
+                    rem_clean = sanitize_output(fix_gender(remaining, gender), is_owner=is_owner)
+                    if rem_clean:
+                        yield rem_clean
+                return
+        except Exception as e:
+            last = f"{p['model']}: {type(e).__name__}: {e}"
+            log.warning("Stream provider %s failed: %s", p["model"], last)
+
+    # Fallback to non-streaming reply if streaming failed
+    text = await _chat_once(messages, with_tools=False, is_owner=is_owner)
+    content = sanitize_output(fix_gender((text.get("content") or "").strip(), gender), is_owner=is_owner)
+    if content:
+        yield content
+
+
+async def reply_stream(phone: str, message: str, history: list[dict] | None = None,
+                       prompt: str | None = None, customer: str | None = None,
+                       kb_context: str = "", tools_ctx: dict | None = None,
+                       agent_id: int | None = None):
+    """Async generator streaming sentence chunks for low-latency voice turns."""
+    # If brain.reply is monkeypatched (e.g. in test suites), respect it
+    if reply != _DEFAULT_REPLY_FN:
+        ans = await reply(phone, message, history=history, prompt=prompt, customer=customer,
+                          kb_context=kb_context, tools_ctx=tools_ctx, agent_id=agent_id)
+        if ans:
+            yield ans
+        return
+
+    gender = agent_gender()
+    system = f"{prompt or system_prompt(customer)}\n\n{gender_rule(gender)}"
+    if kb_context:
+        system = f"{system}\n\n{kb_context}"
+
+    try:
+        import adaptive
+        learned = adaptive.learned_context_block(agent_id, message)
+        if learned:
+            system = f"{system}\n\n{learned}"
+    except Exception:
+        pass
+
+    messages = [
+        {"role": "system", "content": system},
+        *(db.get_history(phone) if history is None else history),
+        {"role": "user", "content": message},
+    ]
+
+    is_owner = bool((tools_ctx or {}).get("owner"))
+    async for sentence in _stream_chat_sentences(messages, is_owner=is_owner):
+        yield sentence
+
+
 # Script detection by Unicode block — good enough to label a conversation on the
 # dashboard. It never affects the reply: the LLM mirrors the customer's language
 # from the prompt, so a mislabel costs a wrong chip, nothing more.
 # ponytail: heuristic; swap for a real detector (fastText/lingua) if it drifts.
 TAMIL = (0x0B80, 0x0BFF)
 DEVANAGARI = (0x0900, 0x097F)
+
+
+def is_devanagari(text: str) -> bool:
+    """Return True if text contains any Devanagari Unicode characters."""
+    return _in_block(text or "", DEVANAGARI)
 
 # Devanagari is shared by Hindi and Marathi, so Marathi needs its own markers.
 # Each of these is Marathi-only — the Hindi equivalent is a different word

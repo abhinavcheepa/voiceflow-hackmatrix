@@ -145,3 +145,125 @@ async def test_voice_logging_actual_voice_used(caplog):
     logs = [rec.message for rec in caplog.records if "Reply synthesized using Edge voice" in rec.message]
     assert len(logs) >= 1
     assert "hi-IN-SwaraNeural" in logs[0]
+
+
+def test_to_iso_lang_guards():
+    """to_iso_lang returns None for unknown / unmapped strings, and 'hi' for Hinglish."""
+    assert brain.to_iso_lang("unknown") is None
+    assert brain.to_iso_lang("foobar") is None
+    assert brain.to_iso_lang("Hinglish") == "hi"
+    assert brain.to_iso_lang("hinglish") == "hi"
+    assert brain.to_iso_lang("Hindi") == "hi"
+    assert brain.to_iso_lang("English") == "en"
+    assert brain.to_iso_lang(None) is None
+    assert brain.to_iso_lang("") is None
+
+
+@pytest.mark.anyio
+async def test_hindi_audio_after_english_misdetection_still_sends_no_forced_en(monkeypatch):
+    """Hindi audio after an English misdetection still sends no forced 'en' to STT."""
+    import webcall
+
+    stt_calls = []
+
+    async def mock_transcribe(audio, filename, vocab="", language=None, fallback_language=None):
+        stt_calls.append({"language": language, "fallback_language": fallback_language})
+        brain.last_stt_status = "valid"
+        return "नमस्ते मुझे डॉक्टर से मिलना है"
+
+    monkeypatch.setattr(brain, "transcribe", mock_transcribe)
+
+    ws = MagicMock()
+    ws.send_json = AsyncMock()
+
+    # Create session with unconstrained / default agent
+    sess = webcall.Session()
+    sess.agent = {"id": 1, "name": "Front desk"}
+    sess.vocab = "VoiceFlow"
+
+    # Turn 1: Short acoustic hallucination ("here.") misdetected as English
+    sess.language = "English"  # simulate what happened in the bug
+
+    # Turn 2: Caller speaks Hindi
+    fake_audio = b"RIFF" + b"\x00" * 8000
+    mock_respond = AsyncMock()
+    monkeypatch.setattr(webcall, "respond", mock_respond)
+    with patch.object(sess.recorder, "add"):
+        await webcall.handle_turn(ws, sess, fake_audio)
+
+    # Verification: STT transcribe must NOT have been called with language="en"!
+    assert len(stt_calls) == 1
+    assert stt_calls[0]["language"] is None, f"Expected language=None (auto), got {stt_calls[0]['language']}"
+
+
+def test_language_refusal_and_fallback_texts():
+    """Refusal and fallback messages adapt to caller's language and script."""
+    import webcall
+
+    # 1. Hindi with Devanagari script query -> Devanagari Hindi text
+    hi_dev_fallback = webcall.get_fallback_text("Hindi", heard="नमस्ते मुझे डॉक्टर से मिलना है")
+    assert "परेशानी" in hi_dev_fallback
+    assert "कोशिश करें" in hi_dev_fallback
+
+    hi_dev_refusal = webcall.get_refusal_text("Hindi", heard="दांत का चार्ज क्या है?")
+    assert "माफ़ कीजिए" in hi_dev_refusal
+    assert "पुष्टि" in hi_dev_refusal
+
+    # 2. Hinglish (Latin script) -> Latin script Hinglish
+    hinglish_fallback = webcall.get_fallback_text("Hinglish", heard="Appointment chahiye tha")
+    assert "takleef" in hinglish_fallback or "try karein" in hinglish_fallback
+
+    hinglish_refusal = webcall.get_refusal_text("Hinglish", heard="Kya discount chal raha hai")
+    assert "Maaf kijiye" in hinglish_refusal
+    assert "confirm" in hinglish_refusal
+
+    # 3. English query -> English text
+    en_fallback = webcall.get_fallback_text("English", heard="Hello, can I speak to the doctor?")
+    assert "difficulties" in en_fallback or "try again" in en_fallback
+
+    en_refusal = webcall.get_refusal_text("English", heard="What is the discount rate?")
+    assert "apologize" in en_refusal
+    assert "confirm" in en_refusal
+
+
+@pytest.mark.anyio
+async def test_strict_single_language_agent_forces_stt_lang(monkeypatch):
+    """Only agents explicitly flagged strict single-language force STT language; normal agents auto-detect."""
+    import webcall
+
+    stt_calls = []
+
+    async def mock_transcribe(audio, filename, vocab="", language=None, fallback_language=None):
+        stt_calls.append({"language": language})
+        brain.last_stt_status = "valid"
+        return "Doctor appointment"
+
+    monkeypatch.setattr(brain, "transcribe", mock_transcribe)
+
+    ws = MagicMock()
+    ws.send_json = AsyncMock()
+    fake_audio = b"RIFF" + b"\x00" * 4000
+    monkeypatch.setattr(webcall, "respond", AsyncMock())
+
+    # Case A: Default agent without strict_language -> STT language is None (auto-detect)
+    sess_auto = webcall.Session()
+    sess_auto.agent = {"id": 1, "name": "General Agent", "language": "Hindi"}
+    with patch.object(sess_auto.recorder, "add"):
+        await webcall.handle_turn(ws, sess_auto, fake_audio)
+    assert stt_calls[-1]["language"] is None, "Non-strict agent must NOT force STT language"
+
+    # Case B: Agent flagged strict_language=True -> STT language is forced ("hi")
+    sess_strict = webcall.Session()
+    sess_strict.agent = {"id": 2, "name": "Strict Hindi Agent", "language": "Hindi", "strict_language": True}
+    with patch.object(sess_strict.recorder, "add"):
+        await webcall.handle_turn(ws, sess_strict, fake_audio)
+    assert stt_calls[-1]["language"] == "hi", "Strict language agent MUST force 2-letter ISO STT language"
+
+    # Case C: Agent flagged strict_single_language=True with English -> STT language is forced ("en")
+    sess_strict_en = webcall.Session()
+    sess_strict_en.agent = {"id": 3, "name": "Strict English Agent", "language": "English", "strict_single_language": True}
+    with patch.object(sess_strict_en.recorder, "add"):
+        await webcall.handle_turn(ws, sess_strict_en, fake_audio)
+    assert stt_calls[-1]["language"] == "en", "Strict English agent MUST force 'en'"
+
+
