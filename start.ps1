@@ -39,14 +39,18 @@ function Stop-Ours {
     
     # 2. Kill by process command lines
     try {
-        $procs = Get-CimInstance Win32_Process -Filter "Name='node.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue
+        $procs = Get-CimInstance Win32_Process -Filter "Name='node.exe' OR Name='python.exe' OR Name='cmd.exe'" -ErrorAction SilentlyContinue
         if ($procs) {
             foreach ($proc in $procs) {
                 $cmd = $proc.CommandLine
                 if ($cmd -like '*uvicorn*main:app*' -or 
                     $cmd -like '*vite*' -or 
                     $cmd -like '*wa-bridge*index.js*' -or 
-                    $cmd -like '*monitor_engine.py*') {
+                    $cmd -like '*monitor_engine.py*' -or
+                    $cmd -like '*run_backend.bat*' -or
+                    $cmd -like '*run_frontend.bat*' -or
+                    $cmd -like '*run_bridge.bat*' -or
+                    $cmd -like '*run_monitor.bat*') {
                     if ($proc.ProcessId -ne $PID) {
                         Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
                     }
@@ -96,8 +100,8 @@ $windowStyle = if ($Hidden) { 'Hidden' } else { 'Normal' }
 # TERMINAL 1: Backend (FastAPI, Uvicorn, Brain Routing, RAG, WebCall WebSocket)
 # ==============================================================================
 Write-Host "`n[1/4] Spawning Terminal 1: Backend (FastAPI :8000)..." -ForegroundColor Magenta
-$t1Script = "`$host.UI.RawUI.WindowTitle = 'VoiceFlow [1/4] - Backend API (:8000)'; Write-Host 'VoiceFlow Backend API starting on http://127.0.0.1:8000 (Swagger: /docs)...' -ForegroundColor Cyan; & '$python' -m uvicorn main:app --port 8000 --reload"
-Start-Process powershell.exe -ArgumentList '-NoExit', '-Command', $t1Script -WorkingDirectory "$root\backend" -WindowStyle $windowStyle
+$t1Bat = Join-Path $root 'backend\run_backend.bat'
+Start-Process cmd.exe -ArgumentList '/k', "`"$t1Bat`"" -WorkingDirectory "$root\backend" -WindowStyle $windowStyle
 
 # ==============================================================================
 # TERMINAL 2: Frontend (React 19, Vite, WebCall Audio UI, Model Hub)
@@ -107,8 +111,8 @@ if (-not (Test-Path (Join-Path $root 'node_modules'))) {
     Write-Host '  Installing frontend dependencies (first run only)...' -ForegroundColor Yellow
     & npm.cmd install --prefix $root | Out-Null
 }
-$t2Script = "`$host.UI.RawUI.WindowTitle = 'VoiceFlow [2/4] - Frontend Dashboard (:5174)'; Write-Host 'VoiceFlow Frontend starting on http://localhost:5174/app...' -ForegroundColor Green; npm run dev"
-Start-Process powershell.exe -ArgumentList '-NoExit', '-Command', $t2Script -WorkingDirectory $root -WindowStyle $windowStyle
+$t2Bat = Join-Path $root 'run_frontend.bat'
+Start-Process cmd.exe -ArgumentList '/k', "`"$t2Bat`"" -WorkingDirectory $root -WindowStyle $windowStyle
 
 # ==============================================================================
 # TERMINAL 3: WhatsApp Web Bridge (Node.js, WhatsApp-Web.js, QR Link :8100)
@@ -120,8 +124,8 @@ $bridgeToken = Get-EnvValue 'WA_BRIDGE_TOKEN'
 if (-not $NoBridge -and $provider -eq 'web') {
     Write-Host '[3/4] Spawning Terminal 3: WhatsApp Web Bridge (:8100)...' -ForegroundColor Magenta
     if (Test-Path (Join-Path $bridgeDir 'node_modules')) {
-        $t3Script = "`$host.UI.RawUI.WindowTitle = 'VoiceFlow [3/4] - WhatsApp Bridge (:8100)'; `$env:BRIDGE_TOKEN = '$bridgeToken'; Write-Host 'VoiceFlow WhatsApp Bridge starting on :8100...' -ForegroundColor Yellow; node index.js"
-        Start-Process powershell.exe -ArgumentList '-NoExit', '-Command', $t3Script -WorkingDirectory $bridgeDir -WindowStyle $windowStyle
+        $t3Bat = Join-Path $bridgeDir 'run_bridge.bat'
+        Start-Process cmd.exe -ArgumentList '/k', "`"$t3Bat`"" -WorkingDirectory $bridgeDir -WindowStyle $windowStyle
     } else {
         Write-Host '  [WARN] wa-bridge\node_modules missing. Run cd wa-bridge; npm install to activate.' -ForegroundColor DarkYellow
     }
@@ -133,8 +137,8 @@ if (-not $NoBridge -and $provider -eq 'web') {
 # TERMINAL 4: Voice, TTS, Brain and Telemetry Engine Monitor
 # ==============================================================================
 Write-Host '[4/4] Spawning Terminal 4: Voice and Brain Engine Telemetry...' -ForegroundColor Magenta
-$t4Script = "`$host.UI.RawUI.WindowTitle = 'VoiceFlow [4/4] - Voice and Brain Telemetry'; Write-Host 'VoiceFlow Voice and Brain Engine Telemetry Monitor active...' -ForegroundColor Cyan; & '$python' backend\monitor_engine.py"
-Start-Process powershell.exe -ArgumentList '-NoExit', '-Command', $t4Script -WorkingDirectory $root -WindowStyle $windowStyle
+$t4Bat = Join-Path $root 'backend\run_monitor.bat'
+Start-Process cmd.exe -ArgumentList '/k', "`"$t4Bat`"" -WorkingDirectory $root -WindowStyle $windowStyle
 
 # ==============================================================================
 # Health Checks & Service Readiness Verification
