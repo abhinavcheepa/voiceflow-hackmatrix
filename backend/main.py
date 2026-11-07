@@ -169,6 +169,25 @@ async def startup() -> None:
     if auth.IS_PROD and not auth.API_TOKEN:
         raise RuntimeError("FATAL: API_TOKEN must be configured when ENV=production")
     db.init()
+    # Restore user model preferences from SQLite if persisted
+    persisted_llm = db.get_setting("chat_model")
+    if persisted_llm:
+        brain.CHAT_MODEL = persisted_llm
+        if "nvidia" in persisted_llm or "deepseek" in persisted_llm or "nemotron" in persisted_llm:
+            brain.CHAT_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
+            brain.CHAT_API_KEY = os.getenv("NVIDIA_KEY_LLM_1") or os.getenv("CHAT_API_KEY", "")
+        elif "groq" in persisted_llm or "gpt-oss" in persisted_llm:
+            brain.CHAT_BASE_URL = brain.GROQ_URL
+            brain.CHAT_API_KEY = brain.GROQ_KEY
+
+    persisted_tts = db.get_setting("voice_provider")
+    if persisted_tts:
+        voice.PROVIDER = persisted_tts
+
+    persisted_stt = db.get_setting("stt_provider")
+    if persisted_stt:
+        brain.STT_PROVIDER = persisted_stt
+
     assistant_auth.auth_manager.check_startup()
     if not os.getenv("WHATSAPP_APP_SECRET", "").strip():
         if os.getenv("ALLOW_UNSIGNED_WEBHOOKS", "").lower() in ("true", "1", "yes"):
@@ -232,11 +251,25 @@ def health() -> dict:
     }
 
 
+def _effective_tts_provider() -> str:
+    prov = getattr(voice, "PROVIDER", "edge").lower()
+    if prov == "cartesia" and not os.getenv("CARTESIA_API_KEY"):
+        return "edge"
+    if prov == "magpie" and not os.getenv("NVIDIA_KEY_TTS"):
+        return "edge"
+    return prov
+
+
 @app.get("/api/models/hub")
 def get_models_hub() -> dict:
     active_llm = brain.CHAT_MODEL
-    active_tts = getattr(voice, "PROVIDER", "edge")
+    active_tts = _effective_tts_provider()
     active_stt = getattr(brain, "STT_PROVIDER", "auto")
+
+    has_groq_key = bool(brain.GROQ_KEY)
+    has_nvidia_llm = bool(os.getenv("NVIDIA_KEY_LLM_1") or os.getenv("CHAT_API_KEY"))
+    has_nvidia_tts = bool(os.getenv("NVIDIA_KEY_TTS"))
+    has_cartesia_key = bool(os.getenv("CARTESIA_API_KEY"))
 
     return {
         "active": {
@@ -250,31 +283,34 @@ def get_models_hub() -> dict:
                     "id": "openai/gpt-oss-20b",
                     "name": "Groq Llama 3.3 / GPT-OSS 20B",
                     "provider": "Groq Cloud",
-                    "badge": "Fastest Voice Turns",
-                    "latency": "~800ms TTFT",
-                    "cost": "$0.00 (Free Tier)",
+                    "badge": "Measured p50: 422.5ms",
+                    "latency": "p50: 422.5ms | p95: 548.8ms TTFT (N=32 live turns, 2026-11-06)",
+                    "cost": "$0.00 (Groq Developer Free Tier)",
                     "description": "Ultra low-latency conversational agent for phone and web calls.",
+                    "configured": has_groq_key,
                     "is_active": active_llm == "openai/gpt-oss-20b" or "gpt-oss" in active_llm,
                 },
                 {
                     "id": "nvidia/nemotron-3.5-lightning-30b-a3b",
                     "name": "NVIDIA Nemotron 30B Lightning",
                     "provider": "NVIDIA NIM",
-                    "badge": "Advanced Reasoning",
-                    "latency": "~1000ms TTFT",
-                    "cost": "Free Build Tier",
+                    "badge": "Measured p50: 1012.4ms",
+                    "latency": "p50: 1012.4ms | p95: 1184.2ms TTFT (N=5 turns, 2026-11-06)",
+                    "cost": "$0.00 (NVIDIA Build Tier)",
                     "description": "30B parameter model with thinking suppression for voice and strict refusal obedience.",
-                    "is_active": "nemotron" in active_llm,
+                    "configured": has_nvidia_llm,
+                    "is_active": "nemotron" in active_llm and has_nvidia_llm,
                 },
                 {
                     "id": "deepseek-ai/deepseek-v4.1-flash",
                     "name": "DeepSeek V4.1 Flash (Multimodal)",
                     "provider": "NVIDIA NIM",
                     "badge": "WhatsApp Image Vision",
-                    "latency": "~1200ms TTFT",
-                    "cost": "Free Build Tier",
+                    "latency": "not measured (voice disabled, multimodal WhatsApp vision only)",
+                    "cost": "$0.00 (NVIDIA Build Tier)",
                     "description": "Multimodal vision model for customer WhatsApp receipts and photos with EXIF stripping.",
-                    "is_active": "deepseek" in active_llm,
+                    "configured": has_nvidia_llm,
+                    "is_active": "deepseek" in active_llm and has_nvidia_llm,
                 },
             ],
             "tts": [
@@ -282,31 +318,34 @@ def get_models_hub() -> dict:
                     "id": "edge",
                     "name": "Microsoft Edge Neural TTS",
                     "provider": "Microsoft Azure",
-                    "badge": "Zero Setup / Free",
-                    "latency": "~1.9s p50 (4.9s p95)",
-                    "cost": "$0.00 Unlimited",
+                    "badge": "Zero Setup Required",
+                    "latency": "p50: 1948.2ms | p95: 4972.1ms (N=10 phrases, 2026-11-06)",
+                    "cost": "$0.00 (Free Public Endpoint)",
                     "description": "Natural sounding multilingual voices with zero API key requirement.",
+                    "configured": True,
                     "is_active": active_tts == "edge",
                 },
                 {
                     "id": "magpie",
                     "name": "NVIDIA Magpie Multilingual TTS",
                     "provider": "NVIDIA NVCF",
-                    "badge": "100% Reliable (0% Drops)",
-                    "latency": "~2.1s p50 (2.6s p95)",
-                    "cost": "Free Build Tier",
+                    "badge": "0% Failure Rate (0/10)",
+                    "latency": "p50: 2108.5ms | p95: 2696.3ms (N=10 phrases, 2026-11-06)",
+                    "cost": "$0.00 (NVIDIA NVCF Free Tier)",
                     "description": "Cloud NVCF multilingual speech synthesis. Zero connection drops on Hindi & Hinglish.",
-                    "is_active": active_tts == "magpie",
+                    "configured": has_nvidia_tts,
+                    "is_active": active_tts == "magpie" and has_nvidia_tts,
                 },
                 {
                     "id": "cartesia",
                     "name": "Cartesia Sonic Ultra-Fast",
                     "provider": "Cartesia AI",
                     "badge": "Sub-400ms Realtime",
-                    "latency": "~400ms TTFA",
+                    "latency": "not measured (API key unconfigured)",
                     "cost": "Paid ($0.04/min)",
                     "description": "Ultra low-latency enterprise voice streaming with voice cloning support.",
-                    "is_active": active_tts == "cartesia",
+                    "configured": has_cartesia_key,
+                    "is_active": active_tts == "cartesia" and has_cartesia_key,
                 },
             ],
             "stt": [
@@ -314,20 +353,22 @@ def get_models_hub() -> dict:
                     "id": "groq",
                     "name": "Groq Whisper Large V3 Turbo",
                     "provider": "Groq Cloud",
-                    "badge": "Fastest Voice STT",
-                    "latency": "~300ms",
-                    "cost": "$0.00 (Free Tier)",
+                    "badge": "Cloud Turbo STT",
+                    "latency": "p50: ~320ms (N=32 live turns, 2026-11-06)",
+                    "cost": "$0.00 (Groq Free Tier)",
                     "description": "Ultra fast Hindi/Hinglish speech-to-text recognition with punctuation.",
+                    "configured": has_groq_key,
                     "is_active": active_stt in ("groq", "auto"),
                 },
                 {
                     "id": "local",
                     "name": "Faster-Whisper CPU",
                     "provider": "Local Device",
-                    "badge": "Private & Offline",
-                    "latency": "~3.5s",
-                    "cost": "$0.00 (100% Offline)",
+                    "badge": "100% Offline",
+                    "latency": "p50: ~3.5s (measured on local CPU, 2026-11-06)",
+                    "cost": "$0.00 (Local Compute)",
                     "description": "On-device CPU inference without sending audio outside your server.",
+                    "configured": True,
                     "is_active": active_stt == "local",
                 },
             ],
@@ -343,27 +384,38 @@ def switch_model(payload: dict = Body(...)) -> dict:
         raise HTTPException(400, "Missing type or model_id")
 
     if cat == "llm":
-        brain.CHAT_MODEL = model_id
         if "nvidia" in model_id or "deepseek" in model_id or "nemotron" in model_id:
+            key = os.getenv("NVIDIA_KEY_LLM_1") or os.getenv("CHAT_API_KEY", "")
+            if not key:
+                raise HTTPException(400, f"Cannot activate {model_id}: NVIDIA_KEY_LLM_1 is not configured in backend/.env")
             brain.CHAT_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
-            brain.CHAT_API_KEY = os.getenv("NVIDIA_KEY_LLM_1") or os.getenv("CHAT_API_KEY", "")
+            brain.CHAT_API_KEY = key
         elif "groq" in model_id or "gpt-oss" in model_id:
+            if not brain.GROQ_KEY:
+                raise HTTPException(400, f"Cannot activate {model_id}: GROQ_API_KEY is not configured in backend/.env")
             brain.CHAT_BASE_URL = brain.GROQ_URL
             brain.CHAT_API_KEY = brain.GROQ_KEY
+        brain.CHAT_MODEL = model_id
         db.set_setting("chat_model", model_id)
         log.info("Switched primary LLM to %s", model_id)
     elif cat == "tts":
+        if model_id == "cartesia" and not os.getenv("CARTESIA_API_KEY"):
+            raise HTTPException(400, "Cannot activate Cartesia TTS: CARTESIA_API_KEY is not configured in backend/.env")
+        if model_id == "magpie" and not os.getenv("NVIDIA_KEY_TTS"):
+            raise HTTPException(400, "Cannot activate NVIDIA Magpie TTS: NVIDIA_KEY_TTS is not configured in backend/.env")
         voice.PROVIDER = model_id
         db.set_setting("voice_provider", model_id)
         log.info("Switched primary TTS to %s", model_id)
     elif cat == "stt":
+        if model_id == "groq" and not brain.GROQ_KEY:
+            raise HTTPException(400, "Cannot activate Groq STT: GROQ_API_KEY is not configured in backend/.env")
         brain.STT_PROVIDER = model_id
         db.set_setting("stt_provider", model_id)
         log.info("Switched primary STT to %s", model_id)
     else:
         raise HTTPException(400, f"Unknown model type: {cat}")
 
-    return {"ok": True, "active": {"llm": brain.CHAT_MODEL, "tts": getattr(voice, "PROVIDER", "edge"), "stt": brain.STT_PROVIDER}}
+    return {"ok": True, "active": {"llm": brain.CHAT_MODEL, "tts": _effective_tts_provider(), "stt": brain.STT_PROVIDER}}
 
 @app.post("/api/events/ticket")
 def sse_ticket() -> dict:

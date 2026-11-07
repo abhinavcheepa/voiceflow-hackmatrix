@@ -1,10 +1,10 @@
 import { useState } from "react";
-import { Cpu, Zap, DollarSign, CheckCircle2, ShieldCheck, Sparkles, RefreshCw, Layers } from "lucide-react";
-import { Card, SectionTitle } from "../ui.jsx";
+import { Cpu, Zap, DollarSign, CheckCircle2, ShieldCheck, Sparkles, RefreshCw, AlertTriangle } from "lucide-react";
+import { Card } from "../ui.jsx";
 import { useApi, post } from "../api.js";
 
 export default function ModelHub() {
-  const { data: hub, refetch, loading } = useApi("/api/models/hub", null, 0);
+  const { data: hub, reload, loading } = useApi("/api/models/hub", null, 0);
   const [tab, setTab] = useState("llm");
   const [busy, setBusy] = useState(null);
   const [notice, setNotice] = useState(null);
@@ -15,7 +15,7 @@ export default function ModelHub() {
     try {
       await post("/api/models/switch", { type, model_id: modelId });
       setNotice({ type: "success", text: `Successfully activated ${modelId} as primary ${type.toUpperCase()}!` });
-      await refetch();
+      await reload();
     } catch (e) {
       setNotice({ type: "error", text: e.message || "Failed to switch model" });
     } finally {
@@ -25,6 +25,10 @@ export default function ModelHub() {
 
   const providers = hub?.providers || { llm: [], tts: [], stt: [] };
   const currentList = providers[tab] || [];
+
+  const activeLlm = providers.llm?.find((m) => m.is_active);
+  const activeTts = providers.tts?.find((m) => m.is_active);
+  const activeStt = providers.stt?.find((m) => m.is_active);
 
   return (
     <div className="space-y-6">
@@ -36,11 +40,11 @@ export default function ModelHub() {
             Model & Provider Engine
           </h1>
           <p className="text-xs text-dim mt-0.5">
-            Configure LLM, TTS and STT providers dynamically with live cost and latency tracking — similar to Vapi.
+            Configure LLM, TTS and STT providers dynamically with live cost and benchmark tracking.
           </p>
         </div>
         <button
-          onClick={() => refetch()}
+          onClick={() => reload()}
           disabled={loading}
           className="flex items-center gap-1.5 rounded-xl border border-line bg-panel-2 px-3 py-1.5 text-xs font-medium text-dim hover:text-white transition"
         >
@@ -68,16 +72,16 @@ export default function ModelHub() {
         <div className="rounded-xl border border-line bg-panel p-3.5">
           <p className="text-[11px] font-medium text-dim uppercase tracking-wider">Active LLM Model</p>
           <p className="mt-1 text-sm font-semibold text-white truncate">
-            {hub?.active?.llm || "Loading..."}
+            {activeLlm?.name || hub?.active?.llm || "Loading..."}
           </p>
           <div className="mt-2 flex items-center gap-2">
             <span className="inline-flex items-center gap-1 rounded-md bg-aqua/10 px-2 py-0.5 text-[10px] font-medium text-aqua">
               <Zap className="size-2.5" />
-              {hub?.active?.llm?.includes("nemotron") ? "~1000ms TTFT" : "~800ms TTFT"}
+              {activeLlm?.latency || "not measured"}
             </span>
             <span className="inline-flex items-center gap-1 rounded-md bg-violet/10 px-2 py-0.5 text-[10px] font-medium text-violet-soft">
               <DollarSign className="size-2.5" />
-              Free Tier ($0)
+              {activeLlm?.cost || "Free Tier"}
             </span>
           </div>
         </div>
@@ -85,20 +89,16 @@ export default function ModelHub() {
         <div className="rounded-xl border border-line bg-panel p-3.5">
           <p className="text-[11px] font-medium text-dim uppercase tracking-wider">Active TTS Voice Engine</p>
           <p className="mt-1 text-sm font-semibold text-white truncate">
-            {hub?.active?.tts === "magpie"
-              ? "NVIDIA Magpie Multilingual"
-              : hub?.active?.tts === "cartesia"
-              ? "Cartesia Sonic Ultra-Fast"
-              : "Microsoft Edge Neural"}
+            {activeTts?.name || "Microsoft Edge Neural"}
           </p>
           <div className="mt-2 flex items-center gap-2">
             <span className="inline-flex items-center gap-1 rounded-md bg-aqua/10 px-2 py-0.5 text-[10px] font-medium text-aqua">
               <Zap className="size-2.5" />
-              {hub?.active?.tts === "magpie" ? "~2.1s p50 (100% Reliable)" : "~1.9s p50"}
+              {activeTts?.latency || "not measured"}
             </span>
-            <span className="inline-flex items-center gap-1 rounded-md bg-emerald/10 px-2 py-0.5 text-[10px] font-medium text-emerald-400">
+            <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-400">
               <ShieldCheck className="size-2.5" />
-              Zero Drops Failover
+              {activeTts?.badge || "Active"}
             </span>
           </div>
         </div>
@@ -106,15 +106,15 @@ export default function ModelHub() {
         <div className="rounded-xl border border-line bg-panel p-3.5">
           <p className="text-[11px] font-medium text-dim uppercase tracking-wider">Active STT Audio Ear</p>
           <p className="mt-1 text-sm font-semibold text-white truncate">
-            {hub?.active?.stt === "local" ? "Faster-Whisper (CPU Offline)" : "Groq Whisper Large V3 Turbo"}
+            {activeStt?.name || "Groq Whisper Large V3 Turbo"}
           </p>
           <div className="mt-2 flex items-center gap-2">
             <span className="inline-flex items-center gap-1 rounded-md bg-aqua/10 px-2 py-0.5 text-[10px] font-medium text-aqua">
               <Zap className="size-2.5" />
-              {hub?.active?.stt === "local" ? "~3.5s (CPU)" : "~300ms Ultra-Fast"}
+              {activeStt?.latency || "not measured"}
             </span>
             <span className="inline-flex items-center gap-1 rounded-md bg-blue-500/10 px-2 py-0.5 text-[10px] font-medium text-blue-400">
-              {hub?.active?.stt === "local" ? "100% Offline" : "Free Cloud API"}
+              {activeStt?.cost || "Free Tier"}
             </span>
           </div>
         </div>
@@ -173,12 +173,17 @@ export default function ModelHub() {
                   </span>
                   <h3 className="text-sm font-semibold text-white mt-0.5">{m.name}</h3>
                 </div>
-                {m.is_active && (
+                {m.is_active ? (
                   <span className="inline-flex items-center gap-1 rounded-full bg-aqua/15 px-2 py-0.5 text-[10px] font-semibold text-aqua">
                     <CheckCircle2 className="size-3" />
                     Active
                   </span>
-                )}
+                ) : !m.configured ? (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-saffron/15 px-2 py-0.5 text-[10px] font-semibold text-saffron">
+                    <AlertTriangle className="size-3" />
+                    Key Missing
+                  </span>
+                ) : null}
               </div>
 
               <div className="mt-3 flex flex-wrap items-center gap-1.5">
@@ -211,6 +216,14 @@ export default function ModelHub() {
                 <span className="text-xs text-aqua font-medium flex items-center gap-1">
                   <CheckCircle2 className="size-3.5" /> Active Provider
                 </span>
+              ) : !m.configured ? (
+                <button
+                  disabled
+                  title="Configure API key in backend/.env to activate"
+                  className="rounded-xl border border-line bg-panel-2 px-3 py-1.5 text-xs font-medium text-dim cursor-not-allowed opacity-50"
+                >
+                  Key Unconfigured
+                </button>
               ) : (
                 <button
                   onClick={() => handleSwitch(tab, m.id)}
@@ -227,4 +240,3 @@ export default function ModelHub() {
     </div>
   );
 }
-
