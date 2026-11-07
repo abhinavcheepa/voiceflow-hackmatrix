@@ -390,11 +390,21 @@ async def synthesize(text: str, language: str | None = None,
         if vid.startswith(CLONE_PREFIX):
             log.info("Reply voice requested: clone %s (locale: %s)", vid, locale)
             audio = await _clone_speak(text, vid, locale)
+        elif PROVIDER == "magpie" or vid.startswith("Magpie"):
+            log.info("Reply synthesized using Magpie voice: %s (locale: %s)", vid, locale)
+            audio = await _magpie_speak(text, vid, locale)
         elif PROVIDER == EDGE_MODEL:
             by_language = EDGE_MALE_BY_LANGUAGE if gender(vid) == "male" else EDGE_BY_LANGUAGE
             effective_voice = vid if vid.startswith(f"{locale}-") else by_language.get(locale, vid)
             log.info("Reply synthesized using Edge voice: %s (locale: %s)", effective_voice, locale)
-            audio = await _edge_speak(text, vid, locale)
+            try:
+                audio = await _edge_speak(text, vid, locale)
+            except Exception as edge_err:
+                if os.getenv("NVIDIA_KEY_TTS"):
+                    log.warning("Edge TTS failed (%s), attempting Magpie TTS fallback", edge_err)
+                    audio = await _magpie_speak(text, vid, locale)
+                else:
+                    raise
         else:
             log.info("Reply synthesized using Cartesia voice: %s (locale: %s)", vid, locale)
             audio = await _cartesia_speak(text, vid, locale)
@@ -560,6 +570,43 @@ async def _cartesia_speak(text: str, vid: str, locale: str) -> bytes:
             last = e
             log.warning("TTS timed out after %ss (attempt %s/2)", TTS_TIMEOUT, attempt + 1)
     raise RuntimeError(f"Cartesia did not respond within {TTS_TIMEOUT}s, twice") from last
+
+
+def _to_magpie_locale(locale: str) -> str:
+    """Normalize language code to BCP-47 for NVIDIA Magpie TTS."""
+    loc = (locale or "").lower().strip()
+    if "hi" in loc:
+        return "hi-IN"
+    if "en" in loc:
+        return "en-US"
+    return locale or "hi-IN"
+
+
+async def _magpie_speak(text: str, vid: str = "", locale: str = "hi-IN") -> bytes:
+    """Synthesize speech via NVIDIA Magpie Multilingual TTS (NVCF endpoint)."""
+    key = os.getenv("NVIDIA_KEY_TTS", "").strip()
+    if not key:
+        raise RuntimeError("No NVIDIA_KEY_TTS set for Magpie TTS")
+    url = os.getenv(
+        "NVIDIA_MAGPIE_URL",
+        "https://877104f7-e885-42b9-8de8-f6e4c6303969.invocation.api.nvcf.nvidia.com/v1/audio/synthesize",
+    )
+    voice = vid if (vid and "Magpie" in vid) else "Magpie-Multilingual.EN-US.Mia"
+    magpie_locale = _to_magpie_locale(locale)
+    data = {
+        "text": text,
+        "language": magpie_locale,
+        "voice": voice,
+        "encoding": "LINEAR_PCM",
+        "sample_rate_hz": "44100",
+    }
+    headers = {"Authorization": f"Bearer {key}"}
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        r = await client.post(url, headers=headers, data=data)
+        if r.status_code == 200:
+            return r.content
+        err_msg = re.sub(r"(nvapi-[A-Za-z0-9_\-\.]{4})[A-Za-z0-9_\-\.]+", r"\1****", r.text[:80])
+        raise RuntimeError(f"Magpie TTS failed: HTTP {r.status_code} {err_msg}")
 
 
 # ── cloning ─────────────────────────────────────────────────────────────
