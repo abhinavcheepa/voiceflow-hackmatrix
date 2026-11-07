@@ -23,6 +23,7 @@ import {
   CheckCircle2,
   XCircle,
   X,
+  Cpu,
 } from "lucide-react";
 import { Logo } from "./ui.jsx";
 import { useApi, post, getApiToken, setApiToken } from "./api.js";
@@ -58,6 +59,7 @@ const groups = [
       { to: "/app/agents", icon: Bot, label: "Agents" },
       { to: "/app/contacts", icon: Users, label: "Contacts" },
       { to: "/app/campaigns", icon: Megaphone, label: "Campaigns" },
+      { to: "/app/models", icon: Cpu, label: "Model Engine" },
       { to: "/app/voice-studio", icon: Mic, label: "Voice Studio" },
       { to: "/app/tests", icon: FlaskConical, label: "Tests" },
     ],
