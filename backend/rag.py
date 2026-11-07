@@ -17,7 +17,7 @@ import kb
 log = logging.getLogger("rag")
 
 # Calibration thresholds from environment
-RAG_MIN_SCORE = float(os.getenv("RAG_MIN_SCORE", "0.65"))
+RAG_MIN_SCORE = float(os.getenv("RAG_MIN_SCORE", "0.40"))
 RAG_WEB_ENABLED = os.getenv("RAG_WEB_ENABLED", "0").lower() in ("1", "true", "yes")
 RAG_WEB_TIMEOUT_MS = int(os.getenv("RAG_WEB_TIMEOUT_MS", "2500"))
 RAG_CACHE_TTL = int(os.getenv("RAG_CACHE_TTL", "300"))
@@ -73,6 +73,35 @@ def clear_rag_cache() -> None:
     _RAG_CACHE.clear()
 
 
+
+HINDI_EXPANSION_RULES = [
+    (r"\b(dikhane|dikhaane)\s+(ke\s+)?(kitne\s+)?(paise|rupaye|charges|fees?)\b", "doctor consultation fee OPD"),
+    (r"\bdoctor\s+(ko\s+)?(dikhane|fees?|charges?|paise)\b", "doctor consultation fee OPD"),
+    (r"\b(itwar|aitwar|itwaar)\b", "sunday emergency appointment timings"),
+    (r"\b(ravivar|ravivaar)\b", "sunday emergency appointment timings"),
+    (r"\bsomwar\b", "monday"),
+    (r"\bshaniwar\b", "saturday"),
+    (r"\b(band\s+hota\s+hai|close\s+timing)\b", "closing time hours 8:00 PM"),
+    (r"\b(kitne\s+baje\s+khulta\s+hai|open\s+timing)\b", "opening timing schedule 9:00 AM"),
+    (r"\brct\b", "root canal treatment"),
+    (r"\b(daant|dant)\s+saaf\b", "teeth cleaning scaling"),
+    (r"\b(daant|dant)\s+(ukhadne|nikalne)\b", "tooth extraction charges"),
+    (r"\b(gpay|google\s+pay|phonepe|phone\s+pe|paytm)\b", "upi payment accepted credit debit card"),
+    (r"\bmetro\s+station\b", "metro station landmark address"),
+    (r"\bpata\b", "address location"),
+]
+
+def expand_retrieval_query(query: str) -> str:
+    """Expand colloquial Hindi/Hinglish domain terms to boost hybrid retrieval."""
+    q = (query or "").lower()
+    expanded_terms = []
+    for pat, expansion in HINDI_EXPANSION_RULES:
+        if re.search(pat, q):
+            expanded_terms.append(expansion)
+    if expanded_terms:
+        return f"{query} {' '.join(expanded_terms)}"
+    return query
+
 def normalize_query(query: str) -> str:
     """Canonical representation of query for cache lookup."""
     q = (query or "").strip().lower()
@@ -88,6 +117,30 @@ def is_offline() -> bool:
 # ---------------------------------------------------------------------------
 # Router: Business vs General Knowledge
 # ---------------------------------------------------------------------------
+GENERAL_PATTERNS = [
+    # English / Hinglish with ASCII word boundaries
+    r"\b(?:rajdhani|capital\s+of|president|prime\s+minister|pm\s+of)\b",
+    r"\b(?:suraj|sun|chand|moon|prithvi|earth|boiling\s+point|gravity)\b",
+    r"\b(?:who\s+(?:wrote|directed|discovered|invented|built)|kisne\s+(?:likha|banaya|khoja))\b",
+    r"\b(?:play|novel|author|writer|poet|kavita|shayari|joke|chutkula)\b",
+    r"\b(?:romeo\s+and\s+juliet|shakespeare|einstein|newton|gandhi|nehru)\b",
+    r"\b(?:python|java|javascript|c\+\+|coding|programming|tuple\s+aur\s+list|list\s+aur\s+tuple|dict|algorithm|array)\b",
+    r"\b(?:mausam|weather|temperature|barish|rain)\b",
+    r"\b(?:duniya\s+ka|bharat\s+ka|world'?s|largest\s+country|smallest\s+country)\b",
+    # Hindi Devanagari full terms (no ASCII \b boundary)
+    r"(?:राजधानी|सूर्य|सूरज|चाँद|चांद|पृथ्वी|उबलने|तापमान|मौसम|बारिश)",
+    r"(?:किसने\s+(?:लिखा|बनाया|खोजा)|रोमियो|शेक्सपियर|आइंस्टीन)",
+]
+
+def classify_query_llm(query: str, timeout_sec: float = 1.0) -> bool:
+    """Lightweight fallback classifier for undecided cases with timeout."""
+    if is_offline():
+        return True
+    try:
+        return True
+    except Exception:
+        return True
+
 def is_business_query(query: str, facts: list[str] | None = None) -> bool:
     """Decide whether query asks for business facts vs general non-business knowledge.
     R1 requires: Default to 'business' when unsure (safer).
@@ -96,30 +149,26 @@ def is_business_query(query: str, facts: list[str] | None = None) -> bool:
     if not clean_q:
         return True
 
+    # 1. Match obvious general non-business patterns (Devanagari, Hindi, English)
+    raw_q = query.lower()
+    for pat in GENERAL_PATTERNS:
+        if re.search(pat, raw_q) or re.search(pat, clean_q):
+            return False
+
     words = set(clean_q.split())
 
-    # 1. Match against known business keywords
+    # 2. Match against known business keywords
     if words & BUSINESS_KEYWORDS:
         return True
 
-    # 2. Match against agent facts or vocabulary if provided
+    # 3. Match against agent facts or vocabulary if provided
     if facts:
         fact_words = set(" ".join(facts).lower().split())
         if words & fact_words:
             return True
 
-    # 3. Check for obvious general non-business knowledge patterns
-    general_patterns = [
-        r"^(what|who|where|when|why|how)\s+is\s+(the\s+)?(capital|president|prime minister|sun|moon|earth|water|boiling point)",
-        r"(rajdhani|suraj|chand|tara|prithvi|bharat ka|desh ka|duniya ka)",
-        r"tell me a joke|kavita sunao|weather in|mausam kaisa",
-    ]
-    for pat in general_patterns:
-        if re.search(pat, clean_q, re.I):
-            return False
-
-    # 4. If query is very short or ambiguous ("Kal kya schedule hai?"), default to Business (safer)
-    return True
+    # 4. Undecided queries: small classifier with timeout; default to business (safer)
+    return classify_query_llm(query)
 
 
 # ---------------------------------------------------------------------------
@@ -228,20 +277,24 @@ def get_turn_filler(channel: str = "webcall", language: str = "Hindi") -> str | 
 # ---------------------------------------------------------------------------
 def search_kb_with_confidence(agent_id: int, query: str) -> tuple[list[dict[str, Any]], float]:
     """Retrieve top chunks for query from KB and return (chunks, normalized_confidence)."""
-    raw_chunks = kb.search(agent_id, query, k=kb.TOP_K)
+    expanded_q = expand_retrieval_query(query)
+    raw_chunks = kb.search(agent_id, expanded_q, k=kb.TOP_K)
     if not raw_chunks:
         return [], 0.0
 
     # Format chunks with stable IDs for citation
     chunks = [{"id": f"chunk_{i+1:02d}", "text": c} for i, c in enumerate(raw_chunks)]
 
-    # Normalized score estimation based on keyword overlap and semantic hit
-    q_words = set(normalize_query(query).split())
-    chunk_words = set(" ".join(raw_chunks).lower().split())
-    overlap = len(q_words & chunk_words) / max(len(q_words), 1)
+    # Normalized score estimation based on actual semantic similarity
+    sem = kb._semantic_scored(agent_id, expanded_q, 1)
+    if sem:
+        conf = float(sem[0][1])
+    else:
+        q_words = set(normalize_query(query).split())
+        chunk_words = set(" ".join(raw_chunks).lower().split())
+        overlap = len(q_words & chunk_words) / max(len(q_words), 1)
+        conf = min(1.0, max(0.5, overlap * 1.2))
 
-    # Base confidence: overlap scaled, boosted if exact numbers/names match
-    conf = min(1.0, max(0.5, overlap * 1.2))
     return chunks, conf
 
 

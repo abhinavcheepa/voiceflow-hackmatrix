@@ -72,6 +72,9 @@ Open **http://localhost:5174/app**.
 1. **Set your LLM Key in `backend/.env`**:
    - **Groq (Free)**: Sign up at [console.groq.com/keys](https://console.groq.com/keys) and set `GROQ_API_KEY=gsk_...`.
    - **Or NVIDIA NIM (Free)**: Sign up at [build.nvidia.com](https://build.nvidia.com) and set `CHAT_BASE_URL=https://integrate.api.nvidia.com/v1` and `CHAT_API_KEY=nvapi-...`.
+   - **Optional NVIDIA Multi-Tier Failover & WhatsApp Vision**:
+     - Set `NVIDIA_ENABLED=1` in `backend/.env` to add Nemotron (`nvidia/nemotron-3.5-lightning-30b-a3b`) as a resilient failover provider.
+     - Set `WHATSAPP_VISION_ENABLED=1` to allow opt-in WhatsApp image OCR via `deepseek-ai/deepseek-v4.1-flash` (with automated EXIF stripping and 2MB payload capping).
 2. **Run the Diagnostic Doctor**:
    Before running a demo, verify all subsystems locally with:
    ```bash

@@ -71,13 +71,45 @@ FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "")
 def chat_providers() -> list[dict]:
     """Ordered chat endpoints to try. Each is tried in turn until one answers,
     so a provider outage degrades to the next instead of dropping the reply."""
-    providers = [{"base": CHAT_BASE_URL, "key": CHAT_API_KEY, "model": CHAT_MODEL}]
+    chat_key = os.getenv("CHAT_API_KEY") or CHAT_API_KEY
+    providers = [{"base": os.getenv("CHAT_BASE_URL") or CHAT_BASE_URL, "key": chat_key, "model": os.getenv("CHAT_MODEL") or CHAT_MODEL}]
     # A second Groq model catches model-retirement and per-minute exhaustion.
-    if CHAT_API_KEY == GROQ_KEY and CHAT_FALLBACK_MODEL != CHAT_MODEL:
-        providers.append({"base": GROQ_URL, "key": GROQ_KEY, "model": CHAT_FALLBACK_MODEL})
+    groq_k = os.getenv("GROQ_API_KEY") or GROQ_KEY
+    fb_chat_model = os.getenv("CHAT_FALLBACK_MODEL") or CHAT_FALLBACK_MODEL
+    primary_model = os.getenv("CHAT_MODEL") or CHAT_MODEL
+    if chat_key == groq_k and fb_chat_model != primary_model:
+        providers.append({"base": GROQ_URL, "key": groq_k, "model": fb_chat_model})
+
+    # NVIDIA-hosted models as optional providers behind the existing failover chain
+    nv_enabled = os.getenv("NVIDIA_ENABLED", "0").lower() in ("1", "true", "yes")
+    if nv_enabled:
+        nv_base = (os.getenv("NVIDIA_BASE_URL") or "https://integrate.api.nvidia.com/v1").rstrip("/")
+        nv_model = os.getenv("NVIDIA_MODEL_LLM") or "nvidia/nemotron-3.5-lightning-30b-a3b"
+        nv_k1 = (os.getenv("NVIDIA_KEY_LLM_1") or "").strip()
+        nv_k2 = (os.getenv("NVIDIA_KEY_LLM_2") or "").strip()
+        if nv_k1:
+            providers.append({
+                "base": nv_base,
+                "key": nv_k1,
+                "model": nv_model,
+                "is_nvidia": True,
+                "name": "nvidia_llm_1",
+            })
+        if nv_k2 and nv_k2 != nv_k1:
+            providers.append({
+                "base": nv_base,
+                "key": nv_k2,
+                "model": nv_model,
+                "is_nvidia": True,
+                "name": "nvidia_llm_2",
+            })
+
     # A different provider catches a full Groq outage — only if configured.
-    if FALLBACK_BASE_URL and FALLBACK_API_KEY and FALLBACK_MODEL:
-        providers.append({"base": FALLBACK_BASE_URL, "key": FALLBACK_API_KEY, "model": FALLBACK_MODEL})
+    fb_base = os.getenv("FALLBACK_BASE_URL") or FALLBACK_BASE_URL
+    fb_key = os.getenv("FALLBACK_API_KEY") or FALLBACK_API_KEY
+    fb_model = os.getenv("FALLBACK_MODEL") or FALLBACK_MODEL
+    if fb_base and fb_key and fb_model:
+        providers.append({"base": fb_base, "key": fb_key, "model": fb_model})
     return providers
 
 # Transcription. Two backends, both real:
@@ -413,9 +445,10 @@ def _rate_limit_wait(r: httpx.Response) -> float:
 def _rate_limit_reason(r: httpx.Response) -> str:
     """The provider's own explanation, so the log says which limit was hit."""
     try:
-        return r.json()["error"]["message"]
+        msg = r.json()["error"]["message"]
     except Exception:  # noqa: BLE001 - any unparseable body falls back to raw text
-        return (r.text or "")[:200] or "rate limited"
+        msg = (r.text or "")[:200] or "rate limited"
+    return re.sub(r"(nvapi-[A-Za-z0-9_\-\.]{4})[A-Za-z0-9_\-\.]+", r"\1****", str(msg))
 
 
 async def _post(client: httpx.AsyncClient, url: str, **kwargs) -> httpx.Response:
@@ -1071,6 +1104,9 @@ def _chat_body(provider: dict, messages: list[dict], with_tools: bool | list[dic
     # empty reply that reached TTS as silence. A phone reply needs no deliberation.
     if _is_reasoning(provider["model"]):
         body["reasoning_effort"] = os.getenv("REASONING_EFFORT") or "low"
+    # For NVIDIA / Nemotron, thinking must be strictly OFF for voice turns and real-time replies
+    if provider.get("is_nvidia") or "nemotron" in provider.get("model", "").lower():
+        body["chat_template_kwargs"] = {"enable_thinking": False}
     return body
 
 
@@ -1203,6 +1239,12 @@ async def reply(phone: str, message: str, history: list[dict] | None = None,
     for _round in range(rounds):
         msg = await _chat_once(messages, with_tools=use_tools, is_owner=is_owner)
         calls = msg.get("tool_calls")
+        if calls and tools_ctx is None:
+            log.warning("Structural injection defense: tools disabled for this turn, rejecting tool calls")
+            content = (msg.get("content") or "").strip()
+            if content:
+                return sanitize_output(fix_gender(content, gender), is_owner=is_owner)
+            return "Maaf kijiye, main yeh action perform nahi kar sakta."
         if not calls:
             answer = (msg.get("content") or "").strip()
             if answer:

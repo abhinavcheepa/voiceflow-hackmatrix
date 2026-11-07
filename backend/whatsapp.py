@@ -217,13 +217,18 @@ def parse(payload: dict) -> list[dict]:
             value = change.get("value", {})
             names = {c["wa_id"]: c.get("profile", {}).get("name") for c in value.get("contacts", [])}
             for m in value.get("messages", []):
+                m_type = m.get("type")
+                media_id = (m.get("audio") or m.get("voice") or m.get("image") or {}).get("id")
+                image_info = m.get("image")
+                caption = (image_info or {}).get("caption", "") if isinstance(image_info, dict) else ""
                 out.append({
                     "id": m.get("id"),
                     "from": m.get("from", ""),
                     "name": names.get(m.get("from", "")),
-                    "type": m.get("type"),
-                    "text": m.get("text", {}).get("body", ""),
-                    "media_id": (m.get("audio") or m.get("voice") or {}).get("id"),
+                    "type": m_type,
+                    "text": m.get("text", {}).get("body", "") or caption,
+                    "media_id": media_id,
+                    "image": image_info,
                 })
     return out
 
@@ -237,6 +242,7 @@ async def handle(message: dict) -> None:
     sender = message["from"]
     name = message.get("name")
     is_voice = message["type"] in ("audio", "voice")
+    is_image = message["type"] == "image"
     wa_id = message.get("id")
 
     try:
@@ -259,6 +265,24 @@ async def handle(message: dict) -> None:
             incoming = await brain.transcribe(
                 audio, fallback_language=last_lang or os.getenv("VOICE_LANGUAGE", "hi")
             )
+        elif is_image:
+            import vision
+            default_agent = db.get_default_agent() if hasattr(db, "get_default_agent") else None
+            if not vision.is_vision_enabled(default_agent):
+                log.info("[whatsapp:trace] image received from %s but vision is not enabled", sender)
+                incoming = "[Customer sent an image. Image processing is disabled for this agent.]"
+            else:
+                img_bytes = message.get("image_bytes")
+                if img_bytes is None and message.get("media_id"):
+                    img_bytes = await download_media(message["media_id"])
+                if img_bytes:
+                    caption = message.get("text", "")
+                    description = await vision.describe_image(img_bytes, caption=caption, agent=default_agent)
+                    incoming = f"[Customer sent an image]: {description}"
+                    if caption:
+                        incoming += f" (Caption: {caption})"
+                else:
+                    incoming = "[Customer sent an image that could not be downloaded]"
         else:
             incoming = message.get("text", "")
 
@@ -384,12 +408,16 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
     brief = db.conversation_brief(sender)
     agent = (db.get_agent(brief["agent_id"]) if brief["agent_id"] else None) or db.get_agent() or {}
     import rag
+    rag_res = rag.answer_query(agent.get("id"), incoming, channel="whatsapp", language=agent.get("language", "Hindi"))
+    tier = rag_res.get("tier", "")
     kb_context = rag.rag_context_block(agent.get("id"), incoming, channel="whatsapp", language=agent.get("language", "Hindi"))
+    tools_ctx = {"phone": sender, "name": name, "channel": "whatsapp", "agent_id": agent.get("id")}
+    if tier in ("T2_GENERAL_FALLBACK", "T3_BUSINESS_REFUSAL", "T3_BUSINESS_REFUSAL_OFFLINE"):
+        tools_ctx = None
     answer = await brain.reply(
         sender, incoming, customer=name, kb_context=kb_context,
         prompt=brain.system_prompt(name, agent, brief["goal"]),
-        tools_ctx={"phone": sender, "name": name, "channel": "whatsapp",
-                   "agent_id": agent.get("id")},
+        tools_ctx=tools_ctx,
         agent_id=agent.get("id"),
     )
 
