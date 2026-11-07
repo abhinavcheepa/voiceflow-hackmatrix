@@ -12,3 +12,4 @@ if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] Telemetry Monitor exited with error code %ERRORLEVEL%.
     pause
 )
+
