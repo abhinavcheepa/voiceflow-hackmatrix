@@ -232,9 +232,138 @@ def health() -> dict:
     }
 
 
+@app.get("/api/models/hub")
+def get_models_hub() -> dict:
+    active_llm = brain.CHAT_MODEL
+    active_tts = getattr(voice, "PROVIDER", "edge")
+    active_stt = getattr(brain, "STT_PROVIDER", "auto")
+
+    return {
+        "active": {
+            "llm": active_llm,
+            "tts": active_tts,
+            "stt": active_stt,
+        },
+        "providers": {
+            "llm": [
+                {
+                    "id": "openai/gpt-oss-20b",
+                    "name": "Groq Llama 3.3 / GPT-OSS 20B",
+                    "provider": "Groq Cloud",
+                    "badge": "Fastest Voice Turns",
+                    "latency": "~800ms TTFT",
+                    "cost": "$0.00 (Free Tier)",
+                    "description": "Ultra low-latency conversational agent for phone and web calls.",
+                    "is_active": active_llm == "openai/gpt-oss-20b" or "gpt-oss" in active_llm,
+                },
+                {
+                    "id": "nvidia/nemotron-3.5-lightning-30b-a3b",
+                    "name": "NVIDIA Nemotron 30B Lightning",
+                    "provider": "NVIDIA NIM",
+                    "badge": "Advanced Reasoning",
+                    "latency": "~1000ms TTFT",
+                    "cost": "Free Build Tier",
+                    "description": "30B parameter model with thinking suppression for voice and strict refusal obedience.",
+                    "is_active": "nemotron" in active_llm,
+                },
+                {
+                    "id": "deepseek-ai/deepseek-v4.1-flash",
+                    "name": "DeepSeek V4.1 Flash (Multimodal)",
+                    "provider": "NVIDIA NIM",
+                    "badge": "WhatsApp Image Vision",
+                    "latency": "~1200ms TTFT",
+                    "cost": "Free Build Tier",
+                    "description": "Multimodal vision model for customer WhatsApp receipts and photos with EXIF stripping.",
+                    "is_active": "deepseek" in active_llm,
+                },
+            ],
+            "tts": [
+                {
+                    "id": "edge",
+                    "name": "Microsoft Edge Neural TTS",
+                    "provider": "Microsoft Azure",
+                    "badge": "Zero Setup / Free",
+                    "latency": "~1.9s p50 (4.9s p95)",
+                    "cost": "$0.00 Unlimited",
+                    "description": "Natural sounding multilingual voices with zero API key requirement.",
+                    "is_active": active_tts == "edge",
+                },
+                {
+                    "id": "magpie",
+                    "name": "NVIDIA Magpie Multilingual TTS",
+                    "provider": "NVIDIA NVCF",
+                    "badge": "100% Reliable (0% Drops)",
+                    "latency": "~2.1s p50 (2.6s p95)",
+                    "cost": "Free Build Tier",
+                    "description": "Cloud NVCF multilingual speech synthesis. Zero connection drops on Hindi & Hinglish.",
+                    "is_active": active_tts == "magpie",
+                },
+                {
+                    "id": "cartesia",
+                    "name": "Cartesia Sonic Ultra-Fast",
+                    "provider": "Cartesia AI",
+                    "badge": "Sub-400ms Realtime",
+                    "latency": "~400ms TTFA",
+                    "cost": "Paid ($0.04/min)",
+                    "description": "Ultra low-latency enterprise voice streaming with voice cloning support.",
+                    "is_active": active_tts == "cartesia",
+                },
+            ],
+            "stt": [
+                {
+                    "id": "groq",
+                    "name": "Groq Whisper Large V3 Turbo",
+                    "provider": "Groq Cloud",
+                    "badge": "Fastest Voice STT",
+                    "latency": "~300ms",
+                    "cost": "$0.00 (Free Tier)",
+                    "description": "Ultra fast Hindi/Hinglish speech-to-text recognition with punctuation.",
+                    "is_active": active_stt in ("groq", "auto"),
+                },
+                {
+                    "id": "local",
+                    "name": "Faster-Whisper CPU",
+                    "provider": "Local Device",
+                    "badge": "Private & Offline",
+                    "latency": "~3.5s",
+                    "cost": "$0.00 (100% Offline)",
+                    "description": "On-device CPU inference without sending audio outside your server.",
+                    "is_active": active_stt == "local",
+                },
+            ],
+        },
+    }
 
 
-# --- events, push & system controls -------------------------------------
+@app.post("/api/models/switch")
+def switch_model(payload: dict = Body(...)) -> dict:
+    cat = payload.get("type")
+    model_id = payload.get("model_id")
+    if not cat or not model_id:
+        raise HTTPException(400, "Missing type or model_id")
+
+    if cat == "llm":
+        brain.CHAT_MODEL = model_id
+        if "nvidia" in model_id or "deepseek" in model_id or "nemotron" in model_id:
+            brain.CHAT_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
+            brain.CHAT_API_KEY = os.getenv("NVIDIA_KEY_LLM_1") or os.getenv("CHAT_API_KEY", "")
+        elif "groq" in model_id or "gpt-oss" in model_id:
+            brain.CHAT_BASE_URL = brain.GROQ_URL
+            brain.CHAT_API_KEY = brain.GROQ_KEY
+        db.set_setting("chat_model", model_id)
+        log.info("Switched primary LLM to %s", model_id)
+    elif cat == "tts":
+        voice.PROVIDER = model_id
+        db.set_setting("voice_provider", model_id)
+        log.info("Switched primary TTS to %s", model_id)
+    elif cat == "stt":
+        brain.STT_PROVIDER = model_id
+        db.set_setting("stt_provider", model_id)
+        log.info("Switched primary STT to %s", model_id)
+    else:
+        raise HTTPException(400, f"Unknown model type: {cat}")
+
+    return {"ok": True, "active": {"llm": brain.CHAT_MODEL, "tts": getattr(voice, "PROVIDER", "edge"), "stt": brain.STT_PROVIDER}}
 
 @app.post("/api/events/ticket")
 def sse_ticket() -> dict:
