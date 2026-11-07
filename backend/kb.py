@@ -401,6 +401,8 @@ def search(agent_id: int | None, query: str, k: int = TOP_K) -> list[str]:
         lists = [(keyword, 1.0)]
         if alt_sem:
             lists.append(([t for t, _ in alt_sem], 1.0))
+        if sem:
+            lists.append((sem_list, 1.5))
         return _rrf(lists, k)
 
     # Weak English/Hinglish hit: fuse semantic + keyword on the original query.
