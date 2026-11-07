@@ -59,3 +59,4 @@ def test_switch_model_tts():
         assert voice.PROVIDER == "magpie"
     finally:
         voice.PROVIDER = orig
+
