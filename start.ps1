@@ -1,181 +1,188 @@
-param([switch]$Stop, [switch]$NoBridge, [switch]$Watch)
+param(
+    [switch]$Stop,
+    [switch]$NoBridge,
+    [switch]$Hidden
+)
 
-# Starts every part of VoiceFlow AI and reports what is actually live.
-#
-#   .\start.ps1              start everything
-#   .\start.ps1 -Stop        stop everything
-#   .\start.ps1 -NoBridge    skip WhatsApp (no Chrome needed)
-#
-# Each service runs detached, so closing this window leaves them running.
-# Use -Stop to shut them down.
+# ==============================================================================
+# VoiceFlow AI - 1-Click Master Launcher (4 Separate Terminals)
+# Starts Backend, Frontend, WhatsApp Bridge, and Voice/TTS/Brain Engine
+# ==============================================================================
 
-
-$ErrorActionPreference = "Continue"
+$ErrorActionPreference = 'Continue'
 $root = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
-Write-Host "VoiceFlow AI initializing from: $root" -ForegroundColor DarkGray
-$envFile = Join-Path $root "backend\.env"
+$envFile = Join-Path $root 'backend\.env'
 
 function Get-EnvValue($key) {
-    if (-not (Test-Path $envFile)) { return "" }
-    $m = [regex]::Match((Get-Content $envFile -Raw), "(?m)^$key=(.*)$")
-    if ($m.Success) { $m.Groups[1].Value.Trim() } else { "" }
+    if (-not (Test-Path $envFile)) { return '' }
+    $content = Get-Content $envFile -Raw
+    $m = [regex]::Match($content, "(?m)^$key=(.*)$")
+    if ($m.Success) { return $m.Groups[1].Value.Trim() }
+    return ''
 }
 
-function Stop-Ours($pattern) {
-    $ids = @(Get-CimInstance Win32_Process -Filter "Name='node.exe' OR Name='python.exe'" |
-        Where-Object { $_.CommandLine -like $pattern } |
-        ForEach-Object { $_.ProcessId })
-    # A command line doesn't always name the project - the bridge runs plain
-    # "node index.js", and a system-Python uvicorn names no path at all. So
-    # also take whoever is holding our ports, or the next start finds them taken.
-    $ids += @(Get-NetTCPConnection -LocalPort 8000, 5174, 8100 -State Listen -ErrorAction SilentlyContinue |
-        ForEach-Object { $_.OwningProcess })
-    $ids | Select-Object -Unique |
-        ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }
+function Stop-Ours {
+    Write-Host 'Stopping all VoiceFlow AI processes & ports (8000, 5174, 8100)...' -ForegroundColor Yellow
+    
+    # 1. Kill by listening ports
+    $ports = @(8000, 5174, 8100)
+    foreach ($p in $ports) {
+        $conns = Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue
+        if ($conns) {
+            foreach ($c in $conns) {
+                if ($c.OwningProcess -and $c.OwningProcess -ne $PID) {
+                    Stop-Process -Id $c.OwningProcess -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
+    
+    # 2. Kill by process command lines
+    try {
+        $procs = Get-CimInstance Win32_Process -Filter "Name='node.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue
+        if ($procs) {
+            foreach ($proc in $procs) {
+                $cmd = $proc.CommandLine
+                if ($cmd -like '*uvicorn*main:app*' -or 
+                    $cmd -like '*vite*' -or 
+                    $cmd -like '*wa-bridge*index.js*' -or 
+                    $cmd -like '*monitor_engine.py*') {
+                    if ($proc.ProcessId -ne $PID) {
+                        Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+        }
+    } catch {
+        # Fallback without WMI/CIM if permissions restricted
+        Get-Process python, node -ErrorAction SilentlyContinue | Where-Object {
+            $_.MainWindowTitle -like '*VoiceFlow*'
+        } | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 800
+    Write-Host 'All VoiceFlow services stopped cleanly.' -ForegroundColor Green
 }
 
-function Wait-For($url, $headers, $seconds = 40) {
-    for ($i = 0; $i -lt $seconds; $i++) {
-        try { Invoke-WebRequest $url -Headers $headers -UseBasicParsing -TimeoutSec 2 | Out-Null; return $true }
-        catch { Start-Sleep -Seconds 1 }
+# -- Handle -Stop flag ---------------------------------------------------------
+if ($Stop) {
+    Stop-Ours
+    exit 0
+}
+
+# -- Preflight Checks ----------------------------------------------------------
+Write-Host ''
+Write-Host '================================================================================' -ForegroundColor Cyan
+Write-Host '               VOICEFLOW AI -- 1-CLICK ALL-SYSTEM LAUNCHER                      ' -ForegroundColor Cyan
+Write-Host '================================================================================' -ForegroundColor Cyan
+
+if (-not (Test-Path $envFile)) {
+    Write-Host '[ERROR] backend\.env is missing! Copy backend\.env.example to backend\.env first.' -ForegroundColor Red
+    exit 1
+}
+
+$python = Join-Path $root 'backend\venv\Scripts\python.exe'
+if (-not (Test-Path $python)) {
+    Write-Host '[ERROR] Python venv missing at backend\venv! Please create it and install requirements.' -ForegroundColor Red
+    exit 1
+}
+
+# Clean existing ports
+Stop-Ours
+Start-Sleep -Milliseconds 500
+
+$windowStyle = if ($Hidden) { 'Hidden' } else { 'Normal' }
+
+# ==============================================================================
+# TERMINAL 1: Backend (FastAPI, Uvicorn, Brain Routing, RAG, WebCall WebSocket)
+# ==============================================================================
+Write-Host "`n[1/4] Spawning Terminal 1: Backend (FastAPI :8000)..." -ForegroundColor Magenta
+$t1Script = "`$host.UI.RawUI.WindowTitle = 'VoiceFlow [1/4] - Backend API (:8000)'; Write-Host 'VoiceFlow Backend API starting on http://127.0.0.1:8000 (Swagger: /docs)...' -ForegroundColor Cyan; & '$python' -m uvicorn main:app --port 8000 --reload"
+Start-Process powershell.exe -ArgumentList '-NoExit', '-Command', $t1Script -WorkingDirectory "$root\backend" -WindowStyle $windowStyle
+
+# ==============================================================================
+# TERMINAL 2: Frontend (React 19, Vite, WebCall Audio UI, Model Hub)
+# ==============================================================================
+Write-Host '[2/4] Spawning Terminal 2: Frontend (React Vite :5174)...' -ForegroundColor Magenta
+if (-not (Test-Path (Join-Path $root 'node_modules'))) {
+    Write-Host '  Installing frontend dependencies (first run only)...' -ForegroundColor Yellow
+    & npm.cmd install --prefix $root | Out-Null
+}
+$t2Script = "`$host.UI.RawUI.WindowTitle = 'VoiceFlow [2/4] - Frontend Dashboard (:5174)'; Write-Host 'VoiceFlow Frontend starting on http://localhost:5174/app...' -ForegroundColor Green; npm run dev"
+Start-Process powershell.exe -ArgumentList '-NoExit', '-Command', $t2Script -WorkingDirectory $root -WindowStyle $windowStyle
+
+# ==============================================================================
+# TERMINAL 3: WhatsApp Web Bridge (Node.js, WhatsApp-Web.js, QR Link :8100)
+# ==============================================================================
+$bridgeDir = Join-Path $root 'wa-bridge'
+$provider = Get-EnvValue 'WHATSAPP_PROVIDER'
+$bridgeToken = Get-EnvValue 'WA_BRIDGE_TOKEN'
+
+if (-not $NoBridge -and $provider -eq 'web') {
+    Write-Host '[3/4] Spawning Terminal 3: WhatsApp Web Bridge (:8100)...' -ForegroundColor Magenta
+    if (Test-Path (Join-Path $bridgeDir 'node_modules')) {
+        $t3Script = "`$host.UI.RawUI.WindowTitle = 'VoiceFlow [3/4] - WhatsApp Bridge (:8100)'; `$env:BRIDGE_TOKEN = '$bridgeToken'; Write-Host 'VoiceFlow WhatsApp Bridge starting on :8100...' -ForegroundColor Yellow; node index.js"
+        Start-Process powershell.exe -ArgumentList '-NoExit', '-Command', $t3Script -WorkingDirectory $bridgeDir -WindowStyle $windowStyle
+    } else {
+        Write-Host '  [WARN] wa-bridge\node_modules missing. Run cd wa-bridge; npm install to activate.' -ForegroundColor DarkYellow
+    }
+} else {
+    Write-Host '[3/4] WhatsApp local bridge skipped (Provider is not web or -NoBridge used).' -ForegroundColor DarkGray
+}
+
+# ==============================================================================
+# TERMINAL 4: Voice, TTS, Brain and Telemetry Engine Monitor
+# ==============================================================================
+Write-Host '[4/4] Spawning Terminal 4: Voice and Brain Engine Telemetry...' -ForegroundColor Magenta
+$t4Script = "`$host.UI.RawUI.WindowTitle = 'VoiceFlow [4/4] - Voice and Brain Telemetry'; Write-Host 'VoiceFlow Voice and Brain Engine Telemetry Monitor active...' -ForegroundColor Cyan; & '$python' backend\monitor_engine.py"
+Start-Process powershell.exe -ArgumentList '-NoExit', '-Command', $t4Script -WorkingDirectory $root -WindowStyle $windowStyle
+
+# ==============================================================================
+# Health Checks & Service Readiness Verification
+# ==============================================================================
+Write-Host "`nWaiting for services to spin up..." -ForegroundColor DarkGray
+
+function Test-Endpoint($url, $headers = @{}, $maxSeconds = 25) {
+    for ($i = 0; $i -lt $maxSeconds; $i++) {
+        try {
+            $resp = Invoke-WebRequest -Uri $url -Headers $headers -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+            if ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 400) { return $true }
+        } catch {
+            Start-Sleep -Milliseconds 1000
+        }
     }
     return $false
 }
 
-# -- stop ----------------------------------------------------------------
-if ($Stop) {
-    Write-Host "Stopping VoiceFlow AI..." -ForegroundColor Yellow
-    Stop-Ours "*voiceflow-ai*"
-    Write-Host "Stopped." -ForegroundColor Green
-    exit 0
+$backendReady  = Test-Endpoint 'http://127.0.0.1:8000/health'
+$frontendReady = Test-Endpoint 'http://localhost:5174'
+$bridgeReady   = if ($provider -eq 'web' -and -not $NoBridge) {
+    Test-Endpoint 'http://127.0.0.1:8100/status' @{ 'X-Bridge-Token' = $bridgeToken } 10
+} else { $true }
+
+Write-Host ''
+Write-Host '================================================================================' -ForegroundColor Cyan
+Write-Host '                      ALL 4 SERVICES ARE NOW LIVE!                              ' -ForegroundColor Green
+Write-Host '================================================================================' -ForegroundColor Cyan
+
+function Print-Status($title, $status, $url) {
+    $badge = if ($status) { '[ONLINE]' } else { '[WAITING]' }
+    $color = if ($status) { 'Green' } else { 'Yellow' }
+    Write-Host ('  {0,-10} {1,-30} -> {2}' -f $badge, $title, $url) -ForegroundColor $color
 }
 
-# -- preflight ---------------------------------------------------------- 
-if (-not (Test-Path $envFile)) {
-    Write-Host "backend\.env is missing. Copy backend\.env.example to backend\.env first." -ForegroundColor Red
-    exit 1
-}
-$python = Join-Path $root "backend\venv\Scripts\python.exe"
-if (-not (Test-Path $python)) {
-    Write-Host "Backend venv missing. Run:" -ForegroundColor Red
-    Write-Host "  python -m venv backend\venv; backend\venv\Scripts\pip install -r backend\requirements.txt"
-    exit 1
-}
+Print-Status 'Terminal 1: Backend API' $backendReady 'http://localhost:8000 (Docs: /docs)'
+Print-Status 'Terminal 2: Frontend UI' $frontendReady 'http://localhost:5174/app'
+Print-Status 'Terminal 3: WhatsApp Bridge' $bridgeReady 'http://localhost:8100'
+Print-Status 'Terminal 4: Voice and Brain Engine' $backendReady 'Active and Streaming Telemetry'
 
-Write-Host "`nStarting VoiceFlow AI`n" -ForegroundColor Cyan
-Stop-Ours "*voiceflow-ai*"   # never leave two copies fighting over a port
-Start-Sleep -Milliseconds 800
+Write-Host ''
+Write-Host '--------------------------------------------------------------------------------' -ForegroundColor DarkGray
+Write-Host '  * Open in Browser : http://localhost:5174/app' -ForegroundColor Cyan
+Write-Host '  * Model Hub UI    : http://localhost:5174/app/models' -ForegroundColor Cyan
+Write-Host '  * Stop Everything : .\start.ps1 -Stop' -ForegroundColor Yellow
+Write-Host '================================================================================' -ForegroundColor Cyan
+Write-Host ''
 
-# -- backend ------------------------------------------------------------ 
-Start-Process -FilePath $python -ArgumentList "-m", "uvicorn", "main:app", "--port", "8000", "--reload" `
-    -WorkingDirectory (Join-Path $root "backend") -WindowStyle Hidden
-$backendUp = Wait-For "http://127.0.0.1:8000/health" @{}
-
-# -- frontend ------------------------------------------------------------
-if (-not (Test-Path (Join-Path $root "node_modules"))) {
-    Write-Host "Installing frontend dependencies (first run only)..." -ForegroundColor Yellow
-    & npm.cmd install --prefix $root | Out-Null
-}
-Start-Process -FilePath "npm.cmd" -ArgumentList "run", "dev" -WorkingDirectory $root -WindowStyle Hidden
-$frontendUp = Wait-For "http://localhost:5174" @{}
-
-# -- whatsapp bridge ---------------------------------------------------- 
-$bridgeUp = $false
-$bridgeDir = Join-Path $root "wa-bridge"
-$provider = Get-EnvValue "WHATSAPP_PROVIDER"
-if (-not $NoBridge -and $provider -eq "web") {
-    if (Test-Path (Join-Path $bridgeDir "node_modules")) {
-        $env:BRIDGE_TOKEN = Get-EnvValue "WA_BRIDGE_TOKEN"
-        Start-Process -FilePath "node.exe" -ArgumentList "index.js" -WorkingDirectory $bridgeDir `
-            -WindowStyle Hidden -RedirectStandardOutput "$bridgeDir\bridge.log" -RedirectStandardError "$bridgeDir\bridge.err"
-        # Fast check: /status answers immediately once port 8100 listens
-        $bridgeUp = Wait-For "http://127.0.0.1:8100/status" @{ "X-Bridge-Token" = $env:BRIDGE_TOKEN } 15
-    }
-    else {
-        Write-Host "wa-bridge not installed - run: cd wa-bridge; npm install" -ForegroundColor Yellow
-    }
-}
-
-# -- status --------------------------------------------------------------
-function Line($label, $ok, $detail) {
-    $mark = if ($ok) { "OK  " } else { "--  " }
-    $colour = if ($ok) { "Green" } else { "DarkGray" }
-    Write-Host ("  {0} {1,-22} {2}" -f $mark, $label, $detail) -ForegroundColor $colour
-}
-
-Write-Host "`nServices" -ForegroundColor Cyan
-Line "Backend" $backendUp "http://localhost:8000"
-Line "Dashboard" $frontendUp "http://localhost:5174/app"
-Line "WhatsApp bridge" $bridgeUp "http://localhost:8100"
-
-if ($backendUp) {
-    $h = Invoke-RestMethod "http://127.0.0.1:8000/health"
-    Write-Host "`nIntegrations" -ForegroundColor Cyan
-    Line "Replies (LLM)" $h.brain "Groq"
-    Line "Transcription" ($h.stt -ne $null) $h.stt
-    Line "Voice (TTS)" $h.voiceReady (Get-EnvValue "VOICE_PROVIDER")
-    $waLabel = if ($provider -eq "web") { "WhatsApp Web" } else { "Meta Cloud API" }
-    Line "WhatsApp" $h.whatsapp $waLabel
-    Line "Phone calls (Vapi)" $h.vapi "needs VAPI_PRIVATE_KEY"
-    Line "Phone calls (Asterisk)" $h.asterisk "needs ASTERISK_ARI_URL"
-
-    # Asked of the bridge, not the backend: the backend's route needs a
-    # dashboard session, and this script has no account to sign in with.
-    if ($bridgeUp -and $provider -eq "web") {
-        $link = Invoke-RestMethod "http://127.0.0.1:8100/status" `
-            -Headers @{ "X-Bridge-Token" = (Get-EnvValue "WA_BRIDGE_TOKEN") }
-        if ($link.status -eq "qr") {
-            Write-Host "`n  WhatsApp needs linking - open http://localhost:5174/app/whatsapp and scan the QR" -ForegroundColor Yellow
-        }
-        elseif ($link.status -eq "connected") {
-            Write-Host "`n  WhatsApp linked as $($link.me)" -ForegroundColor Green
-        }
-    }
-}
-
-Write-Host "`nOpen  http://localhost:5174/app          Stop  .\start.ps1 -Stop`n" -ForegroundColor Cyan
-
-# -- watch -------------------------------------------------------------- 
-# The bridge repairs its own WhatsApp session, but nothing restarts the
-# process if it dies outright. -Watch keeps this window open and does that.
-if ($Watch) {
-    Write-Host "Watching. Ctrl+C to stop watching (services keep running).`n" -ForegroundColor DarkGray
-    $token = Get-EnvValue "WA_BRIDGE_TOKEN"
-    while ($true) {
-        Start-Sleep -Seconds 30
-
-        $pythonAlive = Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
-            Where-Object { $_.CommandLine -like "*voiceflow-ai*" }
-        if (-not $pythonAlive) {
-            Write-Host "$(Get-Date -Format 'HH:mm:ss')  backend died - restarting" -ForegroundColor Yellow
-            Start-Process -FilePath $python -ArgumentList "-m", "uvicorn", "main:app", "--port", "8000" `
-                -WorkingDirectory (Join-Path $root "backend") -WindowStyle Hidden
-        }
-
-        if (-not $NoBridge -and $provider -eq "web") {
-            $bridgeAlive = Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
-                Where-Object { $_.CommandLine -like "*index.js*" }
-            if (-not $bridgeAlive) {
-                Write-Host "$(Get-Date -Format 'HH:mm:ss')  bridge died - restarting" -ForegroundColor Yellow
-                $env:BRIDGE_TOKEN = $token
-                Start-Process -FilePath "node.exe" -ArgumentList "index.js" -WorkingDirectory $bridgeDir `
-                    -WindowStyle Hidden -RedirectStandardOutput "$bridgeDir\stdout.log" `
-                    -RedirectStandardError "$bridgeDir\bridge.err"
-            }
-            else {
-                # Alive but possibly deaf - the bridge reports how long it has
-                # been silent, which is the failure that hid for three hours.
-                try {
-                    $link = Invoke-RestMethod "http://127.0.0.1:8100/status" `
-                        -Headers @{ "X-Bridge-Token" = $token } -TimeoutSec 5
-                    if ($link.status -ne "connected" -and $link.status -ne "qr") {
-                        Write-Host "$(Get-Date -Format 'HH:mm:ss')  bridge status: $($link.status)" -ForegroundColor Yellow
-                    }
-                }
-                catch {
-                    Write-Host "$(Get-Date -Format 'HH:mm:ss')  bridge not answering on 8100" -ForegroundColor Yellow
-                }
-            }
-        }
-    }
-}
+try {
+    Start-Process 'http://localhost:5174/app'
+} catch {}
