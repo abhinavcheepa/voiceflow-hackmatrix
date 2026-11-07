@@ -44,3 +44,5 @@ screenshots/
 *.db-wal
 *.db-shm
 *.patch
+
+.held_out_eval_lock
