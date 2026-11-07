@@ -30,11 +30,11 @@ def _headers() -> dict:
 async def status() -> dict:
     """Link state: starting | qr | connected | disconnected | auth_failure."""
     try:
-        async with httpx.AsyncClient(timeout=5) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(2.0, connect=2.0)) as client:
             r = await client.get(f"{get_bridge_url()}/status", headers=_headers())
             r.raise_for_status()
             return r.json()
-    except httpx.HTTPError as e:
+    except Exception as e:
         # A bridge that isn't running is a normal state, not an error worth
         # failing the dashboard over.
         return {"status": "offline", "error": str(e), "qr": None, "me": None}
