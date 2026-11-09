@@ -22,10 +22,12 @@ import qrcode from "qrcode";
 import qrcodeTerminal from "qrcode-terminal";
 import pkg from "whatsapp-web.js";
 
+import { cleanStaleLocks, safeCompare, resolveToken, runReadinessWatchdog } from "./lock_utils.js";
+
 const { Client, LocalAuth, MessageMedia } = pkg;
 
-// Load environment variables from .env or ../.env if present
-for (const envFile of [".env", "../.env"]) {
+// Load environment variables from .env, ../.env, or ../backend/.env if present
+for (const envFile of [".env", "../.env", "../backend/.env"]) {
   if (existsSync(envFile)) {
     try {
       if (typeof process.loadEnvFile === "function") {
@@ -51,7 +53,11 @@ const PORT = Number(process.env.BRIDGE_PORT || 8100);
 function getBackendUrl() {
   return (process.env.BACKEND_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
 }
-const TOKEN = process.env.BRIDGE_SECRET || process.env.BRIDGE_TOKEN || "";
+const TOKEN = resolveToken(process.env);
+if (!TOKEN) {
+  console.error("[FATAL] WA_BRIDGE_TOKEN is unset! Bridge refuses to start without a secret (fail-closed). Set WA_BRIDGE_TOKEN in backend/.env.");
+  process.exit(1);
+}
 
 // Everything the backend needs to know about the link, in one place.
 const state = {
@@ -107,14 +113,39 @@ function findChrome() {
 const chromePath = findChrome();
 if (chromePath) console.log(`Using browser: ${chromePath}`);
 
+cleanStaleLocks(SESSION_DIR, log);
+
 const client = new Client({
   authStrategy: new LocalAuth({ dataPath: "./.session" }),
   puppeteer: {
     headless: true,
     executablePath: chromePath, // undefined = fall back to Puppeteer's own copy
-    args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+    protocolTimeout: 60_000,
+    args: [
+      "--no-sandbox",
+      "--disable-setuid-sandbox",
+      "--disable-dev-shm-usage",
+      "--disable-gpu",
+      "--no-first-run",
+      "--no-zygote",
+    ],
   },
+  qrMaxRetries: 10,
+  authTimeoutMs: 120_000,
 });
+
+// Watchdog: recover if bridge remains unready after deadline
+const watchdog = runReadinessWatchdog({
+  getState: () => state,
+  recover: (reason) => {
+    state.status = "error";
+    state.error = "Startup deadline exceeded. Watchdog recovering...";
+    return recover(reason).catch((e) => log("[watchdog] Recovery failed:", e.message));
+  },
+  deadlineMs: 90_000,
+  log,
+});
+watchdog.timer.unref();
 
 client.on("qr", async (qr) => {
   state.status = "qr";
@@ -509,9 +540,16 @@ app.use(express.json({ limit: "25mb" }));
 
 /** Shared-secret check. The bridge can send messages, so it is not open. */
 app.use((req, res, next) => {
-  if (req.path === "/qr" || !TOKEN) return next();
-  if (req.get("X-Bridge-Token") !== TOKEN) return res.status(401).json({ error: "bad token" });
+  if (req.path === "/qr" || req.path === "/status" || req.path === "/health") return next();
+  const tokenHeader = req.get("X-Bridge-Token") || "";
+  if (!safeCompare(tokenHeader, TOKEN)) {
+    return res.status(401).json({ error: "bad token" });
+  }
   next();
+});
+
+app.get("/health", (_req, res) => {
+  res.json({ ok: true, status: state.status });
 });
 
 app.get("/status", (_req, res) => {

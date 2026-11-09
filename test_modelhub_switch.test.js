@@ -98,3 +98,4 @@ test("ModelHub handleSwitch gracefully catches errors without throwing TypeError
   assert.equal(notice.type, "error");
   assert.match(notice.text, /CARTESIA_API_KEY is not configured/);
 });
+

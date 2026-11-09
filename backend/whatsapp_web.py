@@ -14,17 +14,29 @@ import os
 
 import httpx
 
+import logging
+import os
+import hmac
+
+log = logging.getLogger("voiceflow.whatsapp_web")
+
 def get_bridge_url() -> str:
     return (os.getenv("WA_BRIDGE_URL") or "http://127.0.0.1:8100").rstrip("/")
-TOKEN = os.getenv("BRIDGE_SECRET") or os.getenv("WA_BRIDGE_TOKEN") or ""
 
+def get_bridge_token() -> str:
+    tok = os.getenv("WA_BRIDGE_TOKEN")
+    if not tok and os.getenv("BRIDGE_SECRET"):
+        log.warning("[DEPRECATION WARNING] BRIDGE_SECRET is deprecated; please use WA_BRIDGE_TOKEN instead.")
+        tok = os.getenv("BRIDGE_SECRET")
+    return tok or ""
 
 def configured() -> bool:
     return bool(get_bridge_url())
 
 
 def _headers() -> dict:
-    return {"X-Bridge-Token": TOKEN} if TOKEN else {}
+    tok = get_bridge_token()
+    return {"X-Bridge-Token": tok} if tok else {}
 
 
 async def status() -> dict:

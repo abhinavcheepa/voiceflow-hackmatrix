@@ -1,6 +1,7 @@
 """Tests for Part N5: WhatsApp Vision & Multimodal Image Processing.
 Privacy & Security: Opt-in per agent, EXIF stripping, size limits, mocks only.
 """
+import asyncio
 import io
 import pytest
 from unittest.mock import AsyncMock, patch, MagicMock
@@ -78,6 +79,9 @@ def test_whatsapp_handle_image_opt_out(monkeypatch):
 
         with patch.object(db, "add_message", return_value=123) as mock_add_msg, \
              patch.object(db, "auto_reply_block", return_value="blocked_for_test"), \
+             patch.object(db, "is_opted_out", return_value=False), \
+             patch.object(db, "auto_reply_global", return_value=True), \
+             patch.object(db, "get_setting", return_value="on"), \
              patch("vision.describe_image") as mock_desc:
 
             message = {
@@ -95,7 +99,7 @@ def test_whatsapp_handle_image_opt_out(monkeypatch):
             call_args = mock_add_msg.call_args[0]
             assert "Image processing is disabled" in call_args[3]
 
-    anyio.run(_test)
+    asyncio.run(_test())
 
 
 def test_describe_image_payload_and_mock_response():
@@ -132,4 +136,4 @@ def test_describe_image_payload_and_mock_response():
             assert any(item.get("type") == "image_url" for item in content_items)
             assert any("data:image/jpeg;base64," in item.get("image_url", {}).get("url", "") for item in content_items)
 
-    anyio.run(_test)
+    asyncio.run(_test())

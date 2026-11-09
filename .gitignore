@@ -41,6 +41,7 @@ backend/uploads/
 uploads/
 screenshots/
 *.bak
+*.backup_*
 *.db-wal
 *.db-shm
 *.patch

@@ -1,8 +1,10 @@
-"""Pytest configuration for VoiceFlow AI test suite."""
-
+"""Root pytest configuration forwarding to backend conftest."""
 import os
-import pytest
+import sys
+from pathlib import Path
 
-# Ensure tests run with offline mode by default so no test hangs on fastembed downloads
-os.environ.setdefault("VF_OFFLINE", "1")
+backend_dir = Path(__file__).resolve().parent / "backend"
+if str(backend_dir) not in sys.path:
+    sys.path.insert(0, str(backend_dir))
 
+from backend.conftest import *  # noqa: F401, F403

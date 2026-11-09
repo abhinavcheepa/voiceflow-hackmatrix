@@ -120,6 +120,7 @@ Start-Process cmd.exe -ArgumentList '/k', "`"$t2Bat`"" -WorkingDirectory $root -
 $bridgeDir = Join-Path $root 'wa-bridge'
 $provider = Get-EnvValue 'WHATSAPP_PROVIDER'
 $bridgeToken = Get-EnvValue 'WA_BRIDGE_TOKEN'
+if (-not $bridgeToken) { $bridgeToken = Get-EnvValue 'BRIDGE_SECRET' }
 
 if (-not $NoBridge -and $provider -eq 'web') {
     Write-Host '[3/4] Spawning Terminal 3: WhatsApp Web Bridge (:8100)...' -ForegroundColor Magenta
