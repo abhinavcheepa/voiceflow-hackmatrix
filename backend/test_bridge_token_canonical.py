@@ -10,6 +10,7 @@ from main import app
 def clean_token_env(monkeypatch):
     monkeypatch.delenv("ALLOW_UNSIGNED_WEBHOOKS", raising=False)
     monkeypatch.setenv("ENV", "production")
+    monkeypatch.setattr(whatsapp_web, "TOKEN", "")
 
 def test_canonical_wa_bridge_token_accepted(monkeypatch):
     client = TestClient(app)
