@@ -23,6 +23,8 @@ log = logging.getLogger("voiceflow.whatsapp_web")
 def get_bridge_url() -> str:
     return (os.getenv("WA_BRIDGE_URL") or "http://127.0.0.1:8100").rstrip("/")
 
+TOKEN = ""
+
 def get_bridge_token() -> str:
     global TOKEN
     tok = os.getenv("WA_BRIDGE_TOKEN")

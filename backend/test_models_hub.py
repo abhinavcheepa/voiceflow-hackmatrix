@@ -13,7 +13,15 @@ import db
 from provider_registry import PROVIDER_REGISTRY
 
 
-def _req(token: str | None = None) -> Request:
+TEST_VALID_TOKEN = "test_valid_modelhub_token"
+
+
+@pytest.fixture(autouse=True)
+def setup_auth(monkeypatch):
+    monkeypatch.setattr(auth, "API_TOKEN", TEST_VALID_TOKEN)
+
+
+def _req(token: str | None = TEST_VALID_TOKEN) -> Request:
     headers = []
     if token:
         headers.append((b"authorization", f"Bearer {token}".encode("utf-8")))

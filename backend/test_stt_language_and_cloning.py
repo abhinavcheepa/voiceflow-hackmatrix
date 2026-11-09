@@ -135,9 +135,10 @@ async def test_whatsapp_trace_logs_emitted(caplog):
 
 
 @pytest.mark.anyio
-async def test_voice_logging_actual_voice_used(caplog):
+async def test_voice_logging_actual_voice_used(caplog, monkeypatch):
     """Synthesize logs the exact voice used on every turn."""
     caplog.set_level(logging.INFO)
+    monkeypatch.setattr(voice, "PROVIDER", "edge")
 
     with patch("voice._edge_speak", new_callable=AsyncMock, return_value=b"fake-mp3"):
         await voice.synthesize("Namaste", language="Hindi", as_voice="hi-IN-SwaraNeural")
