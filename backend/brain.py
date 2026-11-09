@@ -963,7 +963,7 @@ def identity_rule() -> str:
     b_name = db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or ""
     o_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or ""
     o_name_hi = db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or ""
-    return identity_guard.build_identity_block("Front desk", b_name, o_name, o_name_hi)
+    return identity_guard.build_identity_block("Front desk", b_name, o_name, o_name_hi, gender=agent_gender())
 
 
 def gender_rule(gender: str) -> str:
@@ -1003,7 +1003,7 @@ _DEV_PAIRS = {
 }
 # Devanagari habitual participles ("करता") by explicit stem: Devanagari has no
 # capitals, so a generic -ता rule would turn the name "गीता" into "गीती".
-_DEV_STEMS = ("कर|सक|चाह|जान|समझ|दे|ले|बोल|देख|सुन|भेज|बता|रख|कह|पूछ|मान|सोच|"
+_DEV_STEMS = ("चल|कर|सक|चाह|जान|समझ|दे|ले|बोल|देख|सुन|भेज|बता|रख|कह|पूछ|मान|सोच|"
               "जा|आ|पढ़|लिख|ढूंढ|ढूँढ|मिल|बन|दिला|करवा")
 _HOON_LATIN = r"(\s+(?:nahi\s+)?(?:hoon|hun|hu|hoo)(?![A-Za-z]))"
 _HOON_DEV = rf"(\s+(?:हूँ|हूं|हु){_END})"
@@ -1268,8 +1268,9 @@ async def reply(phone: str, message: str, history: list[dict] | None = None,
     b_name = db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or ""
     o_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or ""
     o_name_hi = db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or ""
+    gender = agent_gender()
     preroute = identity_guard.check_identity_preroute(
-        message, business_name=b_name, owner_name=o_name, owner_name_hindi=o_name_hi, language=customer or "hi"
+        message, business_name=b_name, owner_name=o_name, owner_name_hindi=o_name_hi, gender=gender, language=customer or "hi"
     )
     if preroute:
         return preroute
@@ -1459,8 +1460,9 @@ async def reply_stream(phone: str, message: str, history: list[dict] | None = No
     b_name = db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or ""
     o_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or ""
     o_name_hi = db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or ""
+    gender = agent_gender()
     preroute = identity_guard.check_identity_preroute(
-        message, business_name=b_name, owner_name=o_name, owner_name_hindi=o_name_hi, language=customer or "hi"
+        message, business_name=b_name, owner_name=o_name, owner_name_hindi=o_name_hi, gender=gender, language=customer or "hi"
     )
     if preroute:
         yield preroute

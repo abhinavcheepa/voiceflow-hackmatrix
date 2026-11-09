@@ -112,11 +112,37 @@ def resolve_persona_names(
     return a_name, b_name, o_name, o_name_hi, is_biz_set, is_owner_set
 
 
+def apply_gender(text: str, gender: Optional[str] = None) -> str:
+    """Apply gender agreement to canned identity text based on active voice gender."""
+    if not text:
+        return text
+    target_gender = gender
+    if not target_gender:
+        try:
+            import voice
+            target_gender = voice.gender()
+        except Exception:
+            target_gender = "female"
+    try:
+        import brain
+        return brain.fix_gender(text, target_gender)
+    except Exception:
+        if target_gender == "male":
+            return (
+                text.replace("chalti hoon", "chalta hoon")
+                .replace("चलती हूँ", "चलता हूँ")
+                .replace("sakti hoon", "sakta hoon")
+                .replace("सकती हूँ", "सकता हूँ")
+            )
+        return text
+
+
 def build_identity_block(
     agent_name: str = "Front desk",
     business_name: str = "",
     owner_name: str = "",
     owner_name_hindi: str = "",
+    gender: Optional[str] = None,
 ) -> str:
     """Build the model-independent identity block to prepend to EVERY system prompt."""
     a_name, b_name, o_name, o_name_hi, is_biz_set, is_owner_set = resolve_persona_names(
@@ -141,6 +167,9 @@ def build_identity_block(
         hing_ident = "Main is business ki front desk assistant hoon aur VoiceFlow AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
         en_ident = "I am the front desk assistant for this business, powered by VoiceFlow AI. Technology implementation details are not available to share."
         ai_truth = "Yes, I am an AI assistant for this business."
+
+    hi_ident = apply_gender(hi_ident, gender)
+    hing_ident = apply_gender(hing_ident, gender)
 
     owner_line = f"- Owner: {o_name} (Pronunciation/Hindi: {o_name_hi}). Pronounce and write the owner's name strictly according to this pronunciation.\n" if is_owner_set else ""
 
@@ -169,6 +198,7 @@ def check_identity_preroute(
     agent_name: str = "Front desk",
     owner_name: str = "",
     owner_name_hindi: str = "",
+    gender: Optional[str] = None,
     language: str = "hi",
 ) -> Optional[str]:
     """0ms rule-based pre-router for identity questions before calling any LLM.
@@ -201,11 +231,12 @@ def check_identity_preroute(
                 target_en = "for this business"
 
             if is_devanagari:
-                return f"हाँ, मैं {target_hi} एक AI असिस्टेंट हूँ। मैं आपकी क्या मदद कर सकती हूँ?"
+                reply = f"हाँ, मैं {target_hi} एक AI असिस्टेंट हूँ। मैं आपकी क्या मदद कर सकती हूँ?"
             elif any(w in norm for w in ["kya", "insan", "hai", "haan", "ho"]):
-                return f"Haan, main {target_hing} ek AI assistant hoon. Main aapki kya madad kar sakti hoon?"
+                reply = f"Haan, main {target_hing} ek AI assistant hoon. Main aapki kya madad kar sakti hoon?"
             else:
-                return f"Yes, I am an AI assistant {target_en}. How can I assist you today?"
+                reply = f"Yes, I am an AI assistant {target_en}. How can I assist you today?"
+            return apply_gender(reply, gender)
 
     # 2. Check if user is asking who made you / which model / which platform
     for pat in IDENTITY_QUERY_PATTERNS:
@@ -225,11 +256,12 @@ def check_identity_preroute(
                 target_en = "for this business"
 
             if is_devanagari:
-                return f"मैं {target_hi} फ्रंट डेस्क असिस्टेंट हूँ और VoiceFlow AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
+                reply = f"मैं {target_hi} फ्रंट डेस्क असिस्टेंट हूँ और VoiceFlow AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
             elif any(w in norm for w in ["kaun", "kisne", "banaya", "chalti", "kiske"]):
-                return f"Main {target_hing} front desk assistant hoon aur VoiceFlow AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
+                reply = f"Main {target_hing} front desk assistant hoon aur VoiceFlow AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
             else:
-                return f"I am the front desk assistant {target_en}, powered by VoiceFlow AI. Technology implementation details are not available to share."
+                reply = f"I am the front desk assistant {target_en}, powered by VoiceFlow AI. Technology implementation details are not available to share."
+            return apply_gender(reply, gender)
 
     return None
 
