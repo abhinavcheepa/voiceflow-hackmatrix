@@ -26,7 +26,6 @@ def get_bridge_url() -> str:
 TOKEN = ""
 
 def get_bridge_token() -> str:
-    global TOKEN
     tok = os.getenv("WA_BRIDGE_TOKEN")
     if not tok and os.getenv("BRIDGE_SECRET"):
         log.warning("[DEPRECATION WARNING] BRIDGE_SECRET is deprecated; please use WA_BRIDGE_TOKEN instead.")
@@ -34,8 +33,6 @@ def get_bridge_token() -> str:
     if not tok and TOKEN:
         tok = TOKEN
     return tok or ""
-
-TOKEN = get_bridge_token()
 
 def configured() -> bool:
     return bool(get_bridge_url())
