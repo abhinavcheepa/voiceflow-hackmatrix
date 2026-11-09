@@ -266,6 +266,10 @@ def sanitize_model_output(
         target_role_hing = "is business ki"
         target_role_en = "for this business"
 
+    # Normalize phonetic Devanagari corruptions of owner name
+    if o_name in DEFAULT_PRONUNCIATION_LEXICON or o_name in ("Abhinav", ""):
+        reply = re.sub(r"(?:एबनवी|अब्नवी|अबनवी)", "अभिनव", reply)
+
     # Check for forbidden vendor/model tokens
     found_leak = False
     for vendor in FORBIDDEN_VENDORS:

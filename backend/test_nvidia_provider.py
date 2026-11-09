@@ -21,6 +21,7 @@ def test_nvidia_disabled_by_default(monkeypatch):
 
 def test_nvidia_in_failover_chain_when_enabled(monkeypatch):
     """When NVIDIA_ENABLED=1, NVIDIA provider is added behind primary/secondary in chat_providers."""
+    monkeypatch.delenv("VF_TEST_MODE", raising=False)
     monkeypatch.setenv("NVIDIA_ENABLED", "1")
     monkeypatch.setenv("NVIDIA_KEY_LLM_1", "nvapi-mock-key-1")
     monkeypatch.setenv("NVIDIA_KEY_LLM_2", "nvapi-mock-key-2")
@@ -60,6 +61,7 @@ import anyio
 def test_failover_to_nvidia_when_primary_down(monkeypatch):
     """When primary provider fails with 500, failover to NVIDIA executes and succeeds."""
     async def _test():
+        monkeypatch.delenv("VF_TEST_MODE", raising=False)
         monkeypatch.setenv("NVIDIA_ENABLED", "1")
         monkeypatch.setenv("NVIDIA_KEY_LLM_1", "nvapi-mock-key")
         monkeypatch.setenv("NVIDIA_MODEL_LLM", "nvidia/nemotron-3.5-lightning-30b-a3b")
@@ -91,6 +93,7 @@ def test_failover_to_nvidia_when_primary_down(monkeypatch):
 def test_nvidia_timeout_fails_over_to_next(monkeypatch):
     """If NVIDIA times out, the failover chain continues to the next provider."""
     async def _test():
+        monkeypatch.delenv("VF_TEST_MODE", raising=False)
         monkeypatch.setenv("NVIDIA_ENABLED", "1")
         monkeypatch.setenv("NVIDIA_KEY_LLM_1", "nvapi-mock-key-1")
         monkeypatch.setenv("FALLBACK_BASE_URL", "https://mock.fallback.com/v1")
