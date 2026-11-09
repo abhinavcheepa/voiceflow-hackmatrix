@@ -22,6 +22,8 @@ def test_nvidia_disabled_by_default(monkeypatch):
 def test_nvidia_in_failover_chain_when_enabled(monkeypatch):
     """When NVIDIA_ENABLED=1, NVIDIA provider is added behind primary/secondary in chat_providers."""
     monkeypatch.delenv("VF_TEST_MODE", raising=False)
+    monkeypatch.setattr(brain, "CHAT_BASE_URL", brain.GROQ_URL)
+    monkeypatch.setattr(brain, "CHAT_MODEL", "openai/gpt-oss-20b")
     monkeypatch.setenv("NVIDIA_ENABLED", "1")
     monkeypatch.setenv("NVIDIA_KEY_LLM_1", "nvapi-mock-key-1")
     monkeypatch.setenv("NVIDIA_KEY_LLM_2", "nvapi-mock-key-2")
