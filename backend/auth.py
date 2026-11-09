@@ -34,6 +34,7 @@ if IS_PROD and not API_TOKEN:
 # 2. Authenticate using their own webhook secret / one-time ticket
 _OPEN_PATHS = frozenset({
     "/health",
+    "/health/ready",
     "/api/events",                # Verified via one-time ticket inside events.sse_endpoint
     "/api/vapi/webhook",          # Verified via X-Vapi-Secret
     "/api/whatsapp/webhook",      # Verified via Meta verify token / signature

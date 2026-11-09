@@ -72,7 +72,7 @@ export default function ModelHub() {
         <div className="rounded-xl border border-line bg-panel p-3.5">
           <p className="text-[11px] font-medium text-dim uppercase tracking-wider">Active LLM Model</p>
           <p className="mt-1 text-sm font-semibold text-white truncate">
-            {activeLlm?.name || hub?.active?.llm || "Loading..."}
+            {hub?.active?.llm_name || activeLlm?.name || hub?.active?.llm || "Loading..."}
           </p>
           <div className="mt-2 flex items-center gap-2">
             <span className="inline-flex items-center gap-1 rounded-md bg-aqua/10 px-2 py-0.5 text-[10px] font-medium text-aqua">
@@ -89,7 +89,7 @@ export default function ModelHub() {
         <div className="rounded-xl border border-line bg-panel p-3.5">
           <p className="text-[11px] font-medium text-dim uppercase tracking-wider">Active TTS Voice Engine</p>
           <p className="mt-1 text-sm font-semibold text-white truncate">
-            {activeTts?.name || "Microsoft Edge Neural"}
+            {hub?.active?.tts_name || activeTts?.name || "Microsoft Edge Neural"}
           </p>
           <div className="mt-2 flex items-center gap-2">
             <span className="inline-flex items-center gap-1 rounded-md bg-aqua/10 px-2 py-0.5 text-[10px] font-medium text-aqua">
@@ -106,7 +106,10 @@ export default function ModelHub() {
         <div className="rounded-xl border border-line bg-panel p-3.5">
           <p className="text-[11px] font-medium text-dim uppercase tracking-wider">Active STT Audio Ear</p>
           <p className="mt-1 text-sm font-semibold text-white truncate">
-            {activeStt?.name || "Groq Whisper Large V3 Turbo"}
+            {hub?.active?.stt_name || activeStt?.name || "Groq Whisper Large V3 Turbo"}
+          </p>
+          <p className="text-[10px] text-dim font-mono mt-0.5 truncate">
+            Model: {hub?.active?.stt_model || "whisper-large-v3-turbo"}
           </p>
           <div className="mt-2 flex items-center gap-2">
             <span className="inline-flex items-center gap-1 rounded-md bg-aqua/10 px-2 py-0.5 text-[10px] font-medium text-aqua">

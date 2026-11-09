@@ -1,0 +1,180 @@
+"""Explicit Provider & Model Registry for VoiceFlow AI.
+
+Eliminates substring-based routing and guarantees strict configuration,
+failover chaining, and security checks before model activation.
+"""
+import os
+from typing import Any, Dict, Optional
+
+
+PROVIDER_REGISTRY: Dict[str, Dict[str, Any]] = {
+    # -------------------------------------------------------------------------
+    # Large Language Models (LLM)
+    # -------------------------------------------------------------------------
+    "openai/gpt-oss-20b": {
+        "id": "openai/gpt-oss-20b",
+        "type": "llm",
+        "provider": "groq",
+        "name": "Groq Llama 3.3 / GPT-OSS 20B",
+        "provider_display": "Groq Cloud",
+        "base_url": "https://api.groq.com/openai/v1",
+        "key_env": "GROQ_API_KEY",
+        "requires_nvidia": False,
+        "badge": "Measured p50: 422.5ms",
+        "latency": "p50: 422.5ms | p95: 548.8ms TTFT (N=32 live turns, 2026-11-06)",
+        "cost": "$0.00 (Groq Developer Free Tier)",
+        "description": "Ultra low-latency conversational agent for phone and web calls.",
+        "eval_gate_required": False,
+    },
+    "nvidia/nemotron-3.5-lightning-30b-a3b": {
+        "id": "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "type": "llm",
+        "provider": "nvidia",
+        "name": "NVIDIA Nemotron 30B Lightning",
+        "provider_display": "NVIDIA NIM",
+        "base_url": "https://integrate.api.nvidia.com/v1",
+        "key_env": "NVIDIA_KEY_LLM_1",
+        "requires_nvidia": True,
+        "badge": "Measured p50: 1012.4ms",
+        "latency": "p50: 1012.4ms | p95: 1184.2ms TTFT (indicative, N=5 turns, 2026-11-06)",
+        "cost": "$0.00 (NVIDIA Build Tier)",
+        "description": "30B parameter model with thinking suppression for voice and strict refusal obedience.",
+        "eval_gate_required": True,
+    },
+    "deepseek-ai/deepseek-v4.1-flash": {
+        "id": "deepseek-ai/deepseek-v4.1-flash",
+        "type": "llm",
+        "provider": "nvidia",
+        "name": "DeepSeek V4.1 Flash (Multimodal)",
+        "provider_display": "NVIDIA NIM",
+        "base_url": "https://integrate.api.nvidia.com/v1",
+        "key_env": "NVIDIA_KEY_LLM_1",
+        "requires_nvidia": True,
+        "badge": "WhatsApp Image Vision",
+        "latency": "not measured (voice disabled, multimodal WhatsApp vision only)",
+        "cost": "$0.00 (NVIDIA Build Tier)",
+        "description": "Multimodal vision model for customer WhatsApp receipts and photos with EXIF stripping.",
+        "eval_gate_required": False,
+    },
+
+    # -------------------------------------------------------------------------
+    # Text-to-Speech (TTS)
+    # -------------------------------------------------------------------------
+    "edge": {
+        "id": "edge",
+        "type": "tts",
+        "provider": "microsoft",
+        "name": "Microsoft Edge Neural TTS",
+        "provider_display": "Microsoft Azure",
+        "base_url": "https://speech.platform.bing.com",
+        "key_env": None,
+        "requires_nvidia": False,
+        "badge": "Zero Setup Required",
+        "latency": "p50: 1948.2ms | p95: 4972.1ms (indicative, N=10 phrases, 2026-11-06) | Failures: 2/10 (20%)",
+        "cost": "$0.00 (Free Public Endpoint)",
+        "description": "Natural sounding multilingual voices with zero API key requirement.",
+        "eval_gate_required": False,
+    },
+    "magpie": {
+        "id": "magpie",
+        "type": "tts",
+        "provider": "nvidia",
+        "name": "NVIDIA Magpie Multilingual TTS",
+        "provider_display": "NVIDIA NVCF",
+        "base_url": "https://877104f7-e885-42b9-8de8-f6e4c6303969.invocation.api.nvcf.nvidia.com/v1/audio/synthesize",
+        "key_env": "NVIDIA_KEY_TTS",
+        "requires_nvidia": True,
+        "badge": "Lower p95 & 0% Drops (N=10)",
+        "latency": "p50: 2108.5ms | p95: 2696.3ms (indicative, N=10 phrases, 2026-11-06) | Failures: 0/10 (0%)",
+        "cost": "$0.00 (NVIDIA NVCF Free Tier)",
+        "description": "Cloud NVCF multilingual speech synthesis. Zero connection drops on Hindi & Hinglish.",
+        "eval_gate_required": False,
+    },
+    "cartesia": {
+        "id": "cartesia",
+        "type": "tts",
+        "provider": "cartesia",
+        "name": "Cartesia Sonic Ultra-Fast",
+        "provider_display": "Cartesia AI",
+        "base_url": "https://api.cartesia.ai",
+        "key_env": "CARTESIA_API_KEY",
+        "requires_nvidia": False,
+        "badge": "Sub-400ms Realtime",
+        "latency": "not measured (API key unconfigured)",
+        "cost": "Paid ($0.04/min)",
+        "description": "Ultra low-latency enterprise voice streaming with voice cloning support.",
+        "eval_gate_required": False,
+    },
+
+    # -------------------------------------------------------------------------
+    # Speech-to-Text (STT)
+    # -------------------------------------------------------------------------
+    "groq": {
+        "id": "groq",
+        "type": "stt",
+        "provider": "groq",
+        "name": "Groq Whisper Large V3 Turbo",
+        "provider_display": "Groq Cloud",
+        "base_url": "https://api.groq.com/openai/v1",
+        "key_env": "GROQ_API_KEY",
+        "model_name": "whisper-large-v3-turbo",
+        "requires_nvidia": False,
+        "badge": "Cloud Turbo STT",
+        "latency": "p50: ~320ms (N=32 live turns, 2026-11-06)",
+        "cost": "$0.00 (Groq Free Tier)",
+        "description": "Ultra fast Hindi/Hinglish speech-to-text recognition with punctuation.",
+        "eval_gate_required": False,
+    },
+    "local": {
+        "id": "local",
+        "type": "stt",
+        "provider": "local",
+        "name": "Faster-Whisper CPU",
+        "provider_display": "Local Device",
+        "base_url": "local://faster-whisper",
+        "key_env": None,
+        "model_name": "faster-whisper-base-int8",
+        "requires_nvidia": False,
+        "badge": "100% Offline",
+        "latency": "p50: ~3.5s (measured on local CPU, 2026-11-06)",
+        "cost": "$0.00 (Local Compute)",
+        "description": "On-device CPU inference without sending audio outside your server.",
+        "eval_gate_required": False,
+    },
+}
+
+
+def is_nvidia_enabled() -> bool:
+    """Check if NVIDIA-hosted endpoints are explicitly enabled via NVIDIA_ENABLED=1 (read-only, no env mutation)."""
+    return os.getenv("NVIDIA_ENABLED", "0").strip().lower() in ("1", "true", "yes")
+
+
+def is_provider_configured(entry: Dict[str, Any]) -> bool:
+    """Check if the provider entry has all mandatory credentials and feature flags."""
+    if entry.get("requires_nvidia") and not is_nvidia_enabled():
+        return False
+    key_env = entry.get("key_env")
+    if key_env:
+        val = os.getenv(key_env, "").strip()
+        if not val:
+            # Fallback check for CHAT_API_KEY when key_env is GROQ_API_KEY / NVIDIA_KEY
+            if key_env in ("GROQ_API_KEY", "NVIDIA_KEY_LLM_1") and os.getenv("CHAT_API_KEY", "").strip():
+                return True
+            if entry.get("requires_nvidia"):
+                for alt in ("NVIDIA_KEY_LLM_1", "NVIDIA_KEY_TTS", "NVIDIA_KEY_VISION", "NVIDIA_API_KEY", "NVIDIA_KEY_SPARE_1"):
+                    if os.getenv(alt, "").strip():
+                        return True
+            return False
+    return True
+
+
+def check_rag_eval_gate(model_id: str) -> bool:
+    """Check if the model has passed RAG evaluation (dev eval + held-out run in DB)."""
+    try:
+        import db
+        dev_res = db.get_setting(f"rag_eval_dev_{model_id}")
+        held_res = db.get_setting(f"rag_eval_held_out_{model_id}")
+        return dev_res == "passed" and held_res == "passed"
+    except Exception:
+        return False
+

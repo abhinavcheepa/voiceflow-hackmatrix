@@ -12,7 +12,11 @@ log = logging.getLogger("voiceflow.db")
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
-DB_PATH = os.getenv("DB_PATH") or os.getenv("DATABASE_PATH") or os.path.join(os.path.dirname(__file__), "voiceflow.db")
+_raw_db_path = os.getenv("DB_PATH") or os.getenv("DATABASE_PATH") or "voiceflow.db"
+if not os.path.isabs(_raw_db_path):
+    DB_PATH = os.path.normpath(os.path.join(os.path.dirname(__file__), _raw_db_path))
+else:
+    DB_PATH = _raw_db_path
 if os.path.dirname(DB_PATH):
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 
@@ -287,11 +291,18 @@ SUCCESS_OUTCOMES = ("Booked", "Lead captured", "Answered")
 
 @contextmanager
 def connect():
+    if os.getenv("VF_TEST_MODE") == "1" or "PYTEST_CURRENT_TEST" in os.environ:
+        prod_db = os.path.normpath(os.path.abspath(os.path.join(os.path.dirname(__file__), "voiceflow.db")))
+        curr_db = os.path.normpath(os.path.abspath(DB_PATH))
+        if curr_db == prod_db:
+            raise RuntimeError(
+                f"FATAL TEST SAFETY ERROR: Attempted connection to production database '{prod_db}'! "
+                f"All tests MUST use an isolated temporary database."
+            )
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 5000")
-    conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA synchronous = NORMAL")
     try:
         yield conn
@@ -697,7 +708,7 @@ def add_message(phone: str, sender: str, kind: str, body: str, seconds: int | No
     phone = normalize_phone(phone)
     now = at or datetime.now(timezone.utc).isoformat()
     with connect() as conn:
-        initial_ar = 0 if is_opted_out(phone) else 1
+        initial_ar = 0 if is_opted_out(phone, conn=conn) else 1
         conn.execute(
             """INSERT INTO conversations (name, phone, language, updated_at, auto_reply) VALUES (?,?,?,?,?)
                ON CONFLICT(phone) DO UPDATE SET
@@ -861,10 +872,12 @@ def should_auto_reply(phone: str) -> bool:
 DEFAULT_AGENT = {
     "name": "Front desk",
     "prompt": (
-        "You answer for the business. Be warm and efficient, like a good shop "
-        "owner — not a call-centre script. Answer questions about timings, "
-        "pricing and availability, and take bookings. Never invent prices, "
-        "stock or appointment slots you were not given."
+        "You answer for the business as the front desk assistant at VoiceFlow AI. "
+        "Be warm and efficient, like a good shop owner — not a call-centre script. "
+        "Identity: You are the front desk assistant for the business at VoiceFlow AI. "
+        "Never say you are Nemotron, NVIDIA, or an external AI model. "
+        "Answer questions about timings, pricing and availability, and take bookings. "
+        "Never invent prices, stock or appointment slots you were not given."
     ),
     "greeting": "Namaste! Main aapki kya madad kar sakti hoon?",
     "language": "Hindi",
@@ -2081,11 +2094,14 @@ def opt_in(phone: str) -> None:
         conn.execute("UPDATE conversations SET auto_reply = 1 WHERE phone = ?", (norm,))
 
 
-def is_opted_out(phone: str) -> bool:
+def is_opted_out(phone: str, conn: sqlite3.Connection | None = None) -> bool:
     """Check if phone is in suppression list."""
     norm = normalize_phone(phone)
     if not norm:
         return False
+    if conn is not None:
+        row = conn.execute("SELECT 1 FROM opt_outs WHERE phone = ?", (norm,)).fetchone()
+        return bool(row)
     with connect() as conn:
         row = conn.execute("SELECT 1 FROM opt_outs WHERE phone = ?", (norm,)).fetchone()
         return bool(row)

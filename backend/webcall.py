@@ -30,8 +30,8 @@ import voice
 
 log = logging.getLogger("voiceflow.webcall")
 
-BUSINESS_NAME = os.getenv("BUSINESS_NAME", "our business")
-OWNER_NAME = os.getenv("OWNER_NAME", "the owner")
+BUSINESS_NAME = os.getenv("BUSINESS_NAME", "")
+OWNER_NAME = os.getenv("OWNER_NAME", "")
 
 # Spoken conversation needs a different brief from WhatsApp: no formatting, no
 # lists, and short enough that the caller isn't left waiting.
@@ -217,24 +217,38 @@ class Session:
 
     @property
     def prompt(self) -> str:
-        # The agent's own name wins over BUSINESS_NAME from .env — otherwise
-        # every agent introduces itself as whatever the env file says, which is
-        # how "VoiceFlow Demo" ended up answering as a dental clinic.
+        import identity_guard
+        agent_name = self.agent.get("name") or "Front desk"
+        business_name = (
+            self.agent.get("business_name")
+            or db.get_setting("business_name")
+            or os.getenv("BUSINESS_NAME")
+            or ""
+        )
+        owner_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or ""
+        owner_name_hindi = db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or ""
+        id_block = identity_guard.build_identity_block(
+            agent_name=agent_name,
+            business_name=business_name,
+            owner_name=owner_name,
+            owner_name_hindi=owner_name_hindi,
+        )
         if self.assistant:
             base = ASSISTANT_PROMPT.format(owner=OWNER_NAME,
-                                           business=self.agent.get("name") or BUSINESS_NAME)
+                                           business=business_name)
             if self.numbers:
                 said = ", ".join(f"{n[:-10]} {n[-10:-5]} {n[-5:]}" for n in self.numbers)
                 base += (f"\nNUMBERS the owner has said in this call (latest last): {said}. "
                          "Use these — don't ask for them again.")
-            return base
+            return f"{id_block}\n\n{base}"
         persona = self.agent.get("prompt", "")
         base = CALL_PROMPT.format(
-            business=self.agent.get("name") or BUSINESS_NAME,
+            business=business_name,
             owner=OWNER_NAME,
             persona=f"{persona}\n\n{brain.facts_block(self.agent.get('facts'))}".strip(),
         )
-        return f"{base}\n\n{self.memory}" if self.memory else base
+        full = f"{id_block}\n\n{base}"
+        return f"{full}\n\n{self.memory}" if self.memory else full
 
     @property
     def greeting(self) -> str:
@@ -657,6 +671,16 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
 
     session.active_turn_task = asyncio.current_task()
     try:
+        # 0ms rule-based pre-router for identity queries
+        import identity_guard
+        b_name = session.agent.get("business_name") or BUSINESS_NAME
+        preroute = identity_guard.check_identity_preroute(heard, business_name=b_name, language=session.language)
+        if preroute:
+            session.add("user", heard)
+            session.add("assistant", preroute)
+            await speak(ws, session, preroute, stt_ms=stt_ms)
+            return
+
         # Context trimming: owner assistant gets capped history and no KB dump
         if session.assistant:
             history_turns = session.history[-4:] if len(session.history) > 4 else session.history[:-1]

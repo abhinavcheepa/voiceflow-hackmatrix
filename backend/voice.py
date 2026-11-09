@@ -400,7 +400,8 @@ async def synthesize(text: str, language: str | None = None,
             try:
                 audio = await _edge_speak(text, vid, locale)
             except Exception as edge_err:
-                if os.getenv("NVIDIA_KEY_TTS"):
+                nv_enabled = os.getenv("NVIDIA_ENABLED", "0").lower() in ("1", "true", "yes")
+                if nv_enabled and os.getenv("NVIDIA_KEY_TTS"):
                     log.warning("Edge TTS failed (%s), attempting Magpie TTS fallback", edge_err)
                     audio = await _magpie_speak(text, vid, locale)
                 else:
@@ -584,7 +585,7 @@ def _to_magpie_locale(locale: str) -> str:
 
 async def _magpie_speak(text: str, vid: str = "", locale: str = "hi-IN") -> bytes:
     """Synthesize speech via NVIDIA Magpie Multilingual TTS (NVCF endpoint)."""
-    key = os.getenv("NVIDIA_KEY_TTS", "").strip()
+    key = (os.getenv("NVIDIA_KEY_TTS") or os.getenv("NVIDIA_API_KEY") or "").strip()
     if not key:
         raise RuntimeError("No NVIDIA_KEY_TTS set for Magpie TTS")
     url = os.getenv(

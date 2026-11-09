@@ -71,18 +71,29 @@ FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "")
 def chat_providers() -> list[dict]:
     """Ordered chat endpoints to try. Each is tried in turn until one answers,
     so a provider outage degrades to the next instead of dropping the reply."""
-    chat_key = os.getenv("CHAT_API_KEY") or CHAT_API_KEY
-    providers = [{"base": os.getenv("CHAT_BASE_URL") or CHAT_BASE_URL, "key": chat_key, "model": os.getenv("CHAT_MODEL") or CHAT_MODEL}]
-    # A second Groq model catches model-retirement and per-minute exhaustion.
-    groq_k = os.getenv("GROQ_API_KEY") or GROQ_KEY
-    fb_chat_model = os.getenv("CHAT_FALLBACK_MODEL") or CHAT_FALLBACK_MODEL
-    primary_model = os.getenv("CHAT_MODEL") or CHAT_MODEL
-    if chat_key == groq_k and fb_chat_model != primary_model:
+    chat_key = CHAT_API_KEY or os.getenv("CHAT_API_KEY", "")
+    primary_base = (CHAT_BASE_URL or os.getenv("CHAT_BASE_URL", "")).rstrip("/")
+    primary_model = CHAT_MODEL or os.getenv("CHAT_MODEL", "")
+    providers = [{"base": primary_base, "key": chat_key, "model": primary_model}]
+
+    groq_k = GROQ_KEY or os.getenv("GROQ_API_KEY")
+    fb_chat_model = CHAT_FALLBACK_MODEL or os.getenv("CHAT_FALLBACK_MODEL")
+
+    # If primary is NVIDIA, add Groq primary as failover backup
+    if "nvidia.com" in primary_base and groq_k:
+        providers.append({
+            "base": GROQ_URL,
+            "key": groq_k,
+            "model": fb_chat_model or "openai/gpt-oss-20b",
+            "name": "groq_fallback",
+        })
+    elif chat_key == groq_k and fb_chat_model != primary_model:
+        # A second Groq model catches model-retirement and per-minute exhaustion
         providers.append({"base": GROQ_URL, "key": groq_k, "model": fb_chat_model})
 
     # NVIDIA-hosted models as optional providers behind the existing failover chain
-    nv_enabled = os.getenv("NVIDIA_ENABLED", "0").lower() in ("1", "true", "yes")
-    if nv_enabled:
+    nv_enabled = (os.getenv("NVIDIA_ENABLED", "0").lower() in ("1", "true", "yes")) and not os.getenv("VF_TEST_MODE")
+    if nv_enabled and "nvidia.com" not in primary_base:
         nv_base = (os.getenv("NVIDIA_BASE_URL") or "https://integrate.api.nvidia.com/v1").rstrip("/")
         nv_model = os.getenv("NVIDIA_MODEL_LLM") or "nvidia/nemotron-3.5-lightning-30b-a3b"
         nv_k1 = (os.getenv("NVIDIA_KEY_LLM_1") or "").strip()
@@ -104,7 +115,7 @@ def chat_providers() -> list[dict]:
                 "name": "nvidia_llm_2",
             })
 
-    # A different provider catches a full Groq outage — only if configured.
+    # A different provider catches a full outage — only if configured.
     fb_base = os.getenv("FALLBACK_BASE_URL") or FALLBACK_BASE_URL
     fb_key = os.getenv("FALLBACK_API_KEY") or FALLBACK_API_KEY
     fb_model = os.getenv("FALLBACK_MODEL") or FALLBACK_MODEL
@@ -124,8 +135,8 @@ WHISPER_MODEL = os.getenv("WHISPER_MODEL") or os.getenv("LOCAL_STT_MODEL") or "b
 WHISPER_COMPUTE = os.getenv("WHISPER_COMPUTE") or "int8"
 LOCAL_STT_MODEL = WHISPER_MODEL
 
-BUSINESS_NAME = os.getenv("BUSINESS_NAME", "our business")
-OWNER_NAME = os.getenv("OWNER_NAME", "the owner")
+BUSINESS_NAME = os.getenv("BUSINESS_NAME", "")
+OWNER_NAME = os.getenv("OWNER_NAME", "")
 
 STYLE_KEY = "writing_style"
 
@@ -262,7 +273,28 @@ def system_prompt(customer: str | None = None, agent: dict | None = None,
     """
     style = db.get_setting(STYLE_KEY) or DEFAULT_STYLE
     agent = agent or db.get_agent() or {}
-    business = agent.get("name") or BUSINESS_NAME
+    agent_name = (agent.get("name") or "Front desk").strip()
+    owner_name = (db.get_setting("owner_name") or os.getenv("OWNER_NAME") or "").strip()
+    owner_name_hindi = (db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or "").strip()
+    if agent and "business_name" in agent:
+        raw_business = (agent.get("business_name") or "").strip()
+    else:
+        raw_business = (db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or "").strip()
+
+    a_name, business, owner_name, o_name_hi, is_biz_set, is_owner_set = identity_guard.resolve_persona_names(
+        agent_name, raw_business, owner_name, owner_name_hindi
+    )
+
+    if is_biz_set and is_owner_set:
+        identity_intro = f"on behalf of {owner_name}, who runs {business}."
+    elif is_biz_set:
+        identity_intro = f"on behalf of {business}."
+    elif is_owner_set:
+        identity_intro = f"on behalf of {owner_name} as their {agent_name} assistant."
+    else:
+        identity_intro = f"as the {agent_name} assistant for this business."
+
+    identity_instructions = identity_guard.build_identity_block(agent_name, business, owner_name, o_name_hi)
     persona = agent.get("prompt", "").strip()
     facts = facts_block(agent.get("facts"))
 
@@ -275,14 +307,17 @@ def system_prompt(customer: str | None = None, agent: dict | None = None,
     )
     if goal:
         # The owner started this chat for a reason; keep steering toward it.
-        who += (f"\n\nYOUR GOAL in this conversation (set by {OWNER_NAME}): {goal}\n"
+        who_goal_owner = owner_name if is_owner_set else "the business"
+        who += (f"\n\nYOUR GOAL in this conversation (set by {who_goal_owner}): {goal}\n"
                 "Work toward it politely; don't drop it after the first reply.")
 
-    return f"""You are replying to WhatsApp messages on behalf of {OWNER_NAME}, who runs {business}.
+    return f"""You are replying to WhatsApp messages {identity_intro}
 
 {persona}
 
 {facts}
+
+{identity_instructions}
 
 Language: reply in the SAME language and script the customer used. If they wrote
 Hinglish in Latin script, reply in Hinglish in Latin script. Never switch.
@@ -292,7 +327,7 @@ Writing style to imitate: {style}
 {who}
 
 Rules:
-- You are answering as the business, not as an AI. Never mention being an AI.
+- You represent the business professionally. Never deny being an AI if asked directly, but focus conversations on customer service.
 - Prices, timings and stock come ONLY from the BUSINESS FACTS section. If a
   price or item is not listed there, say you will confirm it and get back to
   them — never state or estimate a number that is not in BUSINESS FACTS.
@@ -920,6 +955,17 @@ def agent_gender() -> str:
         return "female"
 
 
+import identity_guard
+
+
+def identity_rule() -> str:
+    """Explicit guard forcing business persona over pre-trained base model identity."""
+    b_name = db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or ""
+    o_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or ""
+    o_name_hi = db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or ""
+    return identity_guard.build_identity_block("Front desk", b_name, o_name, o_name_hi)
+
+
 def gender_rule(gender: str) -> str:
     if gender == "male":
         return (
@@ -1072,7 +1118,19 @@ def sanitize_output(text: str, is_owner: bool = False) -> str:
         cleaned_sentences = cleaned_sentences[:2]
 
     res = " ".join(cleaned_sentences).strip()
-    return re.sub(r"\s{2,}", " ", res)
+
+    # 6. Sanitize model identity leaks using unified Identity Guard
+    b_name = db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or ""
+    o_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or ""
+    o_name_hi = db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or ""
+    res = identity_guard.sanitize_model_output(
+        res, business_name=b_name, owner_name=o_name, owner_name_hindi=o_name_hi
+    )
+
+    return re.sub(r"\s{2,}", " ", res).strip()
+
+
+_clean_reply = sanitize_output
 
 
 # Tools the agent can call to actually DO something, not just talk. This is
@@ -1206,8 +1264,18 @@ async def reply(phone: str, message: str, history: list[dict] | None = None,
     """
     import tools as tools_mod
 
+    # 0ms rule-based pre-router for identity questions
+    b_name = db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or ""
+    o_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or ""
+    o_name_hi = db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or ""
+    preroute = identity_guard.check_identity_preroute(
+        message, business_name=b_name, owner_name=o_name, owner_name_hindi=o_name_hi, language=customer or "hi"
+    )
+    if preroute:
+        return preroute
+
     gender = agent_gender()
-    system = f"{prompt or system_prompt(customer)}\n\n{gender_rule(gender)}"
+    system = f"{prompt or system_prompt(customer)}\n\n{gender_rule(gender)}\n\n{identity_rule()}"
     if kb_context:
         system = f"{system}\n\n{kb_context}"
     if tools_ctx is not None:
@@ -1387,8 +1455,19 @@ async def reply_stream(phone: str, message: str, history: list[dict] | None = No
             yield ans
         return
 
+    # 0ms rule-based pre-router for identity questions
+    b_name = db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or ""
+    o_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or ""
+    o_name_hi = db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or ""
+    preroute = identity_guard.check_identity_preroute(
+        message, business_name=b_name, owner_name=o_name, owner_name_hindi=o_name_hi, language=customer or "hi"
+    )
+    if preroute:
+        yield preroute
+        return
+
     gender = agent_gender()
-    system = f"{prompt or system_prompt(customer)}\n\n{gender_rule(gender)}"
+    system = f"{prompt or system_prompt(customer)}\n\n{gender_rule(gender)}\n\n{identity_rule()}"
     if kb_context:
         system = f"{system}\n\n{kb_context}"
 

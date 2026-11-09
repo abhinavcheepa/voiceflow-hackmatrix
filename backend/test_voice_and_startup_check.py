@@ -82,6 +82,7 @@ def test_whisper_model_env_configurable(monkeypatch):
 async def test_edge_tts_failure_provides_clear_error_message(monkeypatch):
     """When edge_tts fails with connection error, synthesize raises clear error message."""
     monkeypatch.setattr(voice, "PROVIDER", "edge")
+    monkeypatch.setenv("NVIDIA_ENABLED", "0")
     with patch("voice._edge_speak", side_effect=RuntimeError("Edge TTS failed (no internet / speech.platform.bing.com unreachable)")):
         with pytest.raises(RuntimeError) as exc_info:
             await voice.synthesize("Hello")

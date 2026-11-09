@@ -1,0 +1,30 @@
+# Environment and secrets
+.env
+.env.*
+*.env
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+
+# SQLite Databases & Backups
+*.db
+*.db-journal
+*.db-wal
+*.db.backup*
+voiceflow.db*
+
+# Audio and dynamic uploads
+recordings/
+clones/
+openvoice/
+tests/
+scratch/

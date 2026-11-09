@@ -1,0 +1,88 @@
+"""Pytest configuration and strict test isolation fixtures.
+
+Guarantees that NO test can ever open or modify the production database (voiceflow.db).
+"""
+import os
+import sys
+import tempfile
+from pathlib import Path
+import pytest
+
+# Ensure backend directory is in sys.path
+backend_dir = Path(__file__).resolve().parent
+if str(backend_dir) not in sys.path:
+    sys.path.insert(0, str(backend_dir))
+
+PROD_DB_PATH = os.path.normpath(os.path.abspath(backend_dir / "voiceflow.db"))
+
+
+def pytest_sessionstart(session):
+    """Enforce test mode and block pytest from starting if DB_PATH points to production."""
+    os.environ["VF_TEST_MODE"] = "1"
+    os.environ["VF_OFFLINE"] = "1"  # Fast offline tests by default
+
+    if sys.platform == "win32":
+        import asyncio
+        try:
+            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+        except Exception:
+            pass
+
+    for var in ("DB_PATH", "DATABASE_PATH"):
+        val = os.environ.get(var)
+        if val:
+            resolved = os.path.normpath(os.path.abspath(val))
+            if resolved == PROD_DB_PATH:
+                raise pytest.UsageError(
+                    f"\n[CRITICAL SAFETY GUARD] Refusing to start pytest!\n"
+                    f"Environment variable {var}='{val}' resolves directly to live production database:\n"
+                    f"  {PROD_DB_PATH}\n"
+                    f"Tests must NEVER run against live database data."
+                )
+
+    # Set a safe temporary DB for module-level collection imports
+    default_test_db = os.path.normpath(os.path.join(tempfile.gettempdir(), f"vf_pytest_default_{os.getpid()}.db"))
+    os.environ["DB_PATH"] = default_test_db
+    os.environ["DATABASE_PATH"] = default_test_db
+    import db
+    db.DB_PATH = default_test_db
+    try:
+        db.init()
+    except Exception:
+        pass
+
+
+@pytest.fixture(scope="session", autouse=True)
+def session_isolated_db(tmp_path_factory):
+    """Session-wide isolated SQLite database for tests that do not configure their own tmp_path."""
+    session_dir = tmp_path_factory.mktemp("session_voiceflow_db")
+    test_db_path = str(session_dir / "voiceflow_session_test.db")
+
+    os.environ["DB_PATH"] = test_db_path
+    os.environ["DATABASE_PATH"] = test_db_path
+
+    import db
+    orig_module_db = db.DB_PATH
+    db.DB_PATH = test_db_path
+    db.init()
+
+    yield test_db_path
+
+    db.DB_PATH = orig_module_db
+
+
+@pytest.fixture(autouse=True)
+def guard_no_prod_db_access():
+    """Per-test guard asserting that DB_PATH never resolves to production voiceflow.db."""
+    import db
+    current_path = os.path.normpath(os.path.abspath(db.DB_PATH))
+    if current_path == PROD_DB_PATH:
+        raise RuntimeError(
+            f"TEST ISOLATION VIOLATION: db.DB_PATH is pointing to production database '{PROD_DB_PATH}'!"
+        )
+    yield
+    current_path_after = os.path.normpath(os.path.abspath(db.DB_PATH))
+    if current_path_after == PROD_DB_PATH:
+        raise RuntimeError(
+            f"TEST ISOLATION VIOLATION: db.DB_PATH was left pointing to production database '{PROD_DB_PATH}' after test execution!"
+        )
