@@ -223,6 +223,31 @@ def test_router_defaults_to_business_when_ambiguous():
     assert rag.is_business_query("Kal kya schedule hai?", facts=[]) is True
 
 
+def test_router_small_llm_classifier_for_undecided_queries():
+    """Small-LLM classifier handles undecided queries without falling back to false business refusals."""
+    from unittest.mock import MagicMock, patch
+
+    mock_resp_general = MagicMock()
+    mock_resp_general.status_code = 200
+    mock_resp_general.json.return_value = {"choices": [{"message": {"content": "GENERAL"}}]}
+
+    # Undecided question classified as GENERAL by small LLM
+    with patch("httpx.Client.post", return_value=mock_resp_general):
+        assert rag.classify_query_llm("Can you explain how photosynthesis works in plants?") is False
+
+    mock_resp_biz = MagicMock()
+    mock_resp_biz.status_code = 200
+    mock_resp_biz.json.return_value = {"choices": [{"message": {"content": "BUSINESS"}}]}
+
+    # Undecided question classified as BUSINESS by small LLM
+    with patch("httpx.Client.post", return_value=mock_resp_biz):
+        assert rag.classify_query_llm("Do you have any trial period?") is True
+
+    # Timeout / exception safely defaults to True (business)
+    with patch("httpx.Client.post", side_effect=Exception("Connection timed out")):
+        assert rag.classify_query_llm("Random ambiguous phrase") is True
+
+
 # ---------------------------------------------------------------------------
 # Offline Mode: VF_OFFLINE=1
 # ---------------------------------------------------------------------------

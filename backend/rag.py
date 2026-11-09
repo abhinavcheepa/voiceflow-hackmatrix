@@ -133,13 +133,43 @@ GENERAL_PATTERNS = [
 ]
 
 def classify_query_llm(query: str, timeout_sec: float = 1.0) -> bool:
-    """Lightweight fallback classifier for undecided cases with timeout."""
+    """Lightweight fallback classifier for undecided cases with timeout.
+    Returns True if business-related, False if general non-business.
+    Defaults safely to True (business) on timeout, error, or offline.
+    """
     if is_offline():
         return True
     try:
-        return True
+        import brain
+        key = brain.CHAT_API_KEY or os.getenv("CHAT_API_KEY") or brain.GROQ_KEY
+        if not key:
+            return True
+        import httpx
+        url = f"{brain.CHAT_BASE_URL.rstrip('/')}/chat/completions"
+        prompt = (
+            "Classify whether the user question is asking about a specific business/store/shop/clinic/product "
+            "(e.g. pricing, hours, location, appointment, services, refund, policies) OR general knowledge / casual conversation. "
+            "Reply strictly with only one word: 'BUSINESS' or 'GENERAL'.\n\n"
+            f"Question: {query}"
+        )
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        body = {
+            "model": "openai/gpt-oss-20b" if "groq" in url else brain.CHAT_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 10,
+            "temperature": 0.0,
+        }
+        with httpx.Client(timeout=timeout_sec) as client:
+            resp = client.post(url, headers=headers, json=body)
+            if resp.status_code == 200:
+                text = resp.json()["choices"][0]["message"]["content"].strip().upper()
+                if "GENERAL" in text:
+                    return False
+                if "BUSINESS" in text:
+                    return True
     except Exception:
-        return True
+        pass
+    return True
 
 def is_business_query(query: str, facts: list[str] | None = None) -> bool:
     """Decide whether query asks for business facts vs general non-business knowledge.

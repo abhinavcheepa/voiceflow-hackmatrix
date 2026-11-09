@@ -214,3 +214,47 @@ def test_sincere_ai_honesty_questions():
         "are you an AI or human", business_name="Sunrise Bakery"
     )
     assert res_en == "Yes, I am an AI assistant for Sunrise Bakery. How can I assist you today?"
+
+
+def test_identity_lines_gender_agreement():
+    """Canned identity lines must adapt to the selected voice's gender (male vs female)."""
+    # 1. Female voice (default): feminine verb forms
+    res_fem_hi = identity_guard.check_identity_preroute("तुम कौन हो", business_name="Sunrise Bakery", gender="female")
+    assert "चलती हूँ" in res_fem_hi
+    assert "चलता हूँ" not in res_fem_hi
+
+    res_fem_hing = identity_guard.check_identity_preroute("tum kaun ho", business_name="Sunrise Bakery", gender="female")
+    assert "chalti hoon" in res_fem_hing
+    assert "chalta hoon" not in res_fem_hing
+
+    ai_fem_hi = identity_guard.check_identity_preroute("क्या तुम एआई हो", business_name="Sunrise Bakery", gender="female")
+    assert "कर सकती हूँ" in ai_fem_hi
+
+    ai_fem_hing = identity_guard.check_identity_preroute("kya tum AI ho", business_name="Sunrise Bakery", gender="female")
+    assert "kar sakti hoon" in ai_fem_hing
+
+    # 2. Male voice: masculine verb forms
+    res_male_hi = identity_guard.check_identity_preroute("तुम कौन हो", business_name="Sunrise Bakery", gender="male")
+    assert "चलता हूँ" in res_male_hi
+    assert "चलती हूँ" not in res_male_hi
+
+    res_male_hing = identity_guard.check_identity_preroute("tum kaun ho", business_name="Sunrise Bakery", gender="male")
+    assert "chalta hoon" in res_male_hing
+    assert "chalti hoon" not in res_male_hing
+
+    ai_male_hi = identity_guard.check_identity_preroute("क्या तुम एआई हो", business_name="Sunrise Bakery", gender="male")
+    assert "कर सकता हूँ" in ai_male_hi
+    assert "कर सकती हूँ" not in ai_male_hi
+
+    ai_male_hing = identity_guard.check_identity_preroute("kya tum AI ho", business_name="Sunrise Bakery", gender="male")
+    assert "kar sakta hoon" in ai_male_hing
+    assert "kar sakti hoon" not in ai_male_hing
+
+    # 3. System prompt identity block agreement
+    block_male = identity_guard.build_identity_block(business_name="Sunrise Bakery", gender="male")
+    assert "chalta hoon" in block_male
+    assert "चलता हूँ" in block_male
+
+    block_fem = identity_guard.build_identity_block(business_name="Sunrise Bakery", gender="female")
+    assert "chalti hoon" in block_fem
+    assert "चलती हूँ" in block_fem
