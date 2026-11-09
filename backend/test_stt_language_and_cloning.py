@@ -88,9 +88,14 @@ async def test_stt_language_hindi_english_hinglish_hints(monkeypatch):
 
 def test_doctor_whatsapp_web_mode_fails_offline_or_empty_allowlist(monkeypatch):
     """In WhatsApp web mode, bridge Offline or allowlist empty must be FAIL."""
+    import urllib.request
     monkeypatch.setenv("WHATSAPP_PROVIDER", "web")
     monkeypatch.setenv("AUTO_REPLY_MODE", "allowlist")
     monkeypatch.setattr(db, "get_allowlist", lambda: [])
+    # Guarantee bridge offline regardless of whether a local bridge is running
+    def fake_urlopen(*args, **kwargs):
+        raise urllib.error.URLError("connection refused")
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
 
     # Case 1: Bridge unreachable + empty allowlist -> FAIL
     res = doctor.check_whatsapp()
