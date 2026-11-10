@@ -1108,6 +1108,37 @@ def get_recent_decisions(limit: int = 50) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def get_retention_days() -> int:
+    try:
+        return int(get_setting("non_allowed_retention_days", os.getenv("NON_ALLOWED_RETENTION_DAYS", "7")))
+    except (ValueError, TypeError):
+        return 7
+
+
+def set_retention_days(days: int) -> int:
+    d = max(1, min(int(days), 365))
+    set_setting("non_allowed_retention_days", str(d))
+    return d
+
+
+def purge_old_non_allowed_messages(days: int | None = None) -> int:
+    """Purge message bodies of non-allowed numbers older than retention policy."""
+    if days is None:
+        days = get_retention_days()
+    from datetime import timedelta
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    with connect() as conn:
+        cur = conn.execute(
+            """UPDATE messages
+               SET body = '[Purged: Retention policy]'
+               WHERE reply_status = 'skipped_not_allowed'
+                 AND created_at < ?
+                 AND body != '[Purged: Retention policy]'""",
+            (cutoff,)
+        )
+        return cur.rowcount
+
+
 
 def should_auto_reply(phone: str) -> bool:
     """Both switches must be on. Incoming messages are always stored either way."""

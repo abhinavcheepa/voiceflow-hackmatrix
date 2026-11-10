@@ -737,6 +737,20 @@ def get_whatsapp_decisions(request: Request, limit: int = 50) -> list[dict]:
     return db.get_recent_decisions(min(limit, 100))
 
 
+@app.get("/api/whatsapp/retention")
+def get_whatsapp_retention(request: Request) -> dict:
+    auth.require_auth(request)
+    return {"days": db.get_retention_days()}
+
+
+@app.put("/api/whatsapp/retention")
+def set_whatsapp_retention(request: Request, days: int = Body(..., embed=True)) -> dict:
+    auth.require_auth(request)
+    updated = db.set_retention_days(days)
+    purged = db.purge_old_non_allowed_messages(updated)
+    return {"days": updated, "purged_now": purged}
+
+
 @app.put("/api/whatsapp/allowlist")
 def allowlist_set(numbers: str = Body(..., embed=True)) -> dict:
     """Restrict auto-replies to specific numbers. Single source of truth."""

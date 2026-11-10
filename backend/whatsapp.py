@@ -505,6 +505,13 @@ async def answer_pending() -> None:
             # Left set on purpose — the next sweep tries again, and
             # pending_replies() ages rows out so this can't loop forever.
 
+    try:
+        purged = db.purge_old_non_allowed_messages()
+        if purged:
+            log.info("[whatsapp:trace] retention purge redacted %d expired non-allowed messages", purged)
+    except Exception as e:
+        log.warning("retention purge error: %s", e)
+
 
 async def sweep_forever() -> None:
     """Retry unanswered messages on a timer, not only at startup.

@@ -148,6 +148,7 @@ export default function WhatsApp() {
   const { data: autoReply, reload: reloadAuto } = useApi("/api/whatsapp/auto-reply", null, 0);
   const { data: decisions, reload: reloadDecisions } = useApi("/api/whatsapp/decisions", [], 5000);
   const [showDecisions, setShowDecisions] = useState(false);
+  const [toggling, setToggling] = useState(false);
   const [activeId, setActiveId] = useState(null);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
@@ -368,6 +369,13 @@ export default function WhatsApp() {
               placeholder={waStatus?.auto_reply_mode === "all" ? "Optional: 919812345678\n919876543210" : "Required: 919812345678\n919876543210"}
               className="mt-2 w-full resize-none rounded-lg border border-line bg-panel px-2.5 py-2 font-mono text-[11px] outline-none focus:border-violet/50"
             />
+            <div className="mt-2 flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-300">
+              <span className="font-bold">🚫 Groups Denied:</span>
+              <span>Group chats (@g.us), broadcasts and status updates are strictly denied by design. The agent will never auto-reply to groups.</span>
+            </div>
+            <div className="mt-1 flex items-center justify-between px-1 text-[10px] text-dim">
+              <span>Privacy Retention: non-allowed message bodies purged after 7 days</span>
+            </div>
           </div>
 
           {/* Recent auto-reply decisions for audit / transparency */}
@@ -489,18 +497,19 @@ export default function WhatsApp() {
                     </span>
                     <Toggle
                       on={isReplying}
-                      disabled={!autoReply?.enabled}
+                      disabled={!autoReply?.enabled || toggling}
                       onChange={async (v) => {
+                        setToggling(true);
                         try {
                           const res = await put(`/api/conversations/${active.phone}/auto-reply`, { enabled: v });
                           if (res?.allowlist) {
                             setAllowlist(res.allowlist.join("\n"));
                           }
-                          reloadAuto();
-                          reload();
-                          reloadDecisions();
+                          await Promise.all([reloadAuto(), reload(), reloadDecisions()]);
                         } catch (err) {
                           alert(`Could not toggle auto-reply: ${err.message}`);
+                        } finally {
+                          setToggling(false);
                         }
                       }}
                       title={

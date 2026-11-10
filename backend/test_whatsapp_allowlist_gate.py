@@ -262,4 +262,52 @@ async def test_decision_log_recorded():
     assert recent["decision"] == "denied"
     assert recent["masked_phone"] == "91****3210"
     assert "not on allowlist" in recent["reason"]
+    # Message body MUST NOT be present in decision log
+    assert "Hello stranger" not in str(recent)
+
+
+def test_retention_purge_redacts_old_non_allowed_messages():
+    """Non-allowed message bodies older than retention threshold are purged."""
+    from datetime import datetime, timezone, timedelta
+    stranger = "919876543210"
+    mid = db.add_message(stranger, "them", "text", "Secret sensitive text", needs_reply=False, reply_status="skipped_not_allowed")
+
+    # Set created_at to 10 days ago
+    old_time = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+    with db.connect() as conn:
+        conn.execute("UPDATE messages SET created_at = ? WHERE id = ?", (old_time, mid))
+
+    # Purge with default 7 days retention
+    purged_count = db.purge_old_non_allowed_messages(days=7)
+    assert purged_count == 1
+
+    with db.connect() as conn:
+        row = conn.execute("SELECT body FROM messages WHERE id = ?", (mid,)).fetchone()
+        assert row["body"] == "[Purged: Retention policy]"
+
+
+def test_toggle_endpoint_returns_unified_state_and_updates_allowlist(monkeypatch):
+    """PUT /api/conversations/{phone}/auto-reply returns immediate server state and updates allowlist."""
+    from starlette.testclient import TestClient
+    import auth
+    from main import app
+    monkeypatch.setattr(auth, "API_TOKEN", "")
+    client = TestClient(app)
+    phone = "919876543210"
+
+    # Turn ON
+    res_on = client.put(f"/api/conversations/{phone}/auto-reply", json={"enabled": True})
+    assert res_on.status_code == 200
+    data_on = res_on.json()
+    assert data_on["enabled"] is True
+    assert phone in data_on["allowlist"]
+    assert db.is_in_allowlist(phone) is True
+
+    # Turn OFF
+    res_off = client.put(f"/api/conversations/{phone}/auto-reply", json={"enabled": False})
+    assert res_off.status_code == 200
+    data_off = res_off.json()
+    assert data_off["enabled"] is False
+    assert phone not in data_off["allowlist"]
+    assert db.is_in_allowlist(phone) is False
 
