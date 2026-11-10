@@ -96,7 +96,8 @@ async def test_non_allowed_stored_with_needs_reply_no_llm_call():
         """, (phone_stranger,)).fetchone()
         assert row is not None
         assert row[0] == "What are your services?"
-        assert row[1] == 1
+        # wa-allowlist-gate: fail-closed, non-allowed messages stored with needs_reply=0 / skipped_not_allowed
+        assert row[1] == 0
 
 
 @pytest.mark.anyio

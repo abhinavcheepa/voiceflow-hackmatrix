@@ -730,14 +730,19 @@ def auto_reply_get() -> dict:
     return {"enabled": db.auto_reply_global(), "allowlist": db.get_allowlist()}
 
 
+@app.get("/api/whatsapp/decisions")
+def get_whatsapp_decisions(request: Request, limit: int = 50) -> list[dict]:
+    """Last 50 auto-reply decisions for audit and privacy monitoring."""
+    auth.require_auth(request)
+    return db.get_recent_decisions(min(limit, 100))
+
+
 @app.put("/api/whatsapp/allowlist")
 def allowlist_set(numbers: str = Body(..., embed=True)) -> dict:
-    """Restrict auto-replies to specific numbers.
-
-    Empty means everyone — right for a dedicated business number, wrong for a
-    number that also carries personal chats.
-    """
-    return {"allowlist": db.set_allowlist(numbers.replace("\n", ",").split(","))}
+    """Restrict auto-replies to specific numbers. Single source of truth."""
+    res = db.set_allowlist(numbers.replace("\n", ",").split(","))
+    events.broadcast("status_change", {"allowlist_updated": res})
+    return {"allowlist": res}
 
 
 @app.put("/api/whatsapp/auto-reply")
@@ -745,14 +750,17 @@ def auto_reply_set(enabled: bool = Body(..., embed=True)) -> dict:
     """Master switch. Off means the agent answers nobody — messages still
     arrive and are stored, they just don't get a reply."""
     db.set_auto_reply_global(enabled)
+    events.broadcast("status_change", {"auto_reply_global": enabled})
     return {"enabled": enabled}
 
 
 @app.put("/api/conversations/{phone}/auto-reply")
 def auto_reply_thread(phone: str, enabled: bool = Body(..., embed=True)) -> dict:
-    """Per-thread override, for taking one conversation over by hand."""
-    db.set_auto_reply_for(phone, enabled)
-    return {"phone": phone, "enabled": enabled}
+    """Per-thread override: single source of truth atomically synchronized with allowlist."""
+    res = db.set_auto_reply_for(phone, enabled)
+    events.broadcast("status_change", {"whatsapp_auto_reply_toggle": res})
+    events.broadcast("conversation_update", {"phone": res.get("phone", phone), "autoReply": enabled})
+    return res
 
 
 @app.post("/api/whatsapp/sync")

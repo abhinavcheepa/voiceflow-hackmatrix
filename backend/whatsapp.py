@@ -304,67 +304,80 @@ async def handle(message: dict) -> None:
             or sender == "status@broadcast"
         )
         if is_group_or_broadcast:
-            log.info("[whatsapp:trace] handle() decision: ignored group/broadcast/status update from %s", sender)
+            db.log_decision(sender, "inbound_group_broadcast", "denied", "group, broadcast, or status message")
+            log.info("[whatsapp:trace] handle() decision: ignored group/broadcast/status update from %s", db.mask_phone(sender))
             return
+
+        # Central Gate evaluation (DEFAULT DENY)
+        dec = db.may_auto_reply(phone=sender, is_group=is_group_or_broadcast)
 
         # Check for opt-out / STOP keywords (ISSUE-15)
         import opt_out
         if opt_out.is_opt_out_keyword(incoming):
-            log.info("[whatsapp:trace] handle() decision: opt-out request from %s: '%s'", sender, incoming)
+            log.info("[whatsapp:trace] handle() decision: opt-out request from %s: '%s'", db.mask_phone(sender), incoming)
             db.add_message(sender, "them", "voice" if is_voice else "text", incoming, name=name, language=language, needs_reply=False, wa_id=wa_id)
             db.opt_out(sender, reason=f"keyword: {incoming[:50]}")
-            await send_text(sender, opt_out.ACK_OPTOUT_TEXT)
-            db.add_message(sender, "us", "text", opt_out.ACK_OPTOUT_TEXT, name=name, language=language)
-            log.info("[whatsapp:trace] send result: opt-out confirmation sent to %s", sender)
+            if dec.allowed:
+                await send_text(sender, opt_out.ACK_OPTOUT_TEXT)
+                db.add_message(sender, "us", "text", opt_out.ACK_OPTOUT_TEXT, name=name, language=language)
+                db.log_decision(sender, "opt_out_ack", "allowed", "opt-out ACK sent to allowlisted sender")
+                log.info("[whatsapp:trace] send result: opt-out confirmation sent to %s", db.mask_phone(sender))
+            else:
+                db.log_decision(sender, "opt_out_ack", "denied", f"opt-out ACK suppressed: {dec.reason}")
+                log.info("[whatsapp:trace] opt-out confirmation suppressed for non-allowed sender %s (%s)", db.mask_phone(sender), dec.reason)
             return
 
         # Check for resubscribe / START keywords (ISSUE-15)
         if opt_out.is_resubscribe_keyword(incoming):
-            log.info("[whatsapp:trace] handle() decision: resubscribe request from %s: '%s'", sender, incoming)
+            log.info("[whatsapp:trace] handle() decision: resubscribe request from %s: '%s'", db.mask_phone(sender), incoming)
             db.add_message(sender, "them", "voice" if is_voice else "text", incoming, name=name, language=language, needs_reply=False, wa_id=wa_id)
             db.opt_in(sender)
-            await send_text(sender, opt_out.ACK_RESUBSCRIBE_TEXT)
-            db.add_message(sender, "us", "text", opt_out.ACK_RESUBSCRIBE_TEXT, name=name, language=language)
-            log.info("[whatsapp:trace] send result: resubscribe confirmation sent to %s", sender)
+            resub_dec = db.may_auto_reply(phone=sender, is_group=is_group_or_broadcast)
+            if resub_dec.allowed:
+                await send_text(sender, opt_out.ACK_RESUBSCRIBE_TEXT)
+                db.add_message(sender, "us", "text", opt_out.ACK_RESUBSCRIBE_TEXT, name=name, language=language)
+                db.log_decision(sender, "resubscribe_ack", "allowed", "resubscribe ACK sent to allowlisted sender")
+                log.info("[whatsapp:trace] send result: resubscribe confirmation sent to %s", db.mask_phone(sender))
+            else:
+                db.log_decision(sender, "resubscribe_ack", "denied", f"resubscribe ACK suppressed: {resub_dec.reason}")
+                log.info("[whatsapp:trace] resubscribe confirmation suppressed for non-allowed sender %s (%s)", db.mask_phone(sender), resub_dec.reason)
             return
 
         # The message is recorded whatever happens next.
-        # Everyone else (not auto-replied or on allowlist): message is stored and shown with needs_reply=True!
-        # NO LLM call, NO send, NO TTS.
-        blocked = db.auto_reply_block(sender)
-        is_paused = not db.auto_reply_global() or db.get_setting("automation_enabled", "on") != "on"
-        msg_needs_reply = False if (db.is_opted_out(sender) or is_paused) else True
+        # If allowed: needs_reply=True so crashes can be recovered.
+        # If not allowed: needs_reply=False, reply_status='skipped_not_allowed', NO LLM, NO send.
+        msg_needs_reply = bool(dec.allowed)
+        reply_status = None if dec.allowed else "skipped_not_allowed"
         message_id = db.add_message(
             sender, "them", "voice" if is_voice else "text", incoming,
             name=name, language=language, needs_reply=msg_needs_reply,
-            wa_id=wa_id,
+            wa_id=wa_id, reply_status=reply_status,
         )
+        db.log_decision(sender, "inbound", "allowed" if dec.allowed else "denied", dec.reason)
         log.info(
             "[whatsapp:trace] stored: message_id=%s from=%s type=%s needs_reply=%s",
-            message_id, sender, "voice" if is_voice else "text", msg_needs_reply,
+            message_id, db.mask_phone(sender), "voice" if is_voice else "text", msg_needs_reply,
         )
 
         if wa_id and message_id is None:
-            log.info("[whatsapp:trace] duplicate message %s from %s ignored", wa_id, sender)
+            log.info("[whatsapp:trace] duplicate message %s from %s ignored", wa_id, db.mask_phone(sender))
             return
 
         events.broadcast("message_update", {"phone": sender, "direction": "them", "name": name})
-        push.notify(f"WhatsApp from {name or sender}", incoming[:100], {"url": f"/app/whatsapp?phone={sender}"}, tag=f"wa-{sender}")
+        push.notify(f"WhatsApp from {name or db.mask_phone(sender)}", incoming[:100], {"url": f"/app/whatsapp?phone={sender}"}, tag=f"wa-{sender}")
 
-        if blocked:
-            # Name the switch. "Not replying" with three possible causes and no
-            # log line is the single most time-wasting failure this thing has.
-            log.warning("[whatsapp:trace] handle() decision: auto-reply blocked (%s) for %s — stored only", blocked, sender)
+        if not dec.allowed:
+            log.warning("[whatsapp:trace] handle() decision: auto-reply blocked (%s) for %s — stored only", dec.reason, db.mask_phone(sender))
             return
 
-        log.info("[whatsapp:trace] handle() decision: generating auto-reply for %s", sender)
+        log.info("[whatsapp:trace] handle() decision: generating auto-reply for %s", db.mask_phone(sender))
         await reply_to(sender, name, incoming, is_voice, language, message_id)
 
     except Exception as e:  # noqa: BLE001 - never let a webhook crash the worker
         # Logged on the thread so the owner sees the gap, but flagged so it
         # doesn't count as a reply in the response-rate metric. needs_reply stays
         # set, so the sweep retries it rather than leaving the customer hanging.
-        log.warning("[whatsapp:trace] send result: auto-reply failed for %s: %s", sender, describe(e))
+        log.warning("[whatsapp:trace] send result: auto-reply failed for %s: %s", db.mask_phone(sender), describe(e))
         db.add_message(sender, "us", "text", f"[auto-reply failed: {describe(e)}]",
                        name=name, failed=True)
 
@@ -386,10 +399,20 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
     Separate from handle() so the startup catch-up can reuse it without storing
     the customer's message a second time.
     """
+    # SEND-TIME GATE (DEFAULT DENY): fail-closed re-check
+    dec = db.may_auto_reply(phone=sender)
+    if not dec.allowed:
+        db.log_decision(sender, "send_time_reply_to", "denied", dec.reason)
+        if message_id:
+            db.mark_message_skipped_not_allowed(message_id)
+        log.warning("[whatsapp:trace] reply_to aborted at send-time: %s for %s", dec.reason, db.mask_phone(sender))
+        return
+    db.log_decision(sender, "send_time_reply_to", "allowed", "allowlisted recipient confirmed at send-time")
+
     # Rate limits: per-number cooldown, global sends/min, daily send cap
     rate_err = rate_limiter.check(sender)
     if rate_err:
-        log.warning("rate limit throttled reply to %s: %s", sender, rate_err)
+        log.warning("rate limit throttled reply to %s: %s", db.mask_phone(sender), rate_err)
         return
 
     # Random typing delay (2-6s default, env-configurable)
@@ -430,7 +453,7 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
             db.add_message(sender, "us", "voice", answer,
                            seconds=_estimate_seconds(answer), name=name, language=language)
         except Exception as e:  # noqa: BLE001 - if TTS fails offline, fall back to text so customer receives reply
-            log.warning("TTS failed for %s (%s); falling back to text reply", sender, e)
+            log.warning("TTS failed for %s (%s); falling back to text reply", db.mask_phone(sender), e)
             await send_text(sender, answer)
             db.add_message(sender, "us", "text", answer, name=name, language=language)
     else:
@@ -439,7 +462,7 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
 
     events.broadcast("message_update", {"phone": sender, "direction": "us", "name": name})
     rate_limiter.record_send(sender)
-    log.info("[whatsapp:trace] send result: reply sent to %s (voice=%s)", sender, is_voice)
+    log.info("[whatsapp:trace] send result: reply sent to %s (voice=%s)", db.mask_phone(sender), is_voice)
 
     # Answered — nothing left to pick up on the next startup.
     if message_id:
@@ -466,12 +489,19 @@ async def answer_pending() -> None:
     log.info("picking up %d unanswered message(s)", len(pending))
     for row in pending:
         try:
+            phone = row["phone"]
+            dec = db.may_auto_reply(phone=phone)
+            if not dec.allowed:
+                db.log_decision(phone, "sweep", "denied", dec.reason)
+                db.mark_message_skipped_not_allowed(row["id"])
+                log.info("[whatsapp:trace] sweep skipped non-allowed message id=%s from %s (%s)", row["id"], db.mask_phone(phone), dec.reason)
+                continue
             await reply_to(
                 row["phone"], row["name"], row["body"],
                 row["kind"] == "voice", brain.detect_language(row["body"]), row["id"],
             )
         except Exception as e:  # noqa: BLE001 - one bad row must not stop the rest
-            log.warning("catch-up failed for %s: %s", row["phone"], describe(e))
+            log.warning("catch-up failed for %s: %s", db.mask_phone(row.get("phone")), describe(e))
             # Left set on purpose — the next sweep tries again, and
             # pending_replies() ages rows out so this can't loop forever.
 

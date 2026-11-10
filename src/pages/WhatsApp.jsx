@@ -146,6 +146,8 @@ export default function WhatsApp() {
   const { data: link, reload: reloadLink } = useApi("/api/whatsapp/link", null, 5000);
   const { data: waStatus, reload: reloadWaStatus } = useApi("/api/whatsapp/status", null, 5000);
   const { data: autoReply, reload: reloadAuto } = useApi("/api/whatsapp/auto-reply", null, 0);
+  const { data: decisions, reload: reloadDecisions } = useApi("/api/whatsapp/decisions", [], 5000);
+  const [showDecisions, setShowDecisions] = useState(false);
   const [activeId, setActiveId] = useState(null);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
@@ -367,6 +369,43 @@ export default function WhatsApp() {
               className="mt-2 w-full resize-none rounded-lg border border-line bg-panel px-2.5 py-2 font-mono text-[11px] outline-none focus:border-violet/50"
             />
           </div>
+
+          {/* Recent auto-reply decisions for audit / transparency */}
+          <div className="mt-2 rounded-xl border border-line bg-panel-2 px-3 py-2">
+            <button
+              type="button"
+              onClick={() => {
+                setShowDecisions(!showDecisions);
+                if (!showDecisions) reloadDecisions();
+              }}
+              className="flex w-full items-center justify-between text-left text-xs text-dim hover:text-white transition"
+            >
+              <span className="font-medium">Recent Decisions ({decisions?.length || 0})</span>
+              <span className="text-[10px] text-dim">{showDecisions ? "Hide ▲" : "Show ▼"}</span>
+            </button>
+            {showDecisions && (
+              <div className="mt-2 max-h-48 overflow-y-auto space-y-1.5 border-t border-line/60 pt-2 text-[10px]">
+                {(!decisions || decisions.length === 0) ? (
+                  <p className="text-dim italic">No decisions recorded yet</p>
+                ) : (
+                  decisions.slice(0, 50).map((d) => (
+                    <div key={d.id} className="flex items-start justify-between gap-1 border-b border-line/30 pb-1">
+                      <div className="min-w-0 flex-1">
+                        <span className="font-mono text-white">{d.masked_phone}</span>
+                        <span className="ml-1 text-dim">({d.path})</span>
+                        <p className="truncate text-dim" title={d.reason}>{d.reason}</p>
+                      </div>
+                      <span className={`shrink-0 px-1.5 py-0.2 rounded text-[9px] font-semibold uppercase ${
+                        d.decision === "allowed" ? "bg-emerald-500/20 text-emerald-300" : "bg-rose-500/20 text-rose-300"
+                      }`}>
+                        {d.decision}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
         </div>
         <LinkPanel link={link} onChanged={reloadLink} />
         {conversations.map((c) => (
@@ -421,33 +460,60 @@ export default function WhatsApp() {
                   {active.phone} · replying in {active.language}
                 </p>
               </div>
-              {/* Per-thread override, so one chat can be handled by hand
-                  without switching the agent off for everyone. */}
-              <div className="flex shrink-0 items-center gap-2.5">
-                <span
-                  className={`text-xs ${
-                    autoReply?.enabled && active.autoReply ? "text-aqua" : "text-dim"
-                  }`}
-                >
-                  {!autoReply?.enabled
-                    ? "Agent off"
-                    : active.autoReply
-                      ? "Agent replying"
-                      : "You reply"}
-                </span>
-                <Toggle
-                  on={!!active.autoReply}
-                  disabled={!autoReply?.enabled}
-                  onChange={(v) =>
-                    put(`/api/conversations/${active.phone}/auto-reply`, { enabled: v }).then(reload)
-                  }
-                  title={
-                    autoReply?.enabled
-                      ? "Let the agent answer this chat, or take it over yourself"
-                      : "Auto-reply is off for every chat"
-                  }
-                />
-              </div>
+              {/* Per-thread override: single source of truth, synchronized with allowlist */}
+              {(() => {
+                const isAllowlisted = Boolean(
+                  active && (
+                    active.isAllowlisted ||
+                    autoReply?.allowlist?.includes(active.phone) ||
+                    autoReply?.allowlist?.some((a) => a.slice(-10) === active.phone?.slice(-10))
+                  )
+                );
+                const isReplying = Boolean(autoReply?.enabled && isAllowlisted && active.autoReply);
+                return (
+                  <div className="flex shrink-0 items-center gap-2.5">
+                    <span
+                      className={`text-xs ${
+                        !autoReply?.enabled
+                          ? "text-dim"
+                          : isReplying
+                            ? "text-aqua font-medium"
+                            : "text-dim"
+                      }`}
+                    >
+                      {!autoReply?.enabled
+                        ? "Master OFF"
+                        : isReplying
+                          ? "Agent replying"
+                          : "Manual only"}
+                    </span>
+                    <Toggle
+                      on={isReplying}
+                      disabled={!autoReply?.enabled}
+                      onChange={async (v) => {
+                        try {
+                          const res = await put(`/api/conversations/${active.phone}/auto-reply`, { enabled: v });
+                          if (res?.allowlist) {
+                            setAllowlist(res.allowlist.join("\n"));
+                          }
+                          reloadAuto();
+                          reload();
+                          reloadDecisions();
+                        } catch (err) {
+                          alert(`Could not toggle auto-reply: ${err.message}`);
+                        }
+                      }}
+                      title={
+                        !autoReply?.enabled
+                          ? "Auto-reply is off globally"
+                          : isReplying
+                            ? "Agent is replying. Click to switch to manual only."
+                            : "Manual only. Click to add to allowlist and enable auto-reply."
+                      }
+                    />
+                  </div>
+                );
+              })()}
             </div>
 
             <div className="flex-1 space-y-3 overflow-y-auto p-5">

@@ -138,6 +138,7 @@ def test_started_chat_is_answered_by_the_chosen_agent_with_its_goal(monkeypatch)
         return "Ji, aap payment kab tak kar denge?"
 
     monkeypatch.setattr(brain, "reply", fake_reply)
+    db.add_to_allowlist("919999900001")
     asyncio.run(whatsapp.reply_to("919999900001", "Haan boliye", "Haan boliye", False, "Hinglish"))
     assert "Polite payment follow-ups" in seen["prompt"]
     assert "collect the pending Rs 4800" in seen["prompt"]
