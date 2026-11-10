@@ -366,8 +366,10 @@ export default function WebCall() {
       if (!drop && ws.current?.readyState === WebSocket.OPEN) {
         blob.arrayBuffer().then((buf) => ws.current?.send(buf));
       }
-      // Keep the mic hot for the next turn unless the call is over.
-      if (stream.current && ws.current?.readyState === WebSocket.OPEN) startRecorder();
+      // Keep the mic hot for the next turn unless the call is over or agent is speaking.
+      if (stream.current && ws.current?.readyState === WebSocket.OPEN && !agentSpeaking.current) {
+        startRecorder();
+      }
     };
     mr.start();
     recorder.current = mr;
@@ -496,6 +498,17 @@ export default function WebCall() {
       } else if (msg.type === "agent") {
         setError(null);
         setTurns((t) => [...t, { who: "agent", ...msg }]);
+        // If no audio is currently playing or queued (e.g. text reply or audio completed),
+        // release the turn immediately so the caller can speak without waiting 20s.
+        if (!player.current && audioQueue.current.length === 0) {
+          turnInFlight.current = false;
+          agentSpeaking.current = false;
+          resetTurnDetection();
+          if (ws.current?.readyState === WebSocket.OPEN) {
+            setStatus("listening");
+            if (recorder.current?.state !== "recording") startRecorder();
+          }
+        }
       } else if (msg.type === "handoff")
         setTurns((t) => [...t, { who: "event", text: `Transferred to ${msg.agent}` }]);
       else if (msg.type === "thinking") setStatus("thinking");
