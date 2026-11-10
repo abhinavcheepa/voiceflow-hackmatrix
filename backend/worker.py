@@ -140,6 +140,17 @@ async def run_forever() -> None:
     try:
         while True:
             try:
+                # Daily privacy retention purge
+                now_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                if _state.get("last_daily_purge_date") != now_date:
+                    try:
+                        purged = db.purge_old_non_allowed_messages()
+                        _state["last_daily_purge_date"] = now_date
+                        if purged:
+                            log.info("[privacy] daily purge redacted %d expired non-allowed message(s)", purged)
+                    except Exception as pe:
+                        log.warning("[privacy] daily purge error: %s", pe)
+
                 # Crash recovery: revert orphaned jobs stuck in 'running' for >5 min
                 recovered = db.recover_stuck_jobs(max_attempts=3, timeout_minutes=5)
                 if recovered > 0:

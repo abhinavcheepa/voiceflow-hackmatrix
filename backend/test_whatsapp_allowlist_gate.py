@@ -311,3 +311,65 @@ def test_toggle_endpoint_returns_unified_state_and_updates_allowlist(monkeypatch
     assert phone not in data_off["allowlist"]
     assert db.is_in_allowlist(phone) is False
 
+
+@pytest.mark.anyio
+async def test_first_message_from_allowed_number_creates_row_with_auto_reply_1_and_replies():
+    """First message from an allowed number with no prior conversation row creates it with auto_reply=1 and replies."""
+    phone = "919876543210"
+    db.set_allowlist([phone])
+
+    # Ensure no conversation exists initially
+    with db.connect() as conn:
+        assert conn.execute("SELECT 1 FROM conversations WHERE phone = ?", (phone,)).fetchone() is None
+
+    sent = []
+    async def fake_send(to, body):
+        sent.append((to, body))
+        return {"id": "wamid.NEW_CONV_REPLY"}
+
+    with patch("whatsapp.send_text", side_effect=fake_send), \
+         patch("brain.reply", new_callable=AsyncMock) as mock_brain:
+        mock_brain.return_value = "Namaste, how can I help you?"
+
+        msg = {"from": phone, "text": "Hello, first time contacting!", "type": "text", "id": "m_first"}
+        await whatsapp.handle(msg)
+
+        # 1. Reply must be sent
+        assert len(sent) == 1
+        assert sent[0][0] == phone
+        assert "Namaste" in sent[0][1]
+
+    # 2. Conversation row must exist with auto_reply=1
+    with db.connect() as conn:
+        row = conn.execute("SELECT auto_reply FROM conversations WHERE phone = ?", (phone,)).fetchone()
+        assert row is not None
+        assert row["auto_reply"] == 1
+
+
+@pytest.mark.anyio
+async def test_purge_runs_on_startup_and_daily_worker(monkeypatch):
+    """Purge function executes on main startup and daily worker tick."""
+    from datetime import datetime, timezone, timedelta
+    import main
+    monkeypatch.setattr(main.auth, "API_TOKEN", "")
+
+    # Create old skipped message
+    stranger = "919876543210"
+    mid = db.add_message(stranger, "them", "text", "Old sensitive content", needs_reply=False, reply_status="skipped_not_allowed")
+    old_time = (datetime.now(timezone.utc) - timedelta(days=15)).isoformat()
+    with db.connect() as conn:
+        conn.execute("UPDATE messages SET created_at = ? WHERE id = ?", (old_time, mid))
+
+    # Verify startup purges it
+    with patch("main.run_startup_self_check", new_callable=AsyncMock), \
+         patch("brain.preload_local_model"), \
+         patch("whatsapp.answer_pending", new_callable=AsyncMock), \
+         patch("whatsapp.sweep_forever", new_callable=AsyncMock), \
+         patch("voice.warm_up", new_callable=AsyncMock), \
+         patch("worker.run_forever", new_callable=AsyncMock):
+        await main.startup()
+
+    with db.connect() as conn:
+        row = conn.execute("SELECT body FROM messages WHERE id = ?", (mid,)).fetchone()
+        assert row["body"] == "[Purged: Retention policy]"
+

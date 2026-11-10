@@ -169,6 +169,12 @@ async def startup() -> None:
     if auth.IS_PROD and not auth.API_TOKEN:
         raise RuntimeError("FATAL: API_TOKEN must be configured when ENV=production")
     db.init()
+    try:
+        startup_purged = db.purge_old_non_allowed_messages()
+        if startup_purged:
+            log.info("[privacy] startup purge redacted %d expired non-allowed message(s)", startup_purged)
+    except Exception as e:
+        log.warning("[privacy] startup purge failed: %s", e)
     # Restore user model preferences from SQLite if persisted
     persisted_llm = db.get_setting("chat_model")
     if persisted_llm:
