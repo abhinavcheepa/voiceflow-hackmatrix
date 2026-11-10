@@ -650,25 +650,55 @@ def get_conversations() -> list[dict]:
             unread = sum(1 for m in msgs if m["sender"] == "them" and not m["read"])
             last = msgs[-1] if msgs else None
             in_al = is_in_allowlist(c["phone"])
+            is_opted = is_opted_out(c["phone"], conn=conn)
+            raw_phone = (c["phone"] or "").lower()
+            is_grp = ("@g.us" in raw_phone or "-g.us" in raw_phone or "@broadcast" in raw_phone or raw_phone == "status@broadcast")
+
+            if is_grp:
+                badge = "group_denied"
+            elif is_opted:
+                badge = "opted_out"
+            elif in_al and bool(c["auto_reply"]):
+                badge = "allowed"
+            else:
+                badge = "not_allowed"
+
+            raw_name = (c["name"] or "").strip()
+            display_name = raw_name if (raw_name and raw_name != c["phone"]) else f"Unknown ({c['phone']})"
+
+            inbound_msgs = [m for m in msgs if m["sender"] == "them"]
+            last_inbound = inbound_msgs[-1] if inbound_msgs else None
+            last_inbound_time = _clock(last_inbound["created_at"]) if last_inbound else None
+            last_inbound_iso = last_inbound["created_at"] if last_inbound else None
+
             out.append(
                 {
                     "id": c["id"],
-                    "name": c["name"],
+                    "name": display_name,
+                    "rawName": c["name"] if c["name"] != c["phone"] else None,
                     "phone": c["phone"],
                     "language": c["language"],
                     "unread": unread,
                     "autoReply": bool(c["auto_reply"]) and in_al,
                     "isAllowlisted": in_al,
+                    "isOptedOut": is_opted,
+                    "isGroup": is_grp,
+                    "badge": badge,
                     "last": _preview(last),
                     "time": _ago(c["updated_at"], short=True),
+                    "lastInboundTime": last_inbound_time,
+                    "lastInboundIso": last_inbound_iso,
                     "messages": [
                         {
+                            "id": m["id"],
                             "from": m["sender"],
                             "type": m["kind"],
                             "text": m["body"],
                             "seconds": m["seconds"],
                             "failed": bool(m["failed"]),
+                            "replyStatus": m["reply_status"] if ("reply_status" in m.keys() and m["reply_status"]) else ("failed" if m["failed"] else ("sent" if m["sender"] == "us" else None)),
                             "time": _clock(m["created_at"]),
+                            "isoTime": m["created_at"],
                         }
                         for m in msgs
                     ],
@@ -784,12 +814,16 @@ def add_message(phone: str, sender: str, kind: str, body: str, seconds: int | No
     with connect() as conn:
         # Default auto_reply is 1 ONLY if the number is already on the allowlist
         initial_ar = 1 if (is_in_allowlist(phone) and not is_opted_out(phone, conn=conn)) else 0
+        stored_name = name.strip() if (name and name.strip()) else phone
         conn.execute(
             """INSERT INTO conversations (name, phone, language, updated_at, auto_reply) VALUES (?,?,?,?,?)
                ON CONFLICT(phone) DO UPDATE SET
                    updated_at = MAX(conversations.updated_at, excluded.updated_at),
-                   name = COALESCE(NULLIF(excluded.name,''), conversations.name)""",
-            (name or phone, phone, language, now, initial_ar),
+                   name = CASE 
+                       WHEN excluded.name IS NOT NULL AND excluded.name != excluded.phone AND excluded.name != '' THEN excluded.name
+                       ELSE conversations.name
+                   END""",
+            (stored_name, phone, language, now, initial_ar),
         )
         conv_id = conn.execute("SELECT id FROM conversations WHERE phone = ?", (phone,)).fetchone()[0]
         cur = conn.execute(
@@ -2131,6 +2165,9 @@ def normalize_phone(raw: str) -> str:
     """
     if not raw:
         return ""
+    raw_str = raw.strip()
+    if "@g.us" in raw_str or "@broadcast" in raw_str or "@lid" in raw_str or raw_str == "status@broadcast":
+        return raw_str
     d = _digits(raw)
     if not d:
         return raw.strip()

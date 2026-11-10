@@ -94,6 +94,14 @@ if (-not (Test-Path $python)) {
 Stop-Ours
 Start-Sleep -Milliseconds 500
 
+# Verify port 8000 is clean; refuse to start if occupied by an unmanaged process
+$occupied = Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue
+if ($occupied) {
+    Write-Host "`n[FATAL] Port 8000 is already in use by process PID $($occupied.OwningProcess[0])!" -ForegroundColor Red
+    Write-Host "Refusing to start launcher to prevent split-brain backend/database conflict." -ForegroundColor Red
+    exit 1
+}
+
 $windowStyle = if ($Hidden) { 'Hidden' } else { 'Normal' }
 
 # ==============================================================================

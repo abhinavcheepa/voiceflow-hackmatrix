@@ -9,6 +9,13 @@ import {
   LogOut,
   RefreshCw,
   X,
+  Search,
+  ChevronDown,
+  ChevronUp,
+  Check,
+  Shield,
+  Database,
+  GitCommit,
 } from "lucide-react";
 import { Card, EmptyState, ErrorNote, Waveform } from "../ui.jsx";
 import { API, useApi, post, put } from "../api.js";
@@ -52,7 +59,7 @@ function LinkPanel({ link, onChanged }) {
   if (!link || link.provider !== "web" || link.status === "connected") return null;
 
   return (
-    <div className="border-b border-line p-5">
+    <div className="border-b border-line p-4">
       <p className="flex items-center gap-2 text-sm font-medium">
         <QrCode className="size-4 text-violet-soft" />
         {LINK_TEXT[link.status] ?? link.status}
@@ -63,9 +70,9 @@ function LinkPanel({ link, onChanged }) {
           <img
             src={link.qr}
             alt="WhatsApp QR code"
-            className="mt-4 w-full max-w-[200px] rounded-xl bg-white p-2"
+            className="mt-3 w-full max-w-[180px] rounded-xl bg-white p-2"
           />
-          <p className="mt-3 text-xs leading-relaxed text-dim">
+          <p className="mt-2 text-xs leading-relaxed text-dim">
             WhatsApp → Settings → Linked devices → Link a device
           </p>
         </>
@@ -82,14 +89,14 @@ function LinkPanel({ link, onChanged }) {
         </p>
       )}
 
-      <p className="mt-3 rounded-lg border border-saffron/25 bg-saffron/5 px-3 py-2 text-[11px] leading-relaxed text-saffron">
+      <p className="mt-2.5 rounded-lg border border-saffron/25 bg-saffron/5 px-2.5 py-1.5 text-[11px] leading-relaxed text-saffron">
         Use a dedicated number. Driving WhatsApp Web is against WhatsApp's terms
         and numbers can be banned.
       </p>
       {link.status === "connected" && (
         <button
           onClick={() => post("/api/whatsapp/logout", {}).then(onChanged)}
-          className="mt-3 flex items-center gap-1.5 text-xs text-dim transition hover:text-white"
+          className="mt-2.5 flex items-center gap-1.5 text-xs text-dim transition hover:text-white"
         >
           <LogOut className="size-3" /> Unlink
         </button>
@@ -98,20 +105,44 @@ function LinkPanel({ link, onChanged }) {
   );
 }
 
+function getDateLabel(iso) {
+  if (!iso) return "Earlier";
+  try {
+    const raw = iso.includes("T") ? iso : iso.replace(" ", "T");
+    const d = new Date(raw);
+    if (isNaN(d.getTime())) return "Earlier";
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const target = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    const diffDays = Math.round((today - target) / (1000 * 60 * 60 * 24));
+    if (diffDays === 0) return "Today";
+    if (diffDays === 1) return "Yesterday";
+    return d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+  } catch {
+    return "Earlier";
+  }
+}
+
 function Bubble({ m }) {
   const mine = m.from === "us";
+  const isFailed = Boolean(m.failed || m.replyStatus === "failed");
+  const isSkipped = m.replyStatus === "skipped_not_allowed";
+  const isSent = m.replyStatus === "sent";
+
   return (
     <div className={`flex ${mine ? "justify-end" : "justify-start"}`}>
       <div
         className={`max-w-[78%] rounded-2xl px-3.5 py-2.5 text-sm ${
-          m.failed
-            ? "rounded-tr-sm bg-saffron/10 ring-1 ring-saffron/30"
-            : mine
-              ? "rounded-tr-sm bg-violet/20 ring-1 ring-violet/30"
-              : "rounded-tl-sm bg-panel-2 ring-1 ring-line"
+          isFailed
+            ? "rounded-tr-sm bg-rose-500/10 ring-1 ring-rose-500/30"
+            : isSkipped
+              ? "rounded-tr-sm bg-slate-500/10 ring-1 ring-slate-500/30"
+              : mine
+                ? "rounded-tr-sm bg-violet/20 ring-1 ring-violet/30"
+                : "rounded-tl-sm bg-panel-2 ring-1 ring-line"
         }`}
       >
-        {m.type === "voice" && !m.failed && (
+        {m.type === "voice" && !isFailed && (
           <div className="mb-2 flex items-center gap-2.5">
             <Play className="size-3.5 shrink-0 text-violet-soft" />
             <Waveform bars={14} active={false} className="h-4" />
@@ -122,20 +153,35 @@ function Bubble({ m }) {
         )}
         <p
           className={
-            m.failed
-              ? "flex items-start gap-2 text-saffron"
-              : m.type === "voice"
-                ? "text-dim italic"
-                : ""
+            isFailed
+              ? "flex items-start gap-2 text-rose-300"
+              : isSkipped
+                ? "text-slate-400 italic"
+                : m.type === "voice"
+                  ? "text-dim italic"
+                  : ""
           }
         >
-          {m.failed && <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />}
+          {isFailed && <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-rose-400" />}
           {m.text}
         </p>
-        <p className="mt-1 text-right text-[10px] text-dim">
-          {m.time}
-          {mine && m.type === "voice" && !m.failed && " · cloned voice"}
-        </p>
+        <div className="mt-1 flex items-center justify-end gap-1.5 text-[10px] text-dim">
+          <span>{m.time}</span>
+          {mine && m.type === "voice" && !isFailed && <span>· cloned voice</span>}
+          {mine && isSent && (
+            <span className="text-emerald-400 font-semibold" title="Sent">✓</span>
+          )}
+          {mine && isSkipped && (
+            <span className="rounded bg-slate-500/20 px-1 text-[9px] text-slate-400" title="Auto-reply skipped: number not allowed">
+              skipped
+            </span>
+          )}
+          {mine && isFailed && (
+            <span className="rounded bg-rose-500/20 px-1 text-[9px] text-rose-400 font-medium" title="Send failed">
+              failed
+            </span>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -147,6 +193,10 @@ export default function WhatsApp() {
   const { data: waStatus, reload: reloadWaStatus } = useApi("/api/whatsapp/status", null, 5000);
   const { data: autoReply, reload: reloadAuto } = useApi("/api/whatsapp/auto-reply", null, 0);
   const { data: decisions, reload: reloadDecisions } = useApi("/api/whatsapp/decisions", [], 5000);
+  const { data: sysInfo } = useApi("/api/system/info", null, 30000);
+
+  const [search, setSearch] = useState("");
+  const [showSettings, setShowSettings] = useState(false);
   const [showDecisions, setShowDecisions] = useState(false);
   const [toggling, setToggling] = useState(false);
   const [activeId, setActiveId] = useState(null);
@@ -156,26 +206,23 @@ export default function WhatsApp() {
   const [imported, setImported] = useState(null);
   const [allowlist, setAllowlist] = useState("");
   const [allowlistSaved, setAllowlistSaved] = useState(false);
-  const [dismissedError, setDismissedError] = useState(null);
-  const allowlistRef = useRef(allowlist); // latest value for unload handler
   const saveTimerRef = useRef(null);
 
-  // Keep the ref in sync so the unload handler always has the latest value.
-  useEffect(() => { allowlistRef.current = allowlist; }, [allowlist]);
-
-  // Clear the import result on its own — it used to sit there until a reload,
-  // which made a one-off message look like a permanent fault.
+  // Clear the import result on its own
   useEffect(() => {
     if (!imported) return;
     const t = setTimeout(() => setImported(null), imported.ok ? 5000 : 10000);
     return () => clearTimeout(t);
   }, [imported]);
 
+  // Keep local textarea in sync with server allowlist
   useEffect(() => {
-    if (autoReply?.allowlist) setAllowlist(autoReply.allowlist.join("\n"));
+    if (autoReply?.allowlist) {
+      setAllowlist(autoReply.allowlist.join("\n"));
+    }
   }, [autoReply?.allowlist]);
 
-  // Debounced save: 800ms after the user stops typing, persist the allowlist.
+  // Debounced save: 800ms after typing stops, persist allowlist. NO beforeunload XHR!
   const saveAllowlist = useCallback((value) => {
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(() => {
@@ -184,23 +231,12 @@ export default function WhatsApp() {
           setAllowlistSaved(true);
           setTimeout(() => setAllowlistSaved(false), 2000);
           reloadAuto();
+          reload();
+          reloadDecisions();
         })
         .catch(() => {});
     }, 800);
-  }, [reloadAuto]);
-
-  // Save on page close/refresh so edits are never lost.
-  useEffect(() => {
-    const onUnload = () => {
-      // navigator.sendBeacon doesn't support PUT, so use a sync XHR.
-      const xhr = new XMLHttpRequest();
-      xhr.open("PUT", `${API}/api/whatsapp/allowlist`, false);
-      xhr.setRequestHeader("Content-Type", "application/json");
-      xhr.send(JSON.stringify({ numbers: allowlistRef.current }));
-    };
-    window.addEventListener("beforeunload", onUnload);
-    return () => window.removeEventListener("beforeunload", onUnload);
-  }, []);
+  }, [reloadAuto, reload, reloadDecisions]);
 
   /** History only — the backend stores these without running the agent. */
   async function importChats() {
@@ -217,7 +253,20 @@ export default function WhatsApp() {
     }
   }
 
-  const active = conversations.find((c) => c.id === activeId) ?? conversations[0];
+  // Filter conversations by search term
+  const filteredConvs = (conversations || []).filter((c) => {
+    if (!search.trim()) return true;
+    const q = search.trim().toLowerCase();
+    const nameMatch = (c.name || "").toLowerCase().includes(q);
+    const phoneMatch = (c.phone || "").toLowerCase().includes(q);
+    return nameMatch || phoneMatch;
+  });
+
+  const active =
+    (conversations || []).find((c) => c.id === activeId) ??
+    filteredConvs[0] ??
+    (conversations || [])[0] ??
+    null;
 
   async function send() {
     if (!draft.trim() || !active) return;
@@ -235,12 +284,14 @@ export default function WhatsApp() {
 
   return (
     <div className="flex h-screen flex-col md:flex-row">
-      <div className="shrink-0 overflow-y-auto border-b border-line md:h-full md:w-80 md:border-r md:border-b-0">
-        <div className="border-b border-line p-5">
+      {/* LEFT SIDEBAR: Always shows conversations at the top */}
+      <div className="flex shrink-0 flex-col border-b border-line md:h-full md:w-80 md:border-r md:border-b-0 bg-panel/20">
+        {/* Header */}
+        <div className="border-b border-line p-4">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
-              <h1 className="text-lg font-semibold tracking-tight">WhatsApp</h1>
-              <p className="mt-1 truncate text-xs text-dim">
+              <h1 className="text-base font-semibold tracking-tight">WhatsApp</h1>
+              <p className="mt-0.5 truncate text-xs text-dim">
                 {link?.status === "connected" && link.number
                   ? `Connected as ${link.number}`
                   : "Auto-replied by your agent, in your style"}
@@ -251,201 +302,230 @@ export default function WhatsApp() {
                 onClick={importChats}
                 disabled={importing}
                 title="Pull your existing WhatsApp chats into the dashboard"
-                className="shrink-0 rounded-lg border border-line px-2.5 py-1.5 text-dim transition hover:text-white disabled:opacity-40"
+                className="shrink-0 rounded-lg border border-line p-1.5 text-dim transition hover:text-white disabled:opacity-40"
               >
                 <RefreshCw className={`size-3.5 ${importing ? "animate-spin" : ""}`} />
               </button>
             )}
           </div>
-          {/* Bridge & Provider Status */}
-          <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[10px]">
-            <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-medium ${
-              waStatus?.bridge_reachable ? "bg-emerald-500/10 text-emerald-400 border border-emerald-500/20" : "bg-rose-500/10 text-rose-400 border border-rose-500/20"
-            }`}>
-              <span className={`size-1.5 rounded-full ${waStatus?.bridge_reachable ? "bg-emerald-400" : "bg-rose-400"}`} />
-              Bridge: {waStatus?.bridge_state || (waStatus?.bridge_reachable ? "Online" : "Offline")}
-            </span>
-            <span className="px-2 py-0.5 rounded-full bg-panel-2 text-dim border border-line">
-              Provider: {waStatus?.provider || "web"}
-            </span>
-            <span className={`px-2 py-0.5 rounded-full border border-line ${waStatus?.qr_state === "waiting" ? "bg-saffron/10 text-saffron border-saffron/30" : "bg-panel-2 text-dim"}`}>
-              QR: {waStatus?.qr_state || "none"}
-            </span>
-            {waStatus?.last_incoming && (
-              <span className="px-2 py-0.5 rounded-full bg-panel-2 text-dim border border-line" title={`${waStatus.last_incoming.phone}: ${waStatus.last_incoming.text}`}>
-                Last In: {new Date(waStatus.last_incoming.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} ({waStatus.last_incoming.name || waStatus.last_incoming.phone})
+
+          {/* Bridge offline alert banner */}
+          {!waStatus?.bridge_reachable && (
+            <div className="mt-2.5 flex items-center justify-between rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
+              <span className="flex items-center gap-1.5 font-medium">
+                <AlertTriangle className="size-3 text-rose-400" /> Bridge offline
               </span>
-            )}
-          </div>
-          {waStatus?.last_error && waStatus.last_error !== dismissedError && (
-            <div className="mt-2.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300 flex items-start justify-between gap-1.5">
-              <div className="flex items-start gap-1.5 min-w-0 flex-1">
-                <AlertTriangle className="size-3.5 shrink-0 mt-0.5 text-rose-400" />
-                <div className="min-w-0 flex-1">
-                  <span className="font-semibold text-rose-200">Last Error: </span>
-                  <span className="font-mono text-[10px] break-all">{waStatus.last_error}</span>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setDismissedError(waStatus.last_error);
-                  post("/api/whatsapp/clear-error", {}).catch(() => {});
-                }}
-                className="text-rose-400 hover:text-white px-1 leading-none text-xs ml-1"
-                title="Dismiss error"
-              >
-                ✕
-              </button>
-            </div>
-          )}
-          {waStatus?.qr && waStatus?.qr_state === "waiting" && (
-            <div className="mt-3 rounded-xl border border-line bg-panel-2 p-3 text-center">
-              <p className="text-xs font-semibold text-white">Scan WhatsApp Web QR</p>
-              <img src={waStatus.qr} alt="WhatsApp QR" className="mx-auto mt-2 max-w-[160px] rounded-lg bg-white p-1.5" />
-            </div>
-          )}
-          {imported && (
-            <div
-              className={`mt-2 flex items-start gap-2 text-[11px] leading-relaxed ${
-                imported.ok ? "text-aqua" : "text-saffron"
-              }`}
-            >
-              <span className="min-w-0 flex-1">{imported.text}</span>
-              <button
-                onClick={() => setImported(null)}
-                title="Dismiss"
-                className="shrink-0 opacity-60 transition hover:opacity-100"
-              >
-                <X className="size-3" />
-              </button>
+              <span className="font-mono text-[10px] text-dim">start.ps1</span>
             </div>
           )}
 
-          {/* Master switch. Off means nobody gets an automatic answer. */}
-          <div className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-line bg-panel-2 px-3 py-2.5">
-            <div className="min-w-0">
-              <p className="text-xs font-medium">Auto-reply</p>
-              <p className="mt-0.5 text-[11px] leading-tight text-dim">
-                {autoReply?.enabled
-                  ? "Agent answers every new message"
-                  : "Messages arrive but go unanswered"}
-              </p>
-            </div>
-            <Toggle
-              on={!!autoReply?.enabled}
-              onChange={(v) => put("/api/whatsapp/auto-reply", { enabled: v }).then(reloadAuto)}
-              title="Turn the agent on or off for every conversation"
+          {/* Search bar */}
+          <div className="relative mt-3">
+            <Search className="absolute left-2.5 top-2.5 size-3.5 text-dim" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search chats by name or phone…"
+              className="w-full rounded-lg border border-line bg-panel-2 py-1.5 pl-8 pr-7 text-xs outline-none placeholder:text-dim focus:border-violet/50"
             />
-          </div>
-
-          {/* Essential when the agent runs on a number that also carries
-              personal chats — otherwise friends get answered by a bot. */}
-          <div className="mt-2 rounded-xl border border-line bg-panel-2 px-3 py-2.5">
-            <div className="flex items-center justify-between">
-              <p className="text-xs font-medium">
-                {waStatus?.auto_reply_mode === "all"
-                  ? "Allowed numbers (Optional Filter)"
-                  : "Only reply to these numbers (Allowlist Mode)"}
-              </p>
-              {allowlistSaved && (
-                <span className="text-[10px] text-aqua animate-pulse">Saved ✓</span>
-              )}
-            </div>
-            <p className="mt-0.5 text-[11px] leading-tight text-dim">
-              {allowlist.trim()
-                ? "Only these numbers receive automated replies. Everyone else is stored without replying."
-                : (waStatus?.auto_reply_mode === "all"
-                    ? "Empty = the agent answers everyone who messages this number."
-                    : "Empty = no one receives automated replies (silent mode).")}
-            </p>
-            <textarea
-              value={allowlist}
-              onChange={(e) => {
-                setAllowlist(e.target.value);
-                saveAllowlist(e.target.value);
-              }}
-              rows={2}
-              placeholder={waStatus?.auto_reply_mode === "all" ? "Optional: 919812345678\n919876543210" : "Required: 919812345678\n919876543210"}
-              className="mt-2 w-full resize-none rounded-lg border border-line bg-panel px-2.5 py-2 font-mono text-[11px] outline-none focus:border-violet/50"
-            />
-            <div className="mt-2 flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-300">
-              <span className="font-bold">🚫 Groups Denied:</span>
-              <span>Group chats (@g.us), broadcasts and status updates are strictly denied by design. The agent will never auto-reply to groups.</span>
-            </div>
-            <div className="mt-1 flex items-center justify-between px-1 text-[10px] text-dim">
-              <span>Privacy Retention: non-allowed message bodies purged after 7 days</span>
-            </div>
-          </div>
-
-          {/* Recent auto-reply decisions for audit / transparency */}
-          <div className="mt-2 rounded-xl border border-line bg-panel-2 px-3 py-2">
-            <button
-              type="button"
-              onClick={() => {
-                setShowDecisions(!showDecisions);
-                if (!showDecisions) reloadDecisions();
-              }}
-              className="flex w-full items-center justify-between text-left text-xs text-dim hover:text-white transition"
-            >
-              <span className="font-medium">Recent Decisions ({decisions?.length || 0})</span>
-              <span className="text-[10px] text-dim">{showDecisions ? "Hide ▲" : "Show ▼"}</span>
-            </button>
-            {showDecisions && (
-              <div className="mt-2 max-h-48 overflow-y-auto space-y-1.5 border-t border-line/60 pt-2 text-[10px]">
-                {(!decisions || decisions.length === 0) ? (
-                  <p className="text-dim italic">No decisions recorded yet</p>
-                ) : (
-                  decisions.slice(0, 50).map((d) => (
-                    <div key={d.id} className="flex items-start justify-between gap-1 border-b border-line/30 pb-1">
-                      <div className="min-w-0 flex-1">
-                        <span className="font-mono text-white">{d.masked_phone}</span>
-                        <span className="ml-1 text-dim">({d.path})</span>
-                        <p className="truncate text-dim" title={d.reason}>{d.reason}</p>
-                      </div>
-                      <span className={`shrink-0 px-1.5 py-0.2 rounded text-[9px] font-semibold uppercase ${
-                        d.decision === "allowed" ? "bg-emerald-500/20 text-emerald-300" : "bg-rose-500/20 text-rose-300"
-                      }`}>
-                        {d.decision}
-                      </span>
-                    </div>
-                  ))
-                )}
-              </div>
+            {search && (
+              <button
+                onClick={() => setSearch("")}
+                className="absolute right-2 top-2 text-dim hover:text-white"
+              >
+                <X className="size-3.5" />
+              </button>
             )}
           </div>
         </div>
-        <LinkPanel link={link} onChanged={reloadLink} />
-        {conversations.map((c) => (
+
+        {/* CONVERSATION LIST (flex-1 min-h-0: always prominent & scrollable) */}
+        <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-line/40">
+          {filteredConvs.length === 0 ? (
+            <div className="p-6 text-center text-xs text-dim">
+              {search ? "No matching conversations" : "No conversations yet"}
+            </div>
+          ) : (
+            filteredConvs.map((c) => {
+              const isSelected = c.id === active?.id;
+              const badgeStyle = {
+                allowed: "bg-emerald-500/15 text-emerald-400 border-emerald-500/30",
+                not_allowed: "bg-slate-500/15 text-slate-400 border-slate-500/30",
+                opted_out: "bg-rose-500/15 text-rose-400 border-rose-500/30",
+                group_denied: "bg-amber-500/15 text-amber-400 border-amber-500/30",
+              }[c.badge] || "bg-slate-500/15 text-slate-400 border-slate-500/30";
+
+              const badgeText = {
+                allowed: "Allowed",
+                not_allowed: "Not allowed",
+                opted_out: "Opted out",
+                group_denied: "Group",
+              }[c.badge] || "Not allowed";
+
+              return (
+                <button
+                  key={c.id}
+                  onClick={() => setActiveId(c.id)}
+                  className={`flex w-full items-start gap-2.5 p-3 text-left transition ${
+                    isSelected ? "bg-violet/15 ring-1 ring-inset ring-violet/30" : "hover:bg-panel-2/50"
+                  }`}
+                >
+                  <span className="grid size-8 shrink-0 place-items-center rounded-full bg-panel-2 text-xs font-semibold uppercase ring-1 ring-line">
+                    {c.name ? c.name[0] : "?"}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <p className="truncate text-xs font-semibold text-white" title={c.name}>
+                        {c.name}
+                      </p>
+                      <span className="shrink-0 text-[10px] text-dim">{c.time}</span>
+                    </div>
+                    <div className="mt-0.5 flex items-center gap-1.5">
+                      <span className={`inline-block rounded px-1.5 py-0.2 text-[9px] font-medium border ${badgeStyle}`}>
+                        {badgeText}
+                      </span>
+                      <span className="truncate font-mono text-[10px] text-dim" title={c.phone}>
+                        {c.phone}
+                      </span>
+                    </div>
+                    <p className="mt-1 truncate text-xs text-dim">{c.last || "No messages"}</p>
+                  </div>
+                  {c.unread > 0 && (
+                    <span className="mt-1 grid size-4 shrink-0 place-items-center rounded-full bg-aqua text-[9px] font-bold text-ink">
+                      {c.unread}
+                    </span>
+                  )}
+                </button>
+              );
+            })
+          )}
+        </div>
+
+        {/* SETTINGS & ALLOWLIST COLLAPSIBLE DRAWER */}
+        <div className="shrink-0 border-t border-line bg-panel-2/40">
           <button
-            key={c.id}
-            onClick={() => setActiveId(c.id)}
-            className={`flex w-full items-start gap-3 border-b border-line/50 p-4 text-left transition ${
-              c.id === active?.id ? "bg-violet/10" : "hover:bg-panel"
-            }`}
+            type="button"
+            onClick={() => setShowSettings(!showSettings)}
+            className="flex w-full items-center justify-between px-4 py-2.5 text-xs text-dim hover:text-white transition"
           >
-            <span className="grid size-10 shrink-0 place-items-center rounded-full bg-panel-2 text-sm font-medium ring-1 ring-line">
-              {c.name[0]}
-            </span>
-            <div className="min-w-0 flex-1">
-              <div className="flex items-baseline justify-between gap-2">
-                <p className="truncate text-sm font-medium">{c.name}</p>
-                <span className="shrink-0 text-[10px] text-dim">{c.time}</span>
-              </div>
-              <p className="mt-0.5 truncate text-xs text-dim">{c.last}</p>
-              <span className="mt-1.5 inline-block rounded-full bg-panel-2 px-2 py-0.5 text-[10px] text-dim ring-1 ring-line">
-                {c.language}
+            <div className="flex items-center gap-2">
+              <Shield className="size-3.5 text-aqua" />
+              <span className="font-medium text-white">Settings & Allowlist</span>
+              <span className={`px-1.5 py-0.2 rounded text-[9px] font-semibold ${
+                autoReply?.enabled ? "bg-aqua/20 text-aqua" : "bg-panel text-dim"
+              }`}>
+                {autoReply?.enabled ? "Master ON" : "Master OFF"}
               </span>
             </div>
-            {c.unread > 0 && (
-              <span className="mt-1 grid size-5 shrink-0 place-items-center rounded-full bg-aqua text-[10px] font-semibold text-ink">
-                {c.unread}
-              </span>
-            )}
+            {showSettings ? <ChevronDown className="size-3.5" /> : <ChevronUp className="size-3.5" />}
           </button>
-        ))}
+
+          {showSettings && (
+            <div className="max-h-72 overflow-y-auto border-t border-line/60 p-3.5 space-y-3 text-xs">
+              {/* Master switch */}
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-line bg-panel p-2.5">
+                <div className="min-w-0">
+                  <p className="font-medium">Master Auto-reply</p>
+                  <p className="text-[10px] text-dim">
+                    {autoReply?.enabled ? "Answers allowed numbers" : "Silent mode for all"}
+                  </p>
+                </div>
+                <Toggle
+                  on={!!autoReply?.enabled}
+                  onChange={(v) => put("/api/whatsapp/auto-reply", { enabled: v }).then(reloadAuto)}
+                  title="Turn the agent on or off globally"
+                />
+              </div>
+
+              {/* Allowlist Editor */}
+              <div className="rounded-lg border border-line bg-panel p-2.5">
+                <div className="flex items-center justify-between">
+                  <p className="font-medium">
+                    Allowed Numbers ({autoReply?.allowlist?.length || 0})
+                  </p>
+                  {allowlistSaved && (
+                    <span className="text-[10px] text-aqua animate-pulse">Saved ✓</span>
+                  )}
+                </div>
+                <p className="mt-0.5 text-[10px] text-dim leading-tight">
+                  Only these numbers receive replies. Everyone else is stored without reply.
+                </p>
+                <textarea
+                  value={allowlist}
+                  onChange={(e) => {
+                    setAllowlist(e.target.value);
+                    saveAllowlist(e.target.value);
+                  }}
+                  rows={3}
+                  placeholder="One number per line: 919812345678"
+                  className="mt-2 w-full resize-none rounded border border-line bg-panel-2 px-2 py-1.5 font-mono text-[10px] outline-none focus:border-violet/50"
+                />
+                <div className="mt-2 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-300 leading-tight">
+                  <span className="font-bold">🚫 Groups Denied: </span>
+                  <span>Group chats (@g.us), broadcasts and status updates are strictly denied by design.</span>
+                </div>
+                <div className="mt-1 text-[9px] text-dim">
+                  Privacy Retention: non-allowed message bodies purged after 7 days
+                </div>
+              </div>
+
+              {/* Recent Decisions Viewer */}
+              <div className="rounded-lg border border-line bg-panel p-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowDecisions(!showDecisions);
+                    if (!showDecisions) reloadDecisions();
+                  }}
+                  className="flex w-full items-center justify-between text-left font-medium text-dim hover:text-white"
+                >
+                  <span>Recent Decisions ({decisions?.length || 0})</span>
+                  <span className="text-[10px]">{showDecisions ? "Hide ▲" : "Show ▼"}</span>
+                </button>
+                {showDecisions && (
+                  <div className="mt-2 max-h-36 overflow-y-auto space-y-1.5 border-t border-line/40 pt-2 text-[10px]">
+                    {(!decisions || decisions.length === 0) ? (
+                      <p className="text-dim italic">No decisions recorded yet</p>
+                    ) : (
+                      decisions.slice(0, 50).map((d) => (
+                        <div key={d.id} className="flex items-start justify-between gap-1 border-b border-line/30 pb-1">
+                          <div className="min-w-0 flex-1">
+                            <span className="font-mono text-white">{d.masked_phone}</span>
+                            <span className="ml-1 text-dim">({d.path})</span>
+                            <p className="truncate text-dim" title={d.reason}>{d.reason}</p>
+                          </div>
+                          <span className={`shrink-0 px-1 py-0.2 rounded text-[9px] font-semibold uppercase ${
+                            d.decision === "allowed" ? "bg-emerald-500/20 text-emerald-300" : "bg-rose-500/20 text-rose-300"
+                          }`}>
+                            {d.decision}
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <LinkPanel link={link} onChanged={reloadLink} />
+            </div>
+          )}
+
+          {/* System info footer */}
+          <div className="flex items-center justify-between px-3.5 py-2 border-t border-line/50 text-[10px] text-dim bg-panel-2/20">
+            <span className="flex items-center gap-1 font-mono" title={sysInfo?.db_path}>
+              <Database className="size-3 text-aqua" />
+              {sysInfo?.db_path ? sysInfo.db_path.split(/[\\/]/).pop() : "voiceflow.db"}
+            </span>
+            <span className="flex items-center gap-1 font-mono">
+              <GitCommit className="size-3 text-violet-soft" />
+              {sysInfo?.commit_hash || "..."}
+            </span>
+          </div>
+        </div>
       </div>
 
+      {/* RIGHT PANE: Selected conversation thread */}
       <div className="flex min-h-0 flex-1 flex-col">
         {!active ? (
           <div className="grid flex-1 place-items-center p-6">
@@ -455,49 +535,60 @@ export default function WhatsApp() {
               <EmptyState
                 icon={MessageSquare}
                 title="No conversations yet"
-                sub="Once your WhatsApp number is connected, incoming messages appear here and the agent replies on its own."
+                sub="Once your WhatsApp number is connected, incoming messages appear here."
               />
             )}
           </div>
         ) : (
           <>
-            <div className="flex items-center justify-between border-b border-line px-5 py-4">
-              <div>
-                <p className="text-sm font-medium">{active.name}</p>
-                <p className="text-xs text-dim">
-                  {active.phone} · replying in {active.language}
+            {/* Thread Header */}
+            <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
+              <div className="min-w-0">
+                <p className="text-sm font-semibold truncate text-white">{active.name}</p>
+                <p className="text-xs text-dim truncate">
+                  <span className="font-mono">{active.phone}</span> · replying in {active.language}
+                  {active.lastInboundTime && (
+                    <span className="ml-1.5 text-aqua font-medium">
+                      · Last In: {active.lastInboundTime}
+                    </span>
+                  )}
                 </p>
               </div>
-              {/* Per-thread override: single source of truth, synchronized with allowlist */}
+
+              {/* Per-thread toggle */}
               {(() => {
+                const isGroup = Boolean(active.isGroup);
+                const isOptedOut = Boolean(active.isOptedOut);
                 const isAllowlisted = Boolean(
-                  active && (
-                    active.isAllowlisted ||
-                    autoReply?.allowlist?.includes(active.phone) ||
-                    autoReply?.allowlist?.some((a) => a.slice(-10) === active.phone?.slice(-10))
-                  )
+                  active.isAllowlisted ||
+                  autoReply?.allowlist?.includes(active.phone) ||
+                  autoReply?.allowlist?.some((a) => a.slice(-10) === active.phone?.slice(-10))
                 );
-                const isReplying = Boolean(autoReply?.enabled && isAllowlisted && active.autoReply);
+                const masterOn = Boolean(autoReply?.enabled);
+                const isReplying = Boolean(masterOn && isAllowlisted && active.autoReply && !isGroup && !isOptedOut);
+
+                let statusLabel = "Manual only";
+                let statusColor = "text-dim";
+                if (isGroup) {
+                  statusLabel = "Group (denied)";
+                  statusColor = "text-amber-400";
+                } else if (isOptedOut) {
+                  statusLabel = "Opted out";
+                  statusColor = "text-rose-400";
+                } else if (!masterOn) {
+                  statusLabel = "Master OFF";
+                  statusColor = "text-dim";
+                } else if (isReplying) {
+                  statusLabel = "Agent replying";
+                  statusColor = "text-aqua font-medium";
+                }
+
                 return (
                   <div className="flex shrink-0 items-center gap-2.5">
-                    <span
-                      className={`text-xs ${
-                        !autoReply?.enabled
-                          ? "text-dim"
-                          : isReplying
-                            ? "text-aqua font-medium"
-                            : "text-dim"
-                      }`}
-                    >
-                      {!autoReply?.enabled
-                        ? "Master OFF"
-                        : isReplying
-                          ? "Agent replying"
-                          : "Manual only"}
-                    </span>
+                    <span className={`text-xs ${statusColor}`}>{statusLabel}</span>
                     <Toggle
                       on={isReplying}
-                      disabled={!autoReply?.enabled || toggling}
+                      disabled={!masterOn || isGroup || isOptedOut || toggling}
                       onChange={async (v) => {
                         setToggling(true);
                         try {
@@ -513,11 +604,15 @@ export default function WhatsApp() {
                         }
                       }}
                       title={
-                        !autoReply?.enabled
-                          ? "Auto-reply is off globally"
-                          : isReplying
-                            ? "Agent is replying. Click to switch to manual only."
-                            : "Manual only. Click to add to allowlist and enable auto-reply."
+                        isGroup
+                          ? "Groups are strictly denied by design"
+                          : isOptedOut
+                            ? "Contact opted out"
+                            : !masterOn
+                              ? "Auto-reply is off globally"
+                              : isReplying
+                                ? "Agent is replying. Click to switch to manual only."
+                                : "Manual only. Click to add to allowlist and enable auto-reply."
                       }
                     />
                   </div>
@@ -525,13 +620,29 @@ export default function WhatsApp() {
               })()}
             </div>
 
+            {/* Messages Thread with Date Separators */}
             <div className="flex-1 space-y-3 overflow-y-auto p-5">
-              {active.messages.map((m, i) => (
-                <Bubble key={i} m={m} />
-              ))}
+              {active.messages.map((m, i) => {
+                const dateLabel = getDateLabel(m.isoTime);
+                const prevDateLabel = i > 0 ? getDateLabel(active.messages[i - 1].isoTime) : null;
+                const showDate = dateLabel !== prevDateLabel;
+
+                return (
+                  <div key={m.id || i} className="space-y-3">
+                    {showDate && (
+                      <div className="flex justify-center my-3">
+                        <span className="rounded-full border border-line bg-panel-2 px-3 py-0.5 text-[10px] font-medium text-dim shadow-xs">
+                          {dateLabel}
+                        </span>
+                      </div>
+                    )}
+                    <Bubble m={m} />
+                  </div>
+                );
+              })}
             </div>
 
-            {/* The agent replies on its own; this is the owner taking over. */}
+            {/* Input bar */}
             <div className="flex items-center gap-3 border-t border-line p-4">
               <input
                 value={draft}

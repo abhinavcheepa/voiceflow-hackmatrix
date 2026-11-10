@@ -37,6 +37,7 @@ def clean_gate_state(monkeypatch, tmp_path):
     monkeypatch.setenv("TYPING_DELAY_MAX", "0")
     whatsapp.push.configured = lambda: False
     whatsapp.push.notify = lambda *args, **kwargs: 0
+    whatsapp.rate_limiter.reset()
 
 
 @pytest.mark.anyio
@@ -372,4 +373,105 @@ async def test_purge_runs_on_startup_and_daily_worker(monkeypatch):
     with db.connect() as conn:
         row = conn.execute("SELECT body FROM messages WHERE id = ?", (mid,)).fetchone()
         assert row["body"] == "[Purged: Retention policy]"
+
+
+def test_conversations_list_visibility_and_badges():
+    """get_conversations returns ALL conversations (allowed or not) with correct status badges."""
+    allowed_phone = "919876543210"
+    stranger_phone = "919876543211"
+    opted_phone = "919876543212"
+    group_phone = "12345678-group@g.us"
+
+    db.set_allowlist([allowed_phone])
+    db.set_auto_reply_for(allowed_phone, True)
+
+    db.add_message(stranger_phone, "them", "text", "Hi from stranger")
+    db.add_message(opted_phone, "them", "text", "STOP")
+    db.opt_out(opted_phone, "stop")
+    db.add_message(group_phone, "them", "text", "Group announcement")
+
+    convs = db.get_conversations()
+    assert len(convs) >= 4, "ALL conversations must be visible in the list"
+
+    conv_map = {c["phone"]: c for c in convs}
+    assert conv_map[allowed_phone]["badge"] == "allowed"
+    assert conv_map[stranger_phone]["badge"] == "not_allowed"
+    assert conv_map[opted_phone]["badge"] == "opted_out"
+    assert conv_map[group_phone]["badge"] == "group_denied"
+
+
+def test_conversation_name_fallback_never_blank():
+    """Conversations without a contact name fall back to Unknown (<phone>), never blank."""
+    phone = "919876543210"
+    db.add_message(phone, "them", "text", "Hello", name=None)
+
+    convs = db.get_conversations()
+    target = next(c for c in convs if c["phone"] == phone)
+    assert target["name"] == f"Unknown ({phone})"
+    assert target["rawName"] is None or target["rawName"] == ""
+
+
+@pytest.mark.anyio
+async def test_outbound_messages_stored_with_reply_status():
+    """Every outbound reply (sent or throttled/failed) is stored with reply_status."""
+    phone = "919876543210"
+    db.set_allowlist([phone])
+    db.set_auto_reply_for(phone, True)
+
+    sent = []
+    async def fake_send(to, body):
+        sent.append((to, body))
+        return {"id": "wamid.OUTBOUND_1"}
+
+    with patch("whatsapp.send_text", side_effect=fake_send), \
+         patch("brain.reply", new_callable=AsyncMock) as mock_brain:
+        mock_brain.return_value = "Successful outbound reply"
+
+        # 1. Normal reply -> reply_status='sent'
+        await whatsapp.reply_to(phone, "Customer", "Inquiry", False, "English")
+        assert len(sent) == 1
+
+        with db.connect() as conn:
+            row = conn.execute(
+                """SELECT m.reply_status, m.failed FROM messages m 
+                   JOIN conversations c ON m.conversation_id = c.id 
+                   WHERE c.phone=? AND m.sender='us' ORDER BY m.id DESC LIMIT 1""",
+                (phone,)
+            ).fetchone()
+            assert row["reply_status"] == "sent"
+            assert row["failed"] == 0
+
+        # 2. Rate limit throttled -> reply_status='failed', failed=1
+        with patch("whatsapp.rate_limiter.check", return_value="too many requests"):
+            await whatsapp.reply_to(phone, "Customer", "Second inquiry", False, "English")
+
+        with db.connect() as conn:
+            row_failed = conn.execute(
+                """SELECT m.reply_status, m.failed, m.body FROM messages m 
+                   JOIN conversations c ON m.conversation_id = c.id 
+                   WHERE c.phone=? AND m.sender='us' ORDER BY m.id DESC LIMIT 1""",
+                (phone,)
+            ).fetchone()
+            assert row_failed["reply_status"] == "failed"
+            assert row_failed["failed"] == 1
+            assert "rate-limited" in row_failed["body"]
+
+
+def test_system_info_endpoint(monkeypatch):
+    """GET /api/system/info returns db_path, commit_hash, version, and live_allowlist_count."""
+    from starlette.testclient import TestClient
+    import auth
+    from main import app
+    monkeypatch.setattr(auth, "API_TOKEN", "")
+    client = TestClient(app)
+
+    db.set_allowlist(["919876543210"])
+    res = client.get("/api/system/info")
+    assert res.status_code == 200
+    data = res.json()
+    assert "db_path" in data
+    assert "commit_hash" in data
+    assert data["version"] == "1.0.0"
+    assert data["live_allowlist_count"] == 1
+
 
