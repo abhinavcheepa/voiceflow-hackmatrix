@@ -168,6 +168,11 @@ async def run_startup_self_check() -> dict:
 async def startup() -> None:
     if auth.IS_PROD and not auth.API_TOKEN:
         raise RuntimeError("FATAL: API_TOKEN must be configured when ENV=production")
+    if os.getenv("WHATSAPP_PROVIDER", "web").lower() == "web":
+        import whatsapp_web
+        b_tok = whatsapp_web.get_bridge_token()
+        if b_tok and len(b_tok) < 32:
+            raise RuntimeError("FATAL: WA_BRIDGE_TOKEN is too weak (< 32 characters)! Backend refuses to start with an insecure token (fail-closed).")
     db.init()
     try:
         startup_purged = db.purge_old_non_allowed_messages()

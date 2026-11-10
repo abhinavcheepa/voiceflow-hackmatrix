@@ -59,6 +59,10 @@ if (!TOKEN) {
   console.error("[FATAL] WA_BRIDGE_TOKEN is unset! Bridge refuses to start without a secret (fail-closed). Set WA_BRIDGE_TOKEN in backend/.env.");
   process.exit(1);
 }
+if (TOKEN.length < 32) {
+  console.error("[FATAL] WA_BRIDGE_TOKEN is too weak (< 32 characters)! Bridge refuses to start with an insecure token (fail-closed).");
+  process.exit(1);
+}
 
 // Everything the backend needs to know about the link, in one place.
 const state = {

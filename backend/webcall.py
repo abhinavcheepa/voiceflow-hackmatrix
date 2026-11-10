@@ -501,7 +501,10 @@ async def speak(ws, session: Session, text: str, stt_ms: int = 0) -> None:
     """Send one agent line: the words first, then the audio."""
     text = brain.sanitize_output(text, is_owner=session.assistant)
     session.add("assistant", text)
-    await ws.send_json({"type": "agent", "text": text, "agent": session.agent.get("name")})
+    try:
+        await ws.send_json({"type": "agent", "text": text, "agent": session.agent.get("name")})
+    except Exception:
+        return
     tts_ms = 0
     try:
         t_tts_0 = time.perf_counter()
@@ -511,10 +514,13 @@ async def speak(ws, session: Session, text: str, stt_ms: int = 0) -> None:
         await ws.send_bytes(audio)
     except Exception as e:  # noqa: BLE001 - a call without audio still beats a dropped call
         log.warning("TTS failed or skipped on %s: %s", session.id, mask_error(e))
-        if "circuit breaker is OPEN" in str(e):
-            await ws.send_json({"type": "warning", "text": "Voice temporarily offline (text-only mode)."})
-        else:
-            await ws.send_json({"type": "warning", "text": "Voice abhi available nahi hai."})
+        try:
+            if "circuit breaker is OPEN" in str(e):
+                await ws.send_json({"type": "warning", "text": "Voice temporarily offline (text-only mode)."})
+            else:
+                await ws.send_json({"type": "warning", "text": "Voice abhi available nahi hai."})
+        except Exception:
+            pass
 
     prompt_toks = brain.last_turn_stats.get("prompt_tokens", 0)
     llm_stat = brain.last_turn_stats.get("llm_status", "none")
@@ -723,8 +729,11 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
         masked_err = mask_error(e)
         log.warning("LLM failed on %s: %s", session.id, masked_err)
         fallback_msg = os.getenv("WEBCALL_FALLBACK") or get_fallback_text(session.language, heard)
-        await ws.send_json({"type": "error", "text": fallback_msg})
-        await speak(ws, session, fallback_msg, stt_ms=stt_ms)
+        try:
+            await ws.send_json({"type": "error", "text": fallback_msg})
+            await speak(ws, session, fallback_msg, stt_ms=stt_ms)
+        except Exception:
+            pass
         return
     finally:
         if session.active_turn_task == asyncio.current_task():
