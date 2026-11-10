@@ -221,6 +221,22 @@ async def shutdown() -> None:
     await brain.close_http()
 
 
+@app.get("/api/system/info")
+def get_system_info() -> dict:
+    import subprocess
+    commit = "unknown"
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
+    except Exception:
+        pass
+    return {
+        "db_path": os.path.normpath(os.path.abspath(db.DB_PATH)),
+        "commit_hash": commit,
+        "version": "1.0.0",
+        "live_allowlist_count": len(db.get_allowlist()),
+    }
+
+
 @app.get("/health/ready")
 def health_ready() -> dict:
     """Readiness check verifying core subsystems are initialized and responsive."""

@@ -413,6 +413,7 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
     rate_err = rate_limiter.check(sender)
     if rate_err:
         log.warning("rate limit throttled reply to %s: %s", db.mask_phone(sender), rate_err)
+        db.add_message(sender, "us", "text", f"[auto-reply rate-limited: {rate_err}]", name=name, failed=True, reply_status="failed")
         return
 
     # Random typing delay (2-6s default, env-configurable)
@@ -451,14 +452,14 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
             # Store the words, not the bytes — the dashboard shows the text
             # under the voice-note bubble.
             db.add_message(sender, "us", "voice", answer,
-                           seconds=_estimate_seconds(answer), name=name, language=language)
+                           seconds=_estimate_seconds(answer), name=name, language=language, reply_status="sent")
         except Exception as e:  # noqa: BLE001 - if TTS fails offline, fall back to text so customer receives reply
             log.warning("TTS failed for %s (%s); falling back to text reply", db.mask_phone(sender), e)
             await send_text(sender, answer)
-            db.add_message(sender, "us", "text", answer, name=name, language=language)
+            db.add_message(sender, "us", "text", answer, name=name, language=language, reply_status="sent")
     else:
         await send_text(sender, answer)
-        db.add_message(sender, "us", "text", answer, name=name, language=language)
+        db.add_message(sender, "us", "text", answer, name=name, language=language, reply_status="sent")
 
     events.broadcast("message_update", {"phone": sender, "direction": "us", "name": name})
     rate_limiter.record_send(sender)

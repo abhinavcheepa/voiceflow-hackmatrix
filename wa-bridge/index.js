@@ -16,6 +16,7 @@
 import { exec, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import fs, { existsSync } from "node:fs";
+import path from "node:path";
 
 import express from "express";
 import qrcode from "qrcode";
@@ -77,7 +78,8 @@ const state = {
  * hours behind reality — which is exactly when you need it. This appends
  * immediately.
  */
-const SESSION_DIR = "./.session";
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SESSION_DIR = process.env.BRIDGE_SESSION_DIR || (existsSync(path.join(__dirname, ".session")) ? path.join(__dirname, ".session") : "./.session");
 const LOG_FILE = process.env.BRIDGE_LOG || "bridge.log";
 function log(...parts) {
   const line = `${new Date().toISOString()} ${parts.join(" ")}\n`;
@@ -793,6 +795,7 @@ function clearStaleSession() {
     }
   }
   if (process.platform === "win32") {
+    if (!existsSync(SESSION_DIR)) return;
     // Only Chrome instances pointed at OUR profile — never the user's browser.
     const dir = fs.realpathSync(SESSION_DIR).replace(/\\/g, "\\\\");
     exec(
