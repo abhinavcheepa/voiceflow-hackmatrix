@@ -80,6 +80,15 @@ async def _process_job(job: dict) -> None:
     try:
         if job_type == "retry_reply":
             import whatsapp
+            phone = payload.get("phone", "")
+            dec = db.may_auto_reply(phone=phone)
+            if not dec.allowed:
+                db.log_decision(phone, "worker_retry_reply", "denied", dec.reason)
+                if payload.get("message_id"):
+                    db.mark_message_skipped_not_allowed(payload["message_id"])
+                db.complete_job(job["id"], "skipped_not_allowed", dec.reason)
+                return
+
             await whatsapp.reply_to(
                 payload["phone"], payload.get("name"), payload["body"],
                 payload.get("is_voice", False),
@@ -89,6 +98,13 @@ async def _process_job(job: dict) -> None:
 
         elif job_type == "follow_up":
             import whatsapp
+            phone = payload.get("phone", "")
+            dec = db.may_auto_reply(phone=phone)
+            if not dec.allowed:
+                db.log_decision(phone, "worker_follow_up", "denied", dec.reason)
+                db.complete_job(job["id"], "skipped_not_allowed", dec.reason)
+                return
+
             await whatsapp.send_text(payload["phone"], payload["text"])
             db.add_message(payload["phone"], "us", "text", payload["text"])
 

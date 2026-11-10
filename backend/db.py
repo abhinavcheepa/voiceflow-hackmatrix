@@ -274,7 +274,7 @@ CREATE TABLE IF NOT EXISTS scheduled_jobs (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     job_type   TEXT NOT NULL,
     payload    TEXT NOT NULL DEFAULT '{}',
-    status     TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','done','failed')),
+    status     TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','done','failed','skipped_not_allowed')),
     run_at     TEXT NOT NULL,
     claimed_at TEXT,
     finished_at TEXT,
@@ -283,6 +283,17 @@ CREATE TABLE IF NOT EXISTS scheduled_jobs (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_pending ON scheduled_jobs(status, run_at);
+
+CREATE TABLE IF NOT EXISTS auto_reply_decisions (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    phone        TEXT NOT NULL,
+    masked_phone TEXT NOT NULL,
+    path         TEXT NOT NULL,
+    decision     TEXT NOT NULL,
+    reason       TEXT NOT NULL,
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_decisions_created ON auto_reply_decisions(created_at);
 """
 
 # Outcomes that count toward the success rate on the dashboard.
@@ -319,6 +330,7 @@ def fmt_duration(seconds: int) -> str:
 # them to a database that already exists, so they're applied separately.
 MIGRATIONS = [
     ("messages", "wa_id", "TEXT"),
+    ("messages", "reply_status", "TEXT DEFAULT NULL"),
     ("calls", "agent_id", "INTEGER"),
     ("conversations", "auto_reply", "INTEGER NOT NULL DEFAULT 1"),
     ("messages", "needs_reply", "INTEGER NOT NULL DEFAULT 0"),
@@ -428,6 +440,66 @@ def _migrate(conn) -> None:
             (now, "Phone normalization unique indexes on contacts and conversations")
         )
         current_version = 3
+
+    if current_version < 4:
+        # Step 4: Ensure reply_status column exists in messages
+        existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
+        if "reply_status" not in existing_cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN reply_status TEXT DEFAULT NULL")
+
+        # Ensure auto_reply_decisions table exists
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS auto_reply_decisions (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                phone        TEXT NOT NULL,
+                masked_phone TEXT NOT NULL,
+                path         TEXT NOT NULL,
+                decision     TEXT NOT NULL,
+                reason       TEXT NOT NULL,
+                created_at   TEXT NOT NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_decisions_created ON auto_reply_decisions(created_at)")
+
+        # Sync conversations.auto_reply with allowlist:
+        # conversation.auto_reply = 1 ONLY for numbers in allowlist, 0 for all others.
+        row = conn.execute("SELECT value FROM settings WHERE key = 'auto_reply_allowlist'").fetchone()
+        raw_val = row[0] if row and row[0] else ""
+        allowed_list = [p.strip() for p in raw_val.split(",") if p.strip()]
+        norm_allowed = set()
+        for p in allowed_list:
+            n = normalize_phone(p)
+            if n:
+                norm_allowed.add(n)
+
+        conn.execute("UPDATE conversations SET auto_reply = 0")
+        if norm_allowed:
+            placeholders = ",".join("?" for _ in norm_allowed)
+            conn.execute(
+                f"UPDATE conversations SET auto_reply = 1 WHERE phone IN ({placeholders})",
+                list(norm_allowed)
+            )
+
+        # Clear needs_reply for any message from non-allowed numbers and mark skipped_not_allowed
+        if norm_allowed:
+            placeholders = ",".join("?" for _ in norm_allowed)
+            conn.execute(
+                f"""UPDATE messages SET needs_reply = 0, reply_status = 'skipped_not_allowed'
+                    WHERE needs_reply = 1 AND conversation_id IN (
+                        SELECT id FROM conversations WHERE phone NOT IN ({placeholders})
+                    )""",
+                list(norm_allowed)
+            )
+        else:
+            conn.execute(
+                "UPDATE messages SET needs_reply = 0, reply_status = 'skipped_not_allowed' WHERE needs_reply = 1"
+            )
+
+        conn.execute(
+            "INSERT INTO schema_version (version, applied_at, description) VALUES (4, ?, ?)",
+            (now, "Sync conversations.auto_reply with allowlist and add reply_status / auto_reply_decisions")
+        )
+        current_version = 4
 
 
 def init() -> None:
@@ -577,6 +649,7 @@ def get_conversations() -> list[dict]:
             ).fetchall()
             unread = sum(1 for m in msgs if m["sender"] == "them" and not m["read"])
             last = msgs[-1] if msgs else None
+            in_al = is_in_allowlist(c["phone"])
             out.append(
                 {
                     "id": c["id"],
@@ -584,7 +657,8 @@ def get_conversations() -> list[dict]:
                     "phone": c["phone"],
                     "language": c["language"],
                     "unread": unread,
-                    "autoReply": bool(c["auto_reply"]),
+                    "autoReply": bool(c["auto_reply"]) and in_al,
+                    "isAllowlisted": in_al,
                     "last": _preview(last),
                     "time": _ago(c["updated_at"], short=True),
                     "messages": [
@@ -697,7 +771,7 @@ def get_history(phone: str, limit: int = 12) -> list[dict]:
 def add_message(phone: str, sender: str, kind: str, body: str, seconds: int | None = None,
                 name: str | None = None, language: str = "Hindi", failed: bool = False,
                 at: str | None = None, wa_id: str | None = None,
-                needs_reply: bool = False) -> int | None:
+                needs_reply: bool = False, reply_status: str | None = None) -> int | None:
     """Append a message.
 
     `at` preserves the original timestamp when importing history — without it
@@ -708,7 +782,8 @@ def add_message(phone: str, sender: str, kind: str, body: str, seconds: int | No
     phone = normalize_phone(phone)
     now = at or datetime.now(timezone.utc).isoformat()
     with connect() as conn:
-        initial_ar = 0 if is_opted_out(phone, conn=conn) else 1
+        # Default auto_reply is 1 ONLY if the number is already on the allowlist
+        initial_ar = 1 if (is_in_allowlist(phone) and not is_opted_out(phone, conn=conn)) else 0
         conn.execute(
             """INSERT INTO conversations (name, phone, language, updated_at, auto_reply) VALUES (?,?,?,?,?)
                ON CONFLICT(phone) DO UPDATE SET
@@ -720,19 +795,62 @@ def add_message(phone: str, sender: str, kind: str, body: str, seconds: int | No
         cur = conn.execute(
             """INSERT OR IGNORE INTO messages
                    (conversation_id, sender, kind, body, seconds, failed, needs_reply,
-                    wa_id, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
-            (conv_id, sender, kind, body, seconds, int(failed), int(needs_reply), wa_id, now),
+                    wa_id, reply_status, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (conv_id, sender, kind, body, seconds, int(failed), int(needs_reply), wa_id, reply_status, now),
         )
         message_id = cur.lastrowid if cur.rowcount else None
     touch_contact(phone, name)
     return message_id
 
 
+def mark_message_skipped_not_allowed(message_id: int) -> None:
+    """Mark a pending reply as skipped because recipient is not allowed, clearing needs_reply."""
+    with connect() as conn:
+        conn.execute(
+            "UPDATE messages SET needs_reply = 0, reply_status = 'skipped_not_allowed' WHERE id = ?",
+            (message_id,),
+        )
+
+
 # --- auto-reply switches ------------------------------------------------
 
 AUTO_REPLY_KEY = "auto_reply"
 ALLOWLIST_KEY = "auto_reply_allowlist"
+
+
+def mask_phone(phone: str | None) -> str:
+    """Mask phone numbers for privacy (91****1234). Never exposes full number."""
+    s = str(phone or "").strip()
+    d = _digits(s)
+    if len(d) >= 6:
+        return d[:2] + "****" + d[-4:]
+    if len(s) >= 6:
+        return s[:2] + "****" + s[-4:]
+    return "****"
+
+
+class AutoReplyDecision:
+    """Unified auto-reply gate decision.
+    
+    Acts as a boolean in boolean contexts (`if dec:`), unpacks as (allowed, reason),
+    and exposes .allowed and .reason attributes.
+    """
+    def __init__(self, allowed: bool, reason: str):
+        self.allowed = bool(allowed)
+        self.reason = str(reason)
+
+    def __bool__(self) -> bool:
+        return self.allowed
+
+    def __iter__(self):
+        return iter((self.allowed, self.reason))
+
+    def __getitem__(self, idx):
+        return (self.allowed, self.reason)[idx]
+
+    def __repr__(self) -> str:
+        return f"AutoReplyDecision(allowed={self.allowed}, reason='{self.reason}')"
 
 
 def _digits(s: str) -> str:
@@ -755,7 +873,34 @@ def get_allowlist() -> list[str]:
     return res
 
 
+def is_in_allowlist(phone: str) -> bool:
+    """Check whether phone is on allowlist or matches owner exemption."""
+    norm = normalize_phone(phone)
+    if not norm:
+        return False
+    owner = normalize_phone(os.getenv("OWNER_PHONE", ""))
+    if owner and (norm == owner or (len(owner) >= 10 and norm[-10:] == owner[-10:])):
+        return True
+    mode = os.getenv("AUTO_REPLY_MODE", "allowlist").strip().lower()
+    allow = get_allowlist()
+    if mode == "all":
+        if not allow:
+            return True
+        tail = norm[-10:] if len(norm) >= 10 else norm
+        return norm in allow or any((a[-10:] if len(a) >= 10 else a) == tail for a in allow)
+    if not allow:
+        return False
+    tail = norm[-10:] if len(norm) >= 10 else norm
+    return norm in allow or any((a[-10:] if len(a) >= 10 else a) == tail for a in allow)
+
+
+def allowed(phone: str) -> bool:
+    """Check whether phone is in allowlist."""
+    return is_in_allowlist(phone)
+
+
 def set_allowlist(numbers: list[str]) -> list[str]:
+    """Single source of truth: write allowlist and synchronize conversations.auto_reply in one transaction."""
     cleaned = []
     seen = set()
     for p in numbers:
@@ -763,7 +908,24 @@ def set_allowlist(numbers: list[str]) -> list[str]:
         if norm and norm not in seen:
             seen.add(norm)
             cleaned.append(norm)
-    set_setting(ALLOWLIST_KEY, ",".join(cleaned))
+
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (ALLOWLIST_KEY, ",".join(cleaned)),
+        )
+        # Synchronize conversations.auto_reply in the exact same transaction
+        if cleaned:
+            tails = [(n[-10:] if len(n) >= 10 else n) for n in cleaned]
+            conv_rows = conn.execute("SELECT id, phone FROM conversations").fetchall()
+            for row in conv_rows:
+                p = row["phone"]
+                p_norm = normalize_phone(p)
+                p_tail = p_norm[-10:] if len(p_norm) >= 10 else p_norm
+                is_match = p_norm in cleaned or p_tail in tails
+                conn.execute("UPDATE conversations SET auto_reply = ? WHERE id = ?", (int(is_match), row["id"]))
+        else:
+            conn.execute("UPDATE conversations SET auto_reply = 0")
     return cleaned
 
 
@@ -783,34 +945,6 @@ def remove_from_allowlist(phone: str) -> list[str]:
     return current
 
 
-def allowed(phone: str) -> bool:
-    """Check whether phone is permitted to receive an automated reply.
-
-    AUTO_REPLY_MODE: 'allowlist' | 'all', default 'allowlist'.
-    In allowlist mode (default), auto-reply goes ONLY to numbers on the allowlist.
-    In 'all' mode, empty allowlist means everyone receives auto-replies.
-    The owner's number (OWNER_PHONE) is always exempt from the allowlist.
-    """
-    norm = normalize_phone(phone)
-    if not norm:
-        return False
-    owner = normalize_phone(os.getenv("OWNER_PHONE", ""))
-    if owner and norm == owner:
-        return True
-    mode = os.getenv("AUTO_REPLY_MODE", "allowlist").strip().lower()
-    allow = get_allowlist()
-    if mode == "all":
-        if not allow:
-            return True
-        tail = norm[-10:] if len(norm) >= 10 else norm
-        return norm in allow or any((a[-10:] if len(a) >= 10 else a) == tail for a in allow)
-    # Default: allowlist mode
-    if not allow:
-        return False
-    tail = norm[-10:] if len(norm) >= 10 else norm
-    return norm in allow or any((a[-10:] if len(a) >= 10 else a) == tail for a in allow)
-
-
 def auto_reply_global() -> bool:
     """Master switch. Off means the agent answers nobody."""
     return get_setting(AUTO_REPLY_KEY, "on") == "on"
@@ -820,46 +954,159 @@ def set_auto_reply_global(enabled: bool) -> None:
     set_setting(AUTO_REPLY_KEY, "on" if enabled else "off")
 
 
-def set_auto_reply_for(phone: str, enabled: bool) -> None:
-    """Per-thread override — the owner taking one conversation over by hand."""
-    phone = normalize_phone(phone)
-    with connect() as conn:
-        conn.execute(
-            "UPDATE conversations SET auto_reply = ? WHERE phone = ?", (int(enabled), phone)
-        )
+def set_auto_reply_for(phone: str, enabled: bool) -> dict:
+    """Per-thread toggle: synchronized atomically with the allowlist in one transaction.
 
-
-def auto_reply_block(phone: str) -> str | None:
-    # 1. Suppression list always beats allowlist
-    if is_opted_out(phone):
-        return f"{phone} has opted out (suppression list)"
-
-    # 2. Groups, broadcasts, status updates are never auto-replied
-    raw_lower = (phone or "").lower()
-    if "@g.us" in raw_lower or "-g.us" in raw_lower or "@broadcast" in raw_lower or "@newsletter" in raw_lower or raw_lower == "status@broadcast":
-        return f"{phone} is a group, broadcast, or status update"
-    """Why this number gets no auto-reply, or None if it does.
-
-    Three switches can each stop a reply, and for a long time all three failed
-    the same silent way — "it isn't replying" with nothing in the log to say
-    which one. Returning the reason is what makes that diagnosable.
-
-    An unknown number defaults to on: a first-time customer should get an
-    answer, not silence.
+    Single source of truth:
+    - Enabling adds phone to allowlist and sets conversations.auto_reply = 1.
+    - Disabling removes phone from allowlist and sets conversations.auto_reply = 0.
     """
+    raw_phone = phone
+    norm = normalize_phone(phone)
+    if not norm:
+        return {"phone": phone, "enabled": False, "allowlist": get_allowlist()}
+
+    with connect() as conn:
+        # Read current allowlist
+        raw_al = conn.execute("SELECT value FROM settings WHERE key = ?", (ALLOWLIST_KEY,)).fetchone()
+        al_str = raw_al[0] if raw_al else ""
+        nums = [normalize_phone(p) for p in al_str.split(",") if p.strip()]
+        seen = set()
+        current_al = []
+        for n in nums:
+            if n and n not in seen:
+                seen.add(n)
+                current_al.append(n)
+
+        tail = norm[-10:] if len(norm) >= 10 else norm
+        now = datetime.now(timezone.utc).isoformat()
+        if enabled:
+            if not any(n == norm or (len(n) >= 10 and n[-10:] == tail) for n in current_al):
+                current_al.append(norm)
+            conn.execute(
+                """INSERT INTO conversations (phone, name, language, updated_at, auto_reply)
+                   VALUES (?, ?, 'Hindi', ?, 1)
+                   ON CONFLICT(phone) DO UPDATE SET auto_reply = 1, updated_at = excluded.updated_at""",
+                (norm, norm, now),
+            )
+        else:
+            current_al = [n for n in current_al if n != norm and not (len(n) >= 10 and n[-10:] == tail)]
+            conn.execute(
+                """INSERT INTO conversations (phone, name, language, updated_at, auto_reply)
+                   VALUES (?, ?, 'Hindi', ?, 0)
+                   ON CONFLICT(phone) DO UPDATE SET auto_reply = 0, updated_at = excluded.updated_at""",
+                (norm, norm, now),
+            )
+
+        new_val = ",".join(current_al)
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (ALLOWLIST_KEY, new_val),
+        )
+    return {"phone": norm, "enabled": enabled, "allowlist": current_al}
+
+
+def may_auto_reply(chat_id: str | None = None, phone: str | None = None, is_group: bool = False) -> AutoReplyDecision:
+    """Central auto-reply permission gate (DEFAULT DENY). Checked at receive and send time.
+
+    Rule: Reply ONLY if master ON and number is in allowlist.
+    Groups, broadcasts, newsletters, status updates, and unresolved @lid are always DENIED.
+    """
+    if is_group:
+        return AutoReplyDecision(False, "group message")
+
+    raw = (phone or chat_id or "").strip().lower()
+    if "@g.us" in raw or "-g.us" in raw:
+        return AutoReplyDecision(False, "group message (@g.us)")
+    if "@broadcast" in raw or raw == "status@broadcast":
+        return AutoReplyDecision(False, "broadcast/status message")
+    if "@newsletter" in raw:
+        return AutoReplyDecision(False, "newsletter message")
+    if raw.endswith("@lid"):
+        extracted = _digits(raw)
+        if not phone or phone.endswith("@lid") or len(extracted) < 10:
+            return AutoReplyDecision(False, "unresolved @lid address without valid phone")
+
     if get_setting("automation_enabled", "on") != "on":
-        return "automation is disabled globally"
+        return AutoReplyDecision(False, "automation is disabled globally")
     if not auto_reply_global():
-        return "auto-reply is switched off globally"
-    if not allowed(phone):
-        return f"{phone} is not on the allowlist ({', '.join(get_allowlist()) or 'empty'})"
+        return AutoReplyDecision(False, "auto-reply is switched off globally")
+
+    target = phone or (chat_id if not (chat_id and "@" in chat_id) else None)
+    norm = normalize_phone(target)
+    if not norm:
+        return AutoReplyDecision(False, "invalid or unparseable phone number")
+
+    if is_opted_out(norm) or (phone and is_opted_out(phone)):
+        return AutoReplyDecision(False, f"{norm} has opted out (suppression list)")
+
+    owner = normalize_phone(os.getenv("OWNER_PHONE", ""))
+    owner_match = bool(owner and (norm == owner or (len(owner) >= 10 and norm[-10:] == owner[-10:])))
+    if not owner_match and not is_in_allowlist(norm):
+        allow = get_allowlist()
+        if not allow:
+            return AutoReplyDecision(False, "allowlist is empty (default deny)")
+        return AutoReplyDecision(False, f"phone {mask_phone(norm)} is not on allowlist ({', '.join(allow) or 'empty'})")
+
+    # Check conversation override
     with connect() as conn:
         row = conn.execute(
-            "SELECT auto_reply FROM conversations WHERE phone = ?", (phone,)
+            "SELECT auto_reply FROM conversations WHERE phone = ? OR phone = ?",
+            (norm, target),
         ).fetchone()
-    if row and not row[0]:
-        return "auto-reply is switched off for this conversation"
-    return None
+        if row and not row[0]:
+            return AutoReplyDecision(False, "auto-reply is switched off for this conversation")
+
+    return AutoReplyDecision(True, "allowed")
+
+
+def auto_reply_block(phone: str, chat_id: str | None = None, is_group: bool = False) -> str | None:
+    """Diagnostic reason why a number gets no auto-reply, or None if permitted."""
+    dec = may_auto_reply(chat_id=chat_id, phone=phone, is_group=is_group)
+    return None if dec.allowed else dec.reason
+
+
+def should_auto_reply(phone: str) -> bool:
+    return bool(may_auto_reply(phone=phone))
+
+
+def log_decision(phone: str, path: str, decision: str, reason: str) -> dict:
+    """Log an auto-reply decision to the database and structured logger."""
+    masked = mask_phone(phone)
+    now = datetime.now(timezone.utc).isoformat()
+    with connect() as conn:
+        cur = conn.execute(
+            """INSERT INTO auto_reply_decisions (phone, masked_phone, path, decision, reason, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (phone, masked, path, decision, reason, now),
+        )
+        dec_id = cur.lastrowid
+        # Bound table size to last 500 decisions
+        conn.execute(
+            """DELETE FROM auto_reply_decisions WHERE id NOT IN (
+                   SELECT id FROM auto_reply_decisions ORDER BY id DESC LIMIT 500
+               )"""
+        )
+    log.info("[whatsapp:decision] phone=%s path=%s decision=%s reason=%s", masked, path, decision, reason)
+    return {
+        "id": dec_id,
+        "phone": masked,
+        "path": path,
+        "decision": decision,
+        "reason": reason,
+        "created_at": now,
+    }
+
+
+def get_recent_decisions(limit: int = 50) -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT id, masked_phone, path, decision, reason, created_at
+               FROM auto_reply_decisions ORDER BY id DESC LIMIT ?""",
+            (limit,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
 
 
 def should_auto_reply(phone: str) -> bool:

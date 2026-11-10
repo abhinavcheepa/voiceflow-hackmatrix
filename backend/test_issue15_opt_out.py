@@ -18,6 +18,10 @@ def clean_db(tmp_path, monkeypatch):
     test_db = str(tmp_path / "test_optout.db")
     monkeypatch.setattr(db, "DB_PATH", test_db)
     db.init()
+    # Test contacts in test_issue15 are allowlisted customers opting out / resubscribing
+    test_phones = [f"9199998888{i:02d}" for i in range(25)]
+    test_phones.extend(["919876543210", "919999888801", "919999888803"])
+    db.set_allowlist(test_phones)
     return test_db
 
 
