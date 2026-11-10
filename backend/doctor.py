@@ -465,9 +465,18 @@ def check_webcall() -> Dict[str, Any]:
             ws.send_json({"type": "say", "text": "Namaste"})
 
             resp_caller = ws.receive_json()  # {"type": "caller", "text": "Namaste"}
-            resp_agent = ws.receive_json()   # {"type": "agent", "text": answer}
-            raw_turn = ws.receive()
-            agent_audio = raw_turn.get("bytes", b"")
+            next_frame = ws.receive()
+            if "bytes" in next_frame and next_frame["bytes"]:
+                agent_audio = next_frame["bytes"]
+                resp_agent = ws.receive_json()
+            elif "text" in next_frame and next_frame["text"]:
+                import json
+                resp_agent = json.loads(next_frame["text"])
+                raw_turn = ws.receive()
+                agent_audio = raw_turn.get("bytes", b"")
+            else:
+                agent_audio = b""
+                resp_agent = {}
             tts_info = f"TTS {len(agent_audio)} bytes" if agent_audio else f"TTS fallback: {raw_turn.get('text', '')}"
 
             return {
