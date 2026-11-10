@@ -162,6 +162,7 @@ client.on("ready", () => {
   state.qr = null;
   state.me = client.info?.wid?.user ?? null;
   state.lastEventAt = Date.now();
+  state.error = null;
   log(`Connected as ${state.me}`);
 });
 
