@@ -132,6 +132,30 @@ GENERAL_PATTERNS = [
     r"(?:किसने\s+(?:लिखा|बनाया|खोजा)|रोमियो|शेक्सपियर|आइंस्टीन)",
 ]
 
+CONVERSATIONAL_PATTERNS = [
+    # Casual Chit-Chat & Greeting patterns (Hindi, Hinglish, English)
+    r"\b(?:hi|hii+|hello|heyy*|namaste|hlo|oye|yo|wassup|sup)\b",
+    r"\b(?:kaise\s+ho|kaisi\s+ho|kaisa\s+hai|kya\s+haal|how\s+are\s+you|how\s+r\s+u)\b",
+    r"\b(?:kya\s+kar\s+rahe|kya\s+kar\s+rahi|kya\s+chal\s+raha|aur\s+batao|what\s+are\s+you\s+doing|what'?s\s+up)\b",
+    r"\b(?:kaha\s+ho|kidhar\s+ho|free\s+ho|busy\s+ho|where\s+are\s+you)\b",
+    r"\b(?:khana\s+khaya|lunch|dinner|breakfast|nashta|chai\s+piya|chai\s+pi)\b",
+    r"\b(?:acha|theek\s+hai|suno|accha|haan|sahi\s+hai|ok|okay|cool|hmm+)\b",
+    r"\b(?:college|hostel|exam|class|padhai|assignment|dost|friends)\b",
+    r"(?:नमस्ते|कैसी\s+हो|कैसे\s+हो|क्या\s+कर\s+रही|क्या\s+हाल|कहाँ\s+हो|खाना\s+खाया)",
+]
+
+
+def is_conversational_query(query: str) -> bool:
+    """Detect casual chit-chat, greetings, small-talk that require natural human conversation, not business retrieval."""
+    if not query:
+        return False
+    clean_q = normalize_query(query).lower()
+    raw_q = query.lower()
+    for pat in CONVERSATIONAL_PATTERNS:
+        if re.search(pat, raw_q) or re.search(pat, clean_q):
+            return True
+    return False
+
 def classify_query_llm(query: str, timeout_sec: float = 1.0) -> bool:
     """Lightweight fallback classifier for undecided cases with timeout.
     Returns True if business-related, False if general non-business.
@@ -178,6 +202,10 @@ def is_business_query(query: str, facts: list[str] | None = None) -> bool:
     clean_q = normalize_query(query)
     if not clean_q:
         return True
+
+    # 0. Casual chit-chat / conversational queries are never business queries
+    if is_conversational_query(query) or is_conversational_query(clean_q):
+        return False
 
     # 1. Match obvious general non-business patterns (Devanagari, Hindi, English)
     raw_q = query.lower()
@@ -392,6 +420,19 @@ def answer_query(
             return entry
 
     # -----------------------------------------------------------------------
+    # T0 Conversational Chit-Chat Guard
+    # -----------------------------------------------------------------------
+    if is_conversational_query(clean_q) or is_conversational_query(query):
+        return {
+            "answer": "",
+            "tier": "T0_CONVERSATIONAL",
+            "confidence": 1.0,
+            "citations": [],
+            "cached": False,
+            "web_searched": False,
+        }
+
+    # -----------------------------------------------------------------------
     # Router: Business Facts vs General Knowledge
     # -----------------------------------------------------------------------
     agent_facts = []
@@ -522,6 +563,9 @@ def rag_context_block(
 
     rag_res = answer_query(agent_id, query, channel=channel, language=language)
     tier = rag_res.get("tier", "")
+
+    if tier in ("T0_CONVERSATIONAL", "T0_EMPTY"):
+        return ""
 
     if tier == "T1_LOCAL_GROUNDED":
         # Form grounded reference with citations
