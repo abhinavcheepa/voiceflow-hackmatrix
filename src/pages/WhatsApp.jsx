@@ -16,6 +16,7 @@ import {
   Shield,
   Database,
   GitCommit,
+  Bot,
 } from "lucide-react";
 import { Card, EmptyState, ErrorNote, Waveform } from "../ui.jsx";
 import { API, useApi, post, put } from "../api.js";
@@ -194,6 +195,10 @@ export default function WhatsApp() {
   const { data: autoReply, reload: reloadAuto } = useApi("/api/whatsapp/auto-reply", null, 0);
   const { data: decisions, reload: reloadDecisions } = useApi("/api/whatsapp/decisions", [], 5000);
   const { data: sysInfo } = useApi("/api/system/info", null, 30000);
+  const { data: agents = [], reload: reloadAgents } = useApi("/api/agents", [], 0);
+
+  const [selectedAgentId, setSelectedAgentId] = useState(null);
+  const [agentSaving, setAgentSaving] = useState(false);
 
   const [search, setSearch] = useState("");
   const [showSettings, setShowSettings] = useState(false);
@@ -220,7 +225,10 @@ export default function WhatsApp() {
     if (autoReply?.allowlist) {
       setAllowlist(autoReply.allowlist.join("\n"));
     }
-  }, [autoReply?.allowlist]);
+    if (autoReply?.agent_id) {
+      setSelectedAgentId(autoReply.agent_id);
+    }
+  }, [autoReply?.allowlist, autoReply?.agent_id]);
 
   // Debounced save: 800ms after typing stops, persist allowlist. NO beforeunload XHR!
   const saveAllowlist = useCallback((value) => {
@@ -318,6 +326,38 @@ export default function WhatsApp() {
               <span className="font-mono text-[10px] text-dim">start.ps1</span>
             </div>
           )}
+
+          {/* WhatsApp Replying Agent Selector */}
+          <div className="mt-2.5 flex items-center justify-between gap-2 rounded-lg border border-line bg-panel/60 px-2.5 py-1.5">
+            <span className="text-[11px] text-dim flex items-center gap-1 font-medium">
+              <Bot className="size-3 text-aqua" /> Agent:
+            </span>
+            <select
+              value={selectedAgentId || autoReply?.agent_id || ""}
+              onChange={async (e) => {
+                const id = Number(e.target.value);
+                setSelectedAgentId(id);
+                setAgentSaving(true);
+                try {
+                  await put("/api/whatsapp/agent", { agent_id: id });
+                  await reloadAuto();
+                } catch (err) {
+                  alert("Could not switch agent: " + err.message);
+                } finally {
+                  setAgentSaving(false);
+                }
+              }}
+              disabled={agentSaving || agents.length === 0}
+              className="max-w-[170px] truncate rounded bg-panel-2 border border-line/60 px-2 py-0.5 text-[11px] text-white outline-none focus:border-violet"
+              title="Select which AI agent answers WhatsApp messages"
+            >
+              {agents.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name} ({a.language || "Hindi"})
+                </option>
+              ))}
+            </select>
+          </div>
 
           {/* Search bar */}
           <div className="relative mt-3">
@@ -545,10 +585,15 @@ export default function WhatsApp() {
             <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
               <div className="min-w-0">
                 <p className="text-sm font-semibold truncate text-white">{active.name}</p>
-                <p className="text-xs text-dim truncate">
+                <p className="text-xs text-dim truncate flex items-center gap-1.5 mt-0.5">
                   <span className="font-mono">{active.phone}</span> · replying in {active.language}
+                  {autoReply?.agent_name && (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] bg-violet/15 text-violet-300 border border-violet/30 font-medium">
+                      <Bot className="size-2.5" /> {autoReply.agent_name}
+                    </span>
+                  )}
                   {active.lastInboundTime && (
-                    <span className="ml-1.5 text-aqua font-medium">
+                    <span className="ml-1 text-aqua font-medium">
                       · Last In: {active.lastInboundTime}
                     </span>
                   )}

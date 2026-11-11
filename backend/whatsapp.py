@@ -267,7 +267,12 @@ async def handle(message: dict) -> None:
             )
         elif is_image:
             import vision
-            default_agent = db.get_default_agent() if hasattr(db, "get_default_agent") else None
+            wa_agent_id = db.get_setting("whatsapp_agent_id")
+            default_agent = (
+                (db.get_agent(int(wa_agent_id)) if wa_agent_id else None)
+                or (db.get_default_agent() if hasattr(db, "get_default_agent") else None)
+                or db.get_agent()
+            )
             if not vision.is_vision_enabled(default_agent):
                 log.info("[whatsapp:trace] image received from %s but vision is not enabled", sender)
                 incoming = "[Customer sent an image. Image processing is disabled for this agent.]"
@@ -430,7 +435,13 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
     # A thread the owner handed to a specific agent (via the assistant) is
     # answered by that agent, with the goal the owner gave it.
     brief = db.conversation_brief(sender)
-    agent = (db.get_agent(brief["agent_id"]) if brief["agent_id"] else None) or db.get_agent() or {}
+    wa_agent_id = db.get_setting("whatsapp_agent_id")
+    agent = (
+        (db.get_agent(brief["agent_id"]) if brief["agent_id"] else None)
+        or (db.get_agent(int(wa_agent_id)) if wa_agent_id else None)
+        or db.get_agent()
+        or {}
+    )
     import rag
     rag_res = rag.answer_query(agent.get("id"), incoming, channel="whatsapp", language=agent.get("language", "Hindi"))
     tier = rag_res.get("tier", "")

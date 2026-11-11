@@ -754,7 +754,25 @@ async def whatsapp_link() -> dict:
 
 @app.get("/api/whatsapp/auto-reply")
 def auto_reply_get() -> dict:
-    return {"enabled": db.auto_reply_global(), "allowlist": db.get_allowlist()}
+    wa_agent_id = db.get_setting("whatsapp_agent_id")
+    current_agent = db.get_agent(int(wa_agent_id)) if wa_agent_id else db.get_agent()
+    return {
+        "enabled": db.auto_reply_global(),
+        "allowlist": db.get_allowlist(),
+        "agent_id": current_agent.get("id") if current_agent else None,
+        "agent_name": current_agent.get("name") if current_agent else None,
+    }
+
+
+@app.put("/api/whatsapp/agent")
+def set_whatsapp_agent(agent_id: int = Body(..., embed=True)) -> dict:
+    """Set which AI agent persona handles WhatsApp auto-replies."""
+    agent = db.get_agent(agent_id)
+    if not agent:
+        raise HTTPException(404, "Agent not found")
+    db.set_setting("whatsapp_agent_id", str(agent_id))
+    events.broadcast("status_change", {"whatsapp_agent_id": agent_id, "whatsapp_agent_name": agent.get("name")})
+    return {"ok": True, "agent_id": agent_id, "agent_name": agent.get("name")}
 
 
 @app.get("/api/whatsapp/decisions")
