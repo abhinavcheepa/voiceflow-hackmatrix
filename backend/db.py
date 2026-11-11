@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS conversations (
 CREATE TABLE IF NOT EXISTS messages (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     conversation_id INTEGER NOT NULL REFERENCES conversations(id),
-    sender          TEXT NOT NULL CHECK (sender IN ('us', 'them')),
+    sender          TEXT NOT NULL CHECK (sender IN ('us', 'them', 'owner')),
     kind            TEXT NOT NULL CHECK (kind IN ('text', 'voice')),
     body            TEXT NOT NULL,
     seconds         INTEGER,
@@ -57,7 +57,9 @@ CREATE TABLE IF NOT EXISTS messages (
     failed          INTEGER NOT NULL DEFAULT 0,
     needs_reply     INTEGER NOT NULL DEFAULT 0,
     wa_id           TEXT UNIQUE,
-    created_at      TEXT NOT NULL
+    created_at      TEXT NOT NULL,
+    reply_status    TEXT DEFAULT NULL,
+    imported        INTEGER NOT NULL DEFAULT 0
 );
 
 
@@ -501,6 +503,52 @@ def _migrate(conn) -> None:
         )
         current_version = 4
 
+    if current_version < 5:
+        existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
+        if "imported" not in existing_cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN imported INTEGER NOT NULL DEFAULT 0")
+
+        # Widen CHECK constraint on messages table to permit 'owner'
+        ddl_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'").fetchone()
+        if ddl_row and "'owner'" not in (ddl_row[0] or ""):
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute("""
+                CREATE TABLE messages_v5 (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+                    sender          TEXT NOT NULL CHECK (sender IN ('us', 'them', 'owner')),
+                    kind            TEXT NOT NULL CHECK (kind IN ('text', 'voice')),
+                    body            TEXT NOT NULL,
+                    seconds         INTEGER,
+                    read            INTEGER NOT NULL DEFAULT 0,
+                    failed          INTEGER NOT NULL DEFAULT 0,
+                    needs_reply     INTEGER NOT NULL DEFAULT 0,
+                    wa_id           TEXT UNIQUE,
+                    created_at      TEXT NOT NULL,
+                    reply_status    TEXT DEFAULT NULL,
+                    imported        INTEGER NOT NULL DEFAULT 0
+                )
+            """)
+            conn.execute("""
+                INSERT INTO messages_v5 (id, conversation_id, sender, kind, body, seconds, read, failed, needs_reply, wa_id, created_at, reply_status, imported)
+                SELECT id, conversation_id, sender, kind, body, seconds, read, failed, needs_reply, wa_id, created_at, reply_status, COALESCE(imported, 0)
+                FROM messages
+            """)
+            conn.execute("DROP TABLE messages")
+            conn.execute("ALTER TABLE messages_v5 RENAME TO messages")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_msgs_conv ON messages(conversation_id, created_at)")
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_msgs_wa_id ON messages(wa_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_conv_id ON messages(conversation_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_needs_reply ON messages(created_at) WHERE needs_reply = 1")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at)")
+            conn.execute("PRAGMA foreign_keys=ON")
+
+        conn.execute(
+            "INSERT INTO schema_version (version, applied_at, description) VALUES (5, ?, ?)",
+            (now, "Widen messages sender CHECK to include 'owner' and add imported column")
+        )
+        current_version = 5
+
 
 def init() -> None:
     # Use isolation_level=None with BEGIN IMMEDIATE to serialize concurrent startup
@@ -801,7 +849,8 @@ def get_history(phone: str, limit: int = 12) -> list[dict]:
 def add_message(phone: str, sender: str, kind: str, body: str, seconds: int | None = None,
                 name: str | None = None, language: str = "Hindi", failed: bool = False,
                 at: str | None = None, wa_id: str | None = None,
-                needs_reply: bool = False, reply_status: str | None = None) -> int | None:
+                needs_reply: bool = False, reply_status: str | None = None,
+                imported: int = 0) -> int | None:
     """Append a message.
 
     `at` preserves the original timestamp when importing history — without it
@@ -829,9 +878,9 @@ def add_message(phone: str, sender: str, kind: str, body: str, seconds: int | No
         cur = conn.execute(
             """INSERT OR IGNORE INTO messages
                    (conversation_id, sender, kind, body, seconds, failed, needs_reply,
-                    wa_id, reply_status, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?)""",
-            (conv_id, sender, kind, body, seconds, int(failed), int(needs_reply), wa_id, reply_status, now),
+                    wa_id, reply_status, imported, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (conv_id, sender, kind, body, seconds, int(failed), int(needs_reply), wa_id, reply_status, int(imported), now),
         )
         message_id = cur.lastrowid if cur.rowcount else None
     touch_contact(phone, name)
