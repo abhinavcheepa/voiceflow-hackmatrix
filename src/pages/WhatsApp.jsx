@@ -584,37 +584,62 @@ export default function WhatsApp() {
                 }
 
                 return (
-                  <div className="flex shrink-0 items-center gap-2.5">
-                    <span className={`text-xs ${statusColor}`}>{statusLabel}</span>
-                    <Toggle
-                      on={isReplying}
-                      disabled={!masterOn || isGroup || isOptedOut || toggling}
-                      onChange={async (v) => {
-                        setToggling(true);
-                        try {
-                          const res = await put(`/api/conversations/${active.phone}/auto-reply`, { enabled: v });
-                          if (res?.allowlist) {
-                            setAllowlist(res.allowlist.join("\n"));
+                  <div className="flex shrink-0 items-center gap-3">
+                    {/* Separate Allowed state badge */}
+                    {isAllowlisted ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30" title="This number is present in the auto-reply allowlist">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                        Allowed
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium bg-white/5 text-dim border border-white/10" title="This number is NOT in the auto-reply allowlist (replies blocked)">
+                        <span className="w-1.5 h-1.5 rounded-full bg-slate-500"></span>
+                        Not Allowed
+                      </span>
+                    )}
+
+                    {/* Agent on toggle with explicit confirmation when adding new number */}
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs text-dim">Agent on:</span>
+                      <Toggle
+                        on={isReplying}
+                        disabled={!masterOn || isGroup || isOptedOut || toggling}
+                        onChange={async (v) => {
+                          if (v && !isAllowlisted) {
+                            const masked = (active.phone || "").replace(/^(\d{2})\d+(\d{4})$/, "$1****$2");
+                            const ok = window.confirm(
+                              `Add ${masked} to the auto-reply allowlist?\n\nThis will allow the AI agent to automatically reply to incoming messages from this number.`
+                            );
+                            if (!ok) return;
                           }
-                          await Promise.all([reloadAuto(), reload(), reloadDecisions()]);
-                        } catch (err) {
-                          alert(`Could not toggle auto-reply: ${err.message}`);
-                        } finally {
-                          setToggling(false);
+                          setToggling(true);
+                          try {
+                            const res = await put(`/api/conversations/${active.phone}/auto-reply`, { enabled: v });
+                            if (res?.allowlist) {
+                              setAllowlist(res.allowlist.join("\n"));
+                            }
+                            await Promise.all([reloadAuto(), reload(), reloadDecisions()]);
+                          } catch (err) {
+                            alert(`Could not toggle auto-reply: ${err.message}`);
+                          } finally {
+                            setToggling(false);
+                          }
+                        }}
+                        title={
+                          isGroup
+                            ? "Groups are strictly denied by design"
+                            : isOptedOut
+                              ? "Contact opted out"
+                              : !masterOn
+                                ? "Auto-reply is off globally"
+                                : isReplying
+                                  ? "Agent is replying. Click to switch to manual only."
+                                  : isAllowlisted
+                                    ? "Turn agent reply on for this allowed contact."
+                                    : "Click to add to allowlist and enable agent auto-reply."
                         }
-                      }}
-                      title={
-                        isGroup
-                          ? "Groups are strictly denied by design"
-                          : isOptedOut
-                            ? "Contact opted out"
-                            : !masterOn
-                              ? "Auto-reply is off globally"
-                              : isReplying
-                                ? "Agent is replying. Click to switch to manual only."
-                                : "Manual only. Click to add to allowlist and enable auto-reply."
-                      }
-                    />
+                      />
+                    </div>
                   </div>
                 );
               })()}
