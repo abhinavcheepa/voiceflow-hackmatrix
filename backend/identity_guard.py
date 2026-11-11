@@ -149,23 +149,28 @@ def build_identity_block(
         agent_name, business_name, owner_name, owner_name_hindi
     )
 
+    is_generic = a_name.lower() in ("front desk", "front_desk", "frontdesk", "")
+    role_noun = "front desk assistant" if is_generic else a_name
+    role_noun_hi = "फ्रंट डेस्क असिस्टेंट" if is_generic else a_name
+    role_noun_hing = "front desk assistant" if is_generic else a_name
+
     if is_biz_set:
-        persona_clause = f"Persona: You are the front desk assistant for {b_name}."
-        hi_ident = f"मैं {b_name} की फ्रंट डेस्क असिस्टेंट हूँ और VoiceFlow AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
-        hing_ident = f"Main {b_name} ki front desk assistant hoon aur VoiceFlow AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
-        en_ident = f"I am the front desk assistant for {b_name}, powered by VoiceFlow AI. Technology implementation details are not available to share."
+        persona_clause = f"Persona: You are the {role_noun} for {b_name}."
+        hi_ident = f"मैं {b_name} की {role_noun_hi} हूँ और VoiceFlow AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
+        hing_ident = f"Main {b_name} ki {role_noun_hing} hoon aur VoiceFlow AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
+        en_ident = f"I am the {role_noun} for {b_name}, powered by VoiceFlow AI. Technology implementation details are not available to share."
         ai_truth = f"Yes, I am an AI assistant working for {b_name}."
     elif is_owner_set:
-        persona_clause = f"Persona: You are the front desk assistant for {o_name}."
-        hi_ident = f"मैं {o_name_hi} जी की फ्रंट डेस्क असिस्टेंट हूँ और VoiceFlow AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
-        hing_ident = f"Main {o_name} ji ki front desk assistant hoon aur VoiceFlow AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
-        en_ident = f"I am the front desk assistant for {o_name}, powered by VoiceFlow AI. Technology implementation details are not available to share."
+        persona_clause = f"Persona: You are the {role_noun} for {o_name}."
+        hi_ident = f"मैं {o_name_hi} जी की {role_noun_hi} हूँ और VoiceFlow AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
+        hing_ident = f"Main {o_name} ji ki {role_noun_hing} hoon aur VoiceFlow AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
+        en_ident = f"I am the {role_noun} for {o_name}, powered by VoiceFlow AI. Technology implementation details are not available to share."
         ai_truth = f"Yes, I am an AI assistant for {o_name}."
     else:
-        persona_clause = "Persona: You are the front desk assistant for this business."
-        hi_ident = "मैं इस बिज़नेस की फ्रंट डेस्क असिस्टेंट हूँ और VoiceFlow AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
-        hing_ident = "Main is business ki front desk assistant hoon aur VoiceFlow AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
-        en_ident = "I am the front desk assistant for this business, powered by VoiceFlow AI. Technology implementation details are not available to share."
+        persona_clause = f"Persona: You are the {role_noun} for this business."
+        hi_ident = f"मैं इस बिज़नेस की {role_noun_hi} हूँ और VoiceFlow AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
+        hing_ident = f"Main is business ki {role_noun_hing} hoon aur VoiceFlow AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
+        en_ident = f"I am the {role_noun} for this business, powered by VoiceFlow AI. Technology implementation details are not available to share."
         ai_truth = "Yes, I am an AI assistant for this business."
 
     hi_ident = apply_gender(hi_ident, gender)

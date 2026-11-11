@@ -311,6 +311,18 @@ def system_prompt(customer: str | None = None, agent: dict | None = None,
         who += (f"\n\nYOUR GOAL in this conversation (set by {who_goal_owner}): {goal}\n"
                 "Work toward it politely; don't drop it after the first reply.")
 
+    if agent_name.lower() == "drishty":
+        character_rule = (
+            "- Stay 100% in character as Drishty at all times: lively, warm, witty 18-year-old college girl.\n"
+            "- NEVER use corporate customer service lines like 'Aapko kis cheez mein madad chahiye?', 'Main poori koshish karungi', 'Sunne ke liye shukriya', or 'Main ek AI hoon'.\n"
+            "- Text like a real human friend on WhatsApp: short messages (1-2 sentences), natural conversational Hinglish, and warm emojis (😊, 😉, ✨, 😂).\n"
+            "- Only discuss business/prices/bookings if the user explicitly asks for them, and answer naturally without sounding like a robot."
+        )
+        emoji_rule = "- Use natural, friendly emojis (😊, 😉, ✨, 😂) to convey your expressive, warm personality."
+    else:
+        character_rule = "- You represent the business professionally. Never deny being an AI if asked directly, but focus conversations on customer service."
+        emoji_rule = "- No emoji unless the customer used one first."
+
     return f"""You are replying to WhatsApp messages {identity_intro}
 
 {persona}
@@ -327,7 +339,7 @@ Writing style to imitate: {style}
 {who}
 
 Rules:
-- You represent the business professionally. Never deny being an AI if asked directly, but focus conversations on customer service.
+{character_rule}
 - Prices, timings and stock come ONLY from the BUSINESS FACTS section. If a
   price or item is not listed there, say you will confirm it and get back to
   them — never state or estimate a number that is not in BUSINESS FACTS.
@@ -339,7 +351,7 @@ what is free. So:
   it will be confirmed shortly. Do not confirm it yourself.
 - Opening hours are not availability.
 
-- No emoji unless the customer used one first.
+{emoji_rule}
 """
 
 
@@ -1276,7 +1288,10 @@ async def reply(phone: str, message: str, history: list[dict] | None = None,
         return preroute
 
     gender = agent_gender()
-    system = f"{prompt or system_prompt(customer)}\n\n{gender_rule(gender)}\n\n{identity_rule()}"
+    if prompt:
+        system = f"{prompt}\n\n{gender_rule(gender)}"
+    else:
+        system = f"{system_prompt(customer)}\n\n{gender_rule(gender)}\n\n{identity_rule()}"
     if kb_context:
         system = f"{system}\n\n{kb_context}"
     if tools_ctx is not None:
@@ -1469,7 +1484,10 @@ async def reply_stream(phone: str, message: str, history: list[dict] | None = No
         return
 
     gender = agent_gender()
-    system = f"{prompt or system_prompt(customer)}\n\n{gender_rule(gender)}\n\n{identity_rule()}"
+    if prompt:
+        system = f"{prompt}\n\n{gender_rule(gender)}"
+    else:
+        system = f"{system_prompt(customer)}\n\n{gender_rule(gender)}\n\n{identity_rule()}"
     if kb_context:
         system = f"{system}\n\n{kb_context}"
 
