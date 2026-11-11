@@ -696,11 +696,27 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
             recent_user = [m["content"] for m in session.history if m["role"] == "user"][-2:]
             retrieval_query = " ".join(recent_user) or heard
             import rag
-            rag_res = rag.answer_query(agent_id, retrieval_query, channel="webcall", language=session.language)
-            tier = rag_res.get("tier", "")
-            kb_context = rag.rag_context_block(agent_id, retrieval_query, channel="webcall", language=session.language)
-            if tier in ("T2_GENERAL_FALLBACK", "T3_BUSINESS_REFUSAL", "T3_BUSINESS_REFUSAL_OFFLINE"):
-                tools_ctx = None
+            # Fast hybrid retrieval (<15ms) directly without redundant blocking non-streaming LLM call
+            chunks, confidence = rag.search_kb_with_confidence(agent_id, retrieval_query)
+            if chunks and confidence >= rag.RAG_MIN_SCORE:
+                joined = "\n\n---\n\n".join(f"[{c['id']}]: {c['text']}" for c in chunks)
+                kb_context = (
+                    "REFERENCE (auto-retrieved from the business's own verified documents — quote "
+                    "figures from here exactly. Cite chunk ids if relevant):\n"
+                    f"{joined}\n\n"
+                    "RULE R1: Business facts (prices, fees, timings, stock, availability, policies) "
+                    "may come ONLY from this REFERENCE or database tools. Never guess."
+                )
+            else:
+                kb_context = ""
+                agent_info = db.get_agent(agent_id) if hasattr(db, "get_agent") else None
+                agent_facts = (agent_info.get("facts") if isinstance(agent_info, dict) else []) or []
+                if rag.is_business_query(retrieval_query, facts=agent_facts):
+                    tools_ctx = None
+                    kb_context = (
+                        "RULE R1: The caller asked a specific business detail not found in reference documents. "
+                        "Politely state that you will confirm with the owner and never invent facts."
+                    )
         prompt = session.prompt
         if session.assistant and (p := tools_ctx.get("_pending")):
             # Still waiting for a yes, and this wasn't one: it may be a fix
