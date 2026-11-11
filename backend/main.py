@@ -805,14 +805,14 @@ def auto_reply_thread(phone: str, enabled: bool = Body(..., embed=True)) -> dict
 
 
 @app.post("/api/whatsapp/sync")
-async def whatsapp_sync(chats: int = Body(20, embed=True), messages: int = Body(10, embed=True)) -> dict:
+async def whatsapp_sync(request: Request, chats: int = Body(20, embed=True), messages: int = Body(10, embed=True)) -> dict:
     """Pull existing WhatsApp chats into the dashboard.
 
     History only — these are written straight to the database and never run
     through the agent, so importing cannot fire replies at old conversations.
-    Safe to run twice: messages carry WhatsApp's own id and duplicates are
-    ignored.
+    Requires authenticated owner action (Bearer token).
     """
+    auth.require_auth(request)
     if whatsapp.PROVIDER != "web":
         raise HTTPException(400, "Chat import is only available on the WhatsApp Web provider")
 
@@ -825,15 +825,20 @@ async def whatsapp_sync(chats: int = Body(20, embed=True), messages: int = Body(
     imported = 0
     for thread in threads:
         for m in thread["messages"]:
+            # Differentiate manually sent owner messages from agent replies
+            sender = "owner" if m.get("sender") == "us" else "them"
             db.add_message(
                 thread["from"],
-                m["sender"],
+                sender,
                 "voice" if m["type"] == "audio" else "text",
                 m["text"] or "🎤 Voice note",
                 name=thread.get("name"),
                 language=brain.detect_language(m["text"] or ""),
                 at=m.get("at"),
                 wa_id=m.get("id"),
+                needs_reply=False,
+                reply_status="imported",
+                imported=1,
             )
             imported += 1
     return {"threads": len(threads), "messages": imported}
