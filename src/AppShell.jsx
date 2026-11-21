@@ -111,8 +111,12 @@ function SystemFooter() {
           </span>
         </span>
         <span
-          className={ounded px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider }
-          title={Instance runtime: }
+          className={`rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider ${
+            isDocker
+              ? "bg-blue-500/15 text-blue-400 border border-blue-500/30"
+              : "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30"
+          }`}
+          title={`Instance runtime: ${sysInfo?.instance || "local"}`}
         >
           {sysInfo?.instance || "local"}
         </span>
@@ -134,6 +138,7 @@ function SystemFooter() {
     </div>
   );
 }
+
 function TokenModal({ open, onClose }) {
   const [tokenInput, setTokenInput] = useState(getApiToken());
   const [saved, setSaved] = useState(false);
