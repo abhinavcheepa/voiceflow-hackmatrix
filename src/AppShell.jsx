@@ -24,6 +24,8 @@ import {
   XCircle,
   X,
   Cpu,
+  Database,
+  GitCommit,
 } from "lucide-react";
 import { Logo } from "./ui.jsx";
 import { useApi, post, getApiToken, setApiToken } from "./api.js";
@@ -93,6 +95,45 @@ function VoiceProfile() {
   );
 }
 
+function SystemFooter() {
+  const { data: sysInfo } = useApi("/api/system/info", null, 30000);
+  const isDocker = sysInfo?.instance === "docker";
+  const dbName = sysInfo?.db_path ?? "voiceflow.db";
+  const isDirty = sysInfo?.dirty === true;
+
+  return (
+    <div className="mt-2.5 rounded-xl border border-line bg-panel-2/60 p-2.5 text-[10px] text-dim space-y-1.5">
+      <div className="flex items-center justify-between">
+        <span className="flex items-center gap-1 font-mono">
+          <Database className="size-3 text-aqua shrink-0" />
+          <span className="truncate max-w-[110px]" title={dbName}>
+            {dbName}
+          </span>
+        </span>
+        <span
+          className={ounded px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider }
+          title={Instance runtime: }
+        >
+          {sysInfo?.instance || "local"}
+        </span>
+      </div>
+      <div className="flex items-center justify-between border-t border-line/40 pt-1 text-[9px]">
+        <span className="flex items-center gap-1 font-mono">
+          <GitCommit className="size-3 text-violet-soft shrink-0" />
+          <span className={isDirty ? "text-amber-400" : undefined}>
+            {sysInfo?.commit_hash || "git"}
+          </span>
+          {isDirty && (
+            <span className="rounded bg-amber-500/15 px-1 text-[8px] font-semibold text-amber-400 border border-amber-500/30" title="Uncommitted changes">
+              dirty
+            </span>
+          )}
+        </span>
+        <span className="text-dim/60 font-mono">v{sysInfo?.version || "1.0"}</span>
+      </div>
+    </div>
+  );
+}
 function TokenModal({ open, onClose }) {
   const [tokenInput, setTokenInput] = useState(getApiToken());
   const [saved, setSaved] = useState(false);
@@ -255,6 +296,7 @@ export default function AppShell() {
         </nav>
 
         <VoiceProfile />
+        <SystemFooter />
 
         <div className="mt-3 flex items-center justify-between border-t border-line/60 pt-3">
           <Link
