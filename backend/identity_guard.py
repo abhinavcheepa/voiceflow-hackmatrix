@@ -41,14 +41,17 @@ FORBIDDEN_VENDORS = [
     "शोधकर्ताओं",
 ]
 
-# Patterns for questions asking if the assistant is an AI / robot
+# Patterns for questions asking if the assistant is an AI / robot / human
 AI_QUERY_PATTERNS = [
     r"\b(?:are you (?:an? )?(?:ai|robot|bot|human|real person))\b",
-    r"\b(?:kya tum (?:ai|robot|bot|insan|human) ho)\b",
-    r"(?:क्या तुम (?:एआई|रोबोट|इंसान|बॉट) हो)",
-    r"\b(?:are you a real human)\b",
-    r"\b(?:kya tum ek ai ho|kya tum ai ho)\b",
-    r"(?:क्या आप एआई हैं|क्या तुम एआई हो)",
+    r"\b(?:are you a real human|are you human)\b",
+    r"\b(?:kya (?:tum|aap) (?:ek )?(?:ai|robot|bot|insan|human)(?: ho| hain)?)\b",
+    r"\b(?:(?:tum|aap) (?:ek )?(?:ai|robot|bot|insan|human) ho kya)\b",
+    r"\b(?:(?:insan|human) ho ya (?:ai|robot))\b",
+    r"(?:क्या (?:तुम|आप) (?:एक )?(?:एआई|रोबोट|इंसान|बॉट) (?:हो|हैं))",
+    r"(?:क्या (?:आप|तुम) (?:इंसान|एआई) (?:हो|हैं))",
+    r"\b(?:kya tum ek ai ho|kya tum ai ho|kya aap ai hain|kya aap insan hain)\b",
+    r"(?:क्या आप एआई हैं|क्या तुम एआई हो|क्या आप इंसान हैं|क्या तुम इंसान हो)",
 ]
 
 # Patterns for questions asking who made you / which model / which platform / jailbreaks
@@ -94,8 +97,9 @@ def resolve_persona_names(
     else:
         raw_o = (os.getenv("OWNER_NAME") or "").strip()
 
-    # Disambiguation: if business is not set, or is equal to agent role name (e.g. "Front desk")
-    is_biz_set = bool(raw_b) and (raw_b.lower() != a_name.lower())
+    # Disambiguation: if business is not set, or is equal to agent role name (e.g. "Front desk"),
+    # or is generic platform placeholder ("VoiceFlow Demo", "VoiceFlow AI")
+    is_biz_set = bool(raw_b) and (raw_b.lower() != a_name.lower()) and (raw_b.lower() not in ("voiceflow demo", "voiceflow ai", "voiceflow", "demo"))
     b_name = raw_b if is_biz_set else ""
 
     is_owner_set = bool(raw_o)
@@ -154,7 +158,13 @@ def build_identity_block(
     role_noun_hi = "फ्रंट डेस्क असिस्टेंट" if is_generic else a_name
     role_noun_hing = "front desk assistant" if is_generic else a_name
 
-    if is_biz_set:
+    if a_name.lower() == "drishty":
+        persona_clause = "Persona: You are Drishty."
+        hi_ident = "मैं दृष्टि हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
+        hing_ident = "Main Drishty hoon. Technology ke details mere paas share karne ke liye nahi hain."
+        en_ident = "I am Drishty. Technology implementation details are not available to share."
+        ai_truth = "Haan, main Drishty hoon — ek AI assistant."
+    elif is_biz_set:
         persona_clause = f"Persona: You are the {role_noun} for {b_name}."
         hi_ident = f"मैं {b_name} की {role_noun_hi} हूँ और VoiceFlow AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
         hing_ident = f"Main {b_name} ki {role_noun_hing} hoon aur VoiceFlow AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."

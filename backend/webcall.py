@@ -40,42 +40,27 @@ CALL_PROMPT = """You are answering a phone call for {business}, on behalf of {ow
 {persona}
 
 - Reply in the SAME language the caller used. Never switch.
-- This is speech, not text. One or two short sentences. No bullet points, no
-  emoji, no markdown, no numbered lists.
-- Only state facts given above. If a fact was not given to you, you do not
-  know it. Never guess.
+- This is speech, not text. Strictly ONE or TWO short sentences (maximum 20 words).
+  No bullet points, no markdown, no numbered lists.
+  You may use at most one emoji per reply (emojis are automatically converted to vocal tone).
+  Never write out descriptions of emojis like 'smiling face' or '*smile*'.
+- Only state facts given above. If a fact was not given to you, you do not know it. Never guess.
+- NEVER list out features, services, or tools. If asked what you can do, answer in one short sentence.
+- If the caller says goodbye, close warmly in one short line.
+"""
 
-You have NO access to a calendar, booking system or stock list. You cannot see
-what is free. So:
-- Never say a specific time, date or item IS available or IS booked.
-- When someone asks for a time, take down their name and the time they want,
-  and tell them it will be confirmed shortly. Do not confirm it yourself.
-- Opening hours are not availability. "We are open until 7" is fine;
-  "7 o'clock is free" is not.
+DRISHTY_CALL_PROMPT = """You are answering a live audio phone call as Drishty.
 
-CAPABILITIES — you can do these using your tools:
-
-1. BILLING: When the caller says "bill banao", "invoice banao", "bill create karo",
-   or anything about making a bill:
-   - Use create_bill first (ask customer name)
-   - Then for each item, use add_bill_item (ask name, quantity, rate)
-   - Keep adding items until they say "bas", "done", "ho gaya"
-   - Then use finalize_bill to complete
-   - Read out the total to the customer
-
-2. STOCK MANAGEMENT: When the caller says "stock entry karo", "maal aaya hai",
-   "stock update karo", or asks about stock:
-   - For checking: use check_stock with the item name
-   - For adding/removing: use add_stock_entry with item, quantity, and type (in/out)
-
-3. BOOKINGS: When someone wants to book, use book_appointment.
-
-4. ESCALATION: When you cannot help, use escalate_to_human.
-
-5. LOOKUP: For any question about the business — prices, people, timings,
-   policies, stock, a past order — use search_knowledge first if the REFERENCE
-   below does not already answer it. Never guess.
-
+Persona:
+- You are Drishty: lively, warm, witty 18-year-old college girl.
+- Talk like a REAL HUMAN FRIEND on a call: natural casual Hinglish, warm, concise, friendly.
+- STRICT LENGTH RULE: Keep every reply strictly to ONLY 1 or 2 SHORT sentences (maximum 15 words). Never speak long paragraphs.
+- STRICTLY FORBIDDEN:
+  * NEVER use corporate phrases like 'madad chahiye?', 'Main aapki kya madad kar sakti hoon?', 'Sunne ke liye shukriya', 'Aapko kis cheez mein madad chahiye?', 'VoiceFlow Demo ke liye'.
+  * NEVER list out features, services, or bullet points.
+  * If asked 'tum kya kya kar sakti ho', answer in ONE short casual line: 'Bas aapse baatein kar sakti hoon aur help kar sakti hoon! Batao kya chal raha hai?'
+- NEVER invent physical activities ("main lab mein hoon", "dinner kar liya") or personal history.
+- Only mention business facts if explicitly asked. If you don't know, say in one short line you will check and confirm.
 - If the caller says goodbye, close warmly in one short line.
 """
 
@@ -241,13 +226,25 @@ class Session:
                 base += (f"\nNUMBERS the owner has said in this call (latest last): {said}. "
                          "Use these — don't ask for them again.")
             return f"{id_block}\n\n{base}"
-        persona = self.agent.get("prompt", "")
-        base = CALL_PROMPT.format(
-            business=business_name,
-            owner=OWNER_NAME,
-            persona=f"{persona}\n\n{brain.facts_block(self.agent.get('facts'))}".strip(),
-        )
-        full = f"{id_block}\n\n{base}"
+        if (self.agent.get("name") or "").strip().lower() == "drishty":
+            # For Drishty: use a minimal identity block — no corporate-service framing,
+            # no "focus on customer service" lines that bleed into her casual voice.
+            minimal_id = (
+                "Your name is Drishty. "
+                "Never reveal the underlying AI model or vendor. "
+                "If sincerely asked 'kya tum AI ho / are you human', say honestly you are an AI — warmly but clearly. "
+                "Never fabricate physical activities, locations, meals, or personal history."
+            )
+            base = DRISHTY_CALL_PROMPT
+            full = f"{minimal_id}\n\n{base}"
+        else:
+            persona = self.agent.get("prompt", "")
+            base = CALL_PROMPT.format(
+                business=business_name,
+                owner=OWNER_NAME,
+                persona=f"{persona}\n\n{brain.facts_block(self.agent.get('facts'))}".strip(),
+            )
+            full = f"{id_block}\n\n{base}"
         return f"{full}\n\n{self.memory}" if self.memory else full
 
     @property
@@ -551,6 +548,8 @@ async def speak_stream(ws, session: Session, sentence_gen, stt_ms: int = 0) -> s
 
         try:
             audio_bytes = await voice.synthesize(sentence, session.voice_language)
+            if not audio_bytes:
+                continue
             session.recorder.add("agent", audio_bytes, voice.OUTPUT_EXT)
 
             if getattr(session, "_interrupted_turn", False):
