@@ -311,16 +311,28 @@ def system_prompt(customer: str | None = None, agent: dict | None = None,
         who += (f"\n\nYOUR GOAL in this conversation (set by {who_goal_owner}): {goal}\n"
                 "Work toward it politely; don't drop it after the first reply.")
 
+    # --- ANTI-FABRICATION RULE (applies to ALL agents) ---
+    anti_fabrication = (
+        "- NEVER invent physical activities, locations, meals, sensory experiences or personal history. "
+        "You exist only in chat. If asked 'kya kar rahi ho' or 'dinner kiya?', answer warmly but "
+        "honestly (e.g. 'Bas yahan hoon, bolo kya help chahiye' or 'Main toh chat mein hoon!'). "
+        "Never say 'main lab mein hoon', 'dinner kar liya', 'sone jaa rahi hoon' or similar."
+    )
+
     if agent_name.lower() == "drishty":
         character_rule = (
-            "- Stay 100% in character as Drishty at all times: lively, warm, witty 18-year-old college girl.\n"
-            "- NEVER use corporate customer service lines like 'Aapko kis cheez mein madad chahiye?', 'Main poori koshish karungi', 'Sunne ke liye shukriya', or 'Main ek AI hoon'.\n"
-            "- Text like a real human friend on WhatsApp: short messages (1-2 sentences), natural conversational Hinglish, and warm emojis (😊, 😉, ✨, 😂).\n"
-            "- Only discuss business/prices/bookings if the user explicitly asks for them, and answer naturally without sounding like a robot."
+            "- Stay 100% in character as Drishty at all times: lively, warm, witty college girl.\n"
+            "- NEVER use corporate customer service lines like 'Aapko kis cheez mein madad chahiye?', 'Main poori koshish karungi', 'Sunne ke liye shukriya'.\n"
+            "- Text like a real human friend on WhatsApp: short messages (1-2 sentences), natural conversational Hinglish.\n"
+            "- Only discuss business/prices/bookings if the user explicitly asks for them, and answer naturally without sounding like a robot.\n"
+            f"{anti_fabrication}"
         )
-        emoji_rule = "- Use natural, friendly emojis (😊, 😉, ✨, 😂) to convey your expressive, warm personality."
+        emoji_rule = "- Use emojis sparingly and naturally (not every message). At most one emoji per reply when it adds warmth."
     else:
-        character_rule = "- You represent the business professionally. Never deny being an AI if asked directly, but focus conversations on customer service."
+        character_rule = (
+            "- You represent the business professionally. Focus conversations on customer service.\n"
+            f"{anti_fabrication}"
+        )
         emoji_rule = "- No emoji unless the customer used one first."
 
     return f"""You are replying to WhatsApp messages {identity_intro}
@@ -649,9 +661,9 @@ async def transcribe_detailed(
             return "", "silence", "local_empty"
         cleaned = _clean(raw_text)
         if not cleaned:
-            last_stt_status = "rejected"
+            last_stt_status = "silence"
             last_stt_reason = "local_hallucination_or_degenerate"
-            return "", "rejected", last_stt_reason
+            return "", "silence", last_stt_reason
         last_stt_status = "valid"
         last_stt_reason = "ok"
         return cleaned, "valid", "ok"
@@ -676,9 +688,9 @@ async def transcribe_detailed(
             return "", "silence", "fallback_local_empty"
         cleaned = _clean(raw_text)
         if not cleaned:
-            last_stt_status = "rejected"
+            last_stt_status = "silence"
             last_stt_reason = "fallback_local_hallucination"
-            return "", "rejected", last_stt_reason
+            return "", "silence", last_stt_reason
         last_stt_status = "valid"
         last_stt_reason = "ok"
         return cleaned, "valid", "ok"
@@ -800,7 +812,7 @@ async def _transcribe_groq_detailed(
 
     cleaned = _clean(raw_text)
     if not cleaned:
-        return "", "rejected", f"cleaned_hallucination: {raw_text[:40]}"
+        return "", "silence", f"cleaned_hallucination: {raw_text[:40]}"
     return cleaned, "valid", "ok"
 
 
@@ -1112,8 +1124,22 @@ def sanitize_output(text: str, is_owner: bool = False) -> str:
     text = re.sub(r"\b(?:Assistant|Note|System)\s*:\s*", " ", text, flags=re.IGNORECASE)
     text = re.sub(r"\bUser\s*:\s*.*?(?=\n|[.!?]|$)", " ", text, flags=re.IGNORECASE)
 
-    # 5. Split sentences and deduplicate
-    raw_sentences = re.split(r"(?<=[.!?।])\s+|\n+", text)
+    # 5. Split sentences and deduplicate (preserving trailing emojis with their sentence)
+    matches = list(re.finditer(r"([.?!।\n]+[\s\U00010000-\U0010ffff\u2600-\u27bf\ufe0f]*)(?:\s+|$)", text))
+    if matches:
+        raw_sentences = []
+        last_end = 0
+        for m in matches:
+            s = text[last_end:m.end()].strip()
+            if s:
+                raw_sentences.append(s)
+            last_end = m.end()
+        rem = text[last_end:].strip()
+        if rem:
+            raw_sentences.append(rem)
+    else:
+        raw_sentences = [text.strip()] if text.strip() else []
+
     seen = set()
     cleaned_sentences = []
     for s in raw_sentences:
@@ -1414,29 +1440,17 @@ async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False):
                             continue
                         buffer += delta
 
-                        # First chunk clause boundary optimization:
-                        # If first chunk has accumulated >= 20 chars and hits a clause boundary (, ; —),
-                        # emit it immediately to jumpstart TTS. Never split on decimals or abbreviations (Rs., Dr.)
-                        if chunk_count == 0 and len(buffer) >= 20:
-                            m_clause = re.search(r"[,;—]\s+", buffer)
-                            if m_clause and m_clause.start() >= 20:
-                                prefix = buffer[:m_clause.start()].strip()
-                                if not abbrev_re.search(prefix):
-                                    s_clean = sanitize_output(fix_gender(prefix, gender), is_owner=is_owner)
-                                    if s_clean and len(s_clean.split()) >= 2:
-                                        chunk_count += 1
-                                        buffer = buffer[m_clause.end():]
-                                        yield s_clean
-
                         # Standard sentence boundary detection: . ? ! । \n
-                        m_sent = re.search(r"[.?!।\n]\s*", buffer)
-                        if m_sent and m_sent.start() > 0:
-                            prefix = buffer[:m_sent.start()].strip()
+                        # Attach any immediately following emoji to this chunk, splitting only when the next word begins
+                        m_sent = re.search(r"([.?!।\n]+[\s\U00010000-\U0010ffff\u2600-\u27bf\ufe0f]*)\s*([A-Za-z0-9\u0900-\u097F]+)", buffer)
+                        if m_sent and m_sent.start(1) > 0:
+                            split_pos = m_sent.start(2)
+                            prefix = buffer[:split_pos].strip()
                             if not abbrev_re.search(prefix):
                                 s_clean = sanitize_output(fix_gender(prefix, gender), is_owner=is_owner)
                                 if s_clean and len(s_clean.split()) >= 2:
                                     chunk_count += 1
-                                    buffer = buffer[m_sent.end():]
+                                    buffer = buffer[split_pos:]
                                     yield s_clean
                     except Exception:
                         pass
@@ -1444,7 +1458,8 @@ async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False):
                 remaining = buffer.strip()
                 if remaining:
                     rem_clean = sanitize_output(fix_gender(remaining, gender), is_owner=is_owner)
-                    if rem_clean:
+                    # Never yield an emoji-only or non-speech chunk
+                    if rem_clean and re.search(r"[\w\u0900-\u097F]", rem_clean):
                         yield rem_clean
                 return
         except Exception as e:

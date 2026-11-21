@@ -324,6 +324,175 @@ async def _cartesia_library() -> list[dict]:
     ]
 
 
+# ── emoji prosody and speech sanitization ──────────────────────────────
+
+EMOJI_CLASSES = {
+    "happy": {
+        "emojis": ["😊", "😄", "😃", "😀", "😁", "🙂", "☺️", "✨", "🎉", "👍"],
+        "emoticons": [r":\)", r":-\)", r"\(:", r"=\)", r"\^_^"],
+        "descriptions": ["smiling face", "happy face", "grinning face"],
+        "stage_directions": [r"\*smile\*", r"\*smiles\*", r"\*smiling\*"],
+        "prosody": {"rate": "+5%", "pitch": "+5Hz", "volume": "+5%"},
+    },
+    "sad_sorry": {
+        "emojis": ["😢", "😭", "😔", "😞", "🥺", "☹️", "🙁", "💔", "😿", "😥"],
+        "emoticons": [r":\(", r":-\(", r":\'\(", r"=\("],
+        "descriptions": ["sad face", "crying face", "pensive face"],
+        "stage_directions": [r"\*sad\*", r"\*sigh\*", r"\*crying\*"],
+        "prosody": {"rate": "-10%", "pitch": "-6Hz", "volume": "-10%"},
+    },
+    "warm_love": {
+        "emojis": ["❤️", "💖", "💕", "💓", "🥰", "🫂", "🌸", "💐"],
+        "emoticons": [r"<3"],
+        "descriptions": ["heart", "hugging face", "folded hands with heart"],
+        "stage_directions": [r"\*warmly\*", r"\*hug\*", r"\*love\*"],
+        "prosody": {"rate": "-5%", "pitch": "+0Hz", "volume": "-5%"},
+    },
+    "playful_wink": {
+        "emojis": ["😉", "😜", "😝", "😋", "😏", "🤪"],
+        "emoticons": [r";\)", r";-\)"],
+        "descriptions": ["winking face", "playful"],
+        "stage_directions": [r"\*wink\*"],
+        "prosody": {"rate": "+0%", "pitch": "+5Hz", "volume": "+0%"},
+    },
+    "polite": {
+        "emojis": ["🙏", "🤝", "😇", "🙇"],
+        "emoticons": [],
+        "descriptions": ["folded hands", "praying hands", "namaste"],
+        "stage_directions": [r"\*bows\*", r"\*namaste\*"],
+        "prosody": {"rate": "+0%", "pitch": "+0Hz", "volume": "-5%"},
+    },
+    "laugh": {
+        "emojis": ["😂", "🤣", "😆"],
+        "emoticons": [r":D", r":-D", r"xD", r"XD"],
+        "descriptions": ["laughing face", "tears of joy", "rolling on the floor laughing"],
+        "stage_directions": [r"\*hehe\*", r"\*haha\*", r"\*chuckle\*", r"\*laughs\*"],
+        "prosody": {"rate": "+5%", "pitch": "+4Hz", "volume": "+5%"},
+    },
+}
+
+_DEV_RANGE = r"[\u0900-\u097F]"
+
+
+def detect_emoji_emotion(text: str) -> tuple[str, dict[str, str]]:
+    """Detect emotion class and prosody modifiers from emojis, emoticons, or descriptions."""
+    for cls_name, cls_info in EMOJI_CLASSES.items():
+        for e in cls_info["emojis"]:
+            if e in text:
+                return cls_name, cls_info["prosody"]
+        for desc in cls_info["descriptions"]:
+            if re.search(rf"\b{re.escape(desc)}\b", text, re.I):
+                return cls_name, cls_info["prosody"]
+        for sd in cls_info["stage_directions"]:
+            if re.search(sd, text, re.I):
+                return cls_name, cls_info["prosody"]
+        for emo in cls_info["emoticons"]:
+            if re.search(rf"(?:^|\s){emo}(?:$|\s|[.,!?])", text):
+                return cls_name, cls_info["prosody"]
+    return "neutral", {"rate": "+0%", "pitch": "+0Hz", "volume": "+0%"}
+
+
+def strip_emojis(text: str) -> str:
+    """Strip emojis, emoticons, variation selectors, and descriptions from speech text.
+    Strictly preserves Devanagari ZWJ/ZWNJ (\u200C, \u200D) and plain numbers/symbols (0-9, #, *).
+    """
+    if not text:
+        return ""
+
+    # 1. Strip spelled-out descriptions
+    for cls_info in EMOJI_CLASSES.values():
+        for desc in cls_info["descriptions"]:
+            text = re.sub(rf"\b{re.escape(desc)}\b", " ", text, flags=re.I)
+
+    # 2. Strip stage directions
+    text = re.sub(
+        r"\*(?:smile|smiles|smiling|sad|sigh|crying|warmly|hug|love|wink|bows|namaste|hehe|haha|chuckle|laughs)\*",
+        " ",
+        text,
+        flags=re.I,
+    )
+
+    # 3. Strip emoticons
+    emoticon_patterns = [
+        r"(?:^|(?<=\s)):-?\)(?=$|\s|[.,!?])",
+        r"(?:^|(?<=\s)):-?\((?=$|\s|[.,!?])",
+        r"(?:^|(?<=\s)):-?D(?=$|\s|[.,!?])",
+        r"(?:^|(?<=\s));-?\)(?=$|\s|[.,!?])",
+        r"(?:^|(?<=\s))[xX][dD](?=$|\s|[.,!?])",
+        r"(?:^|(?<=\s))<3(?=$|\s|[.,!?])",
+        r"(?:^|(?<=\s))=\)(?=$|\s|[.,!?])",
+        r"(?:^|(?<=\s))=\((?=$|\s|[.,!?])",
+    ]
+    for ep in emoticon_patterns:
+        text = re.sub(ep, " ", text)
+
+    # 4. Strip keycap combining marks without touching plain numbers/symbols
+    text = re.sub(r"[\uFE00-\uFE0F]?\u20E3", "", text)
+
+    # 5. Strip variation selectors and skin-tone modifiers
+    text = re.sub(r"[\uFE00-\uFE0F]", "", text)
+    text = re.sub(r"[\U0001F3FB-\U0001F3FF]", "", text)
+
+    # 6. Strip flags
+    text = re.sub(r"[\U0001F1E6-\U0001F1FF]{2}", "", text)
+
+    # 7. Strip unicode emoji ranges
+    text = re.sub(r"[\U0001F000-\U0001FAFF]", "", text)
+    text = re.sub(r"[\u2600-\u27BF]", "", text)
+    text = re.sub(r"[\u2300-\u23FF]", "", text)
+    text = re.sub(r"[\u2B50-\u2B55]", "", text)
+
+    # 8. Strip ZWJ/ZWNJ ONLY when not adjacent to Devanagari (\u0900-\u097F)
+    def clean_zw(m: re.Match) -> str:
+        full = text
+        start, end = m.start(), m.end()
+        before_is_dev = start > 0 and bool(re.search(_DEV_RANGE, full[start - 1]))
+        after_is_dev = end < len(full) and bool(re.search(_DEV_RANGE, full[end]))
+        if before_is_dev or after_is_dev:
+            return m.group(0)  # Preserve Devanagari ZWJ/ZWNJ
+        return ""
+
+    text = re.sub(r"[\u200C\u200D]", clean_zw, text)
+
+    # 9. Clean markdown formatting without stripping plain * attached to digits (e.g. *99# or 2*3)
+    text = re.sub(r"(?<!\d)\*(?!\d)|[_~`]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def speech_text(text: str) -> tuple[str, dict[str, str], str]:
+    """Separate DISPLAY text from SPEECH text.
+    Returns: (clean_speech_text, prosody_modifiers, emotion_class)
+    """
+    emotion_class, prosody = detect_emoji_emotion(text)
+    clean = strip_emojis(text)
+    return clean, prosody, emotion_class
+
+
+def adjust_percentage(base_str: str, delta_str: str, min_val: int = -20, max_val: int = 35) -> str:
+    """Adjust rate or volume percentage string within capped limits."""
+    def parse_pct(s: str) -> int:
+        m = re.search(r"([+-]?\d+)", str(s))
+        return int(m.group(1)) if m else 0
+
+    b = parse_pct(base_str)
+    d = parse_pct(delta_str)
+    tot = max(min_val, min(max_val, b + d))
+    return f"{tot:+d}%"
+
+
+def adjust_pitch(base_str: str, delta_str: str, min_hz: int = -20, max_hz: int = 25) -> str:
+    """Adjust pitch (Hz or %) within capped limits."""
+    def parse_val(s: str) -> int:
+        m = re.search(r"([+-]?\d+)", str(s))
+        return int(m.group(1)) if m else 0
+
+    b = parse_val(base_str)
+    d = parse_val(delta_str)
+    tot = max(min_hz, min(max_hz, b + d))
+    unit = "Hz" if "hz" in str(base_str).lower() or "hz" in str(delta_str).lower() else "%"
+    return f"{tot:+d}{unit}"
+
+
 # ── speech ──────────────────────────────────────────────────────────────
 
 # Read-aloud clean-up. The text on screen stays as written; only what the voice
@@ -361,18 +530,20 @@ _SPEECH_RULES = [
 
 
 def speakable(text: str) -> str:
-    """`text` as it should be SAID — see the rules above."""
+    """`text` as it should be SAID — stripped of emojis and stage directions."""
+    clean, _, _ = speech_text(text)
     for pattern, repl in _SPEECH_RULES:
-        text = pattern.sub(repl, text)
+        clean = pattern.sub(repl, clean)
     # ALL-CAPS words are a shout or STT noise ("VICE FLOW"), not an acronym —
     # say them as words. Real acronyms keep their letters.
-    text = re.sub(r"\b[A-Z]{3,}\b", lambda m: m.group(0) if m.group(0) in _ACRONYMS
-                  else m.group(0).capitalize(), text)
-    return re.sub(r"\s{2,}", " ", text).strip()
+    clean = re.sub(r"\b[A-Z]{3,}\b", lambda m: m.group(0) if m.group(0) in _ACRONYMS
+                   else m.group(0).capitalize(), clean)
+    return re.sub(r"\s{2,}", " ", clean).strip()
 
 
 async def synthesize(text: str, language: str | None = None,
-                     as_voice: str | None = None) -> bytes:
+                     as_voice: str | None = None,
+                     prosody: dict | None = None) -> bytes:
     """Speak `text`. Returns mp3 bytes.
 
     `as_voice` auditions a specific voice without changing the saved one.
@@ -380,16 +551,26 @@ async def synthesize(text: str, language: str | None = None,
     if not circuit_breaker.can_attempt():
         raise RuntimeError("TTS circuit breaker is OPEN (text-only mode active)")
 
-    text = speakable(text) or text
+    clean_raw, emoji_prosody, emotion = speech_text(text)
+    text = speakable(clean_raw)
+    effective_prosody = prosody or emoji_prosody
+
+    # Guard: never synthesize emoji-only, punctuation-only, or empty speech chunk
+    if not text or not re.search(r"[\w\u0900-\u097F]", text):
+        log.debug("synthesize: skipped empty/emoji-only text: %r", clean_raw)
+        return b""
+
     vid = as_voice or voice_id()
     if not vid:
         raise RuntimeError("No voice selected — pick one in Voice Studio first")
     locale = LANGUAGE_CODES.get(language or "", DEFAULT_LANGUAGE)
 
+    log.info("TTS SPEECH: text=%r vid=%s prosody=%s (emotion=%s)", text[:60], vid, effective_prosody, emotion)
+
     try:
         if vid.startswith(CLONE_PREFIX):
             log.info("Reply voice requested: clone %s (locale: %s)", vid, locale)
-            audio = await _clone_speak(text, vid, locale)
+            audio = await _clone_speak(text, vid, locale, prosody=effective_prosody)
         elif PROVIDER == "magpie" or vid.startswith("Magpie"):
             log.info("Reply synthesized using Magpie voice: %s (locale: %s)", vid, locale)
             audio = await _magpie_speak(text, vid, locale)
@@ -398,7 +579,7 @@ async def synthesize(text: str, language: str | None = None,
             effective_voice = vid if vid.startswith(f"{locale}-") else by_language.get(locale, vid)
             log.info("Reply synthesized using Edge voice: %s (locale: %s)", effective_voice, locale)
             try:
-                audio = await _edge_speak(text, vid, locale)
+                audio = await _edge_speak(text, vid, locale, prosody=effective_prosody)
             except Exception as edge_err:
                 nv_enabled = os.getenv("NVIDIA_ENABLED", "0").lower() in ("1", "true", "yes")
                 if nv_enabled and os.getenv("NVIDIA_KEY_TTS"):
@@ -409,6 +590,11 @@ async def synthesize(text: str, language: str | None = None,
         else:
             log.info("Reply synthesized using Cartesia voice: %s (locale: %s)", vid, locale)
             audio = await _cartesia_speak(text, vid, locale)
+        circuit_breaker.record_success()
+        return audio
+    except Exception:
+        circuit_breaker.record_failure()
+        raise
         circuit_breaker.record_success()
         return audio
     except Exception:
@@ -441,7 +627,7 @@ def _clone_missing() -> str | None:
     return cloning.missing()
 
 
-async def _clone_speak(text: str, vid: str, locale: str) -> bytes:
+async def _clone_speak(text: str, vid: str, locale: str, prosody: dict | None = None) -> bytes:
     """Edge says the words in the caller's language, the converter re-voices
     them as the owner. The base voice matches the owner's gender — converting
     across genders is where tone-colour conversion sounds worst."""
@@ -449,7 +635,7 @@ async def _clone_speak(text: str, vid: str, locale: str) -> bytes:
 
     by_language = EDGE_MALE_BY_LANGUAGE if gender(vid) == "male" else EDGE_BY_LANGUAGE
     base_voice = by_language.get(locale) or by_language[DEFAULT_LANGUAGE]
-    base = await _edge_speak(text, base_voice, locale)
+    base = await _edge_speak(text, base_voice, locale, prosody=prosody)
     if cloning.missing():
         log.warning(
             "Voice cloning unavailable (%s); reply synthesized using default base voice: %s (locale: %s)",
@@ -470,8 +656,8 @@ async def _clone_speak(text: str, vid: str, locale: str) -> bytes:
 
 
 # In-memory audio cache for synthesized common phrases (greetings, fillers, confirmations).
-# Key: (clean_text, voice_id, rate, pitch) -> bytes
-_PHRASE_CACHE: dict[tuple[str, str, str, str], bytes] = {}
+# Key: (clean_text, voice_id, rate, pitch, volume) -> bytes
+_PHRASE_CACHE: dict[tuple[str, str, str, str, str], bytes] = {}
 _MAX_PHRASE_CACHE = 128
 
 
@@ -485,7 +671,7 @@ def phrase_cache_size() -> int:
     return len(_PHRASE_CACHE)
 
 
-async def _edge_speak(text: str, vid: str, locale: str) -> bytes:
+async def _edge_speak(text: str, vid: str, locale: str, prosody: dict | None = None) -> bytes:
     import edge_tts
 
     # An Edge voice only speaks its own language. If the caller switched, swap
@@ -495,25 +681,31 @@ async def _edge_speak(text: str, vid: str, locale: str) -> bytes:
         vid = by_language[locale]
 
     t = tuning()
-    alt_map = EDGE_BY_LANGUAGE if gender(vid) == "male" else EDGE_MALE_BY_LANGUAGE
-    fallback = alt_map.get(locale)
+    prosody = prosody or {}
+    effective_rate = adjust_percentage(t["rate"], prosody.get("rate", "+0%"))
+    effective_pitch = adjust_pitch(t["pitch"], prosody.get("pitch", "+0Hz"))
+    effective_volume = adjust_percentage("+0%", prosody.get("volume", "+0%"))
 
-    cache_key = (text.strip(), vid, t["rate"], t["pitch"])
+    cache_key = (text.strip(), vid, effective_rate, effective_pitch, effective_volume)
     if cache_key in _PHRASE_CACHE:
         log.debug("Edge TTS cache hit for phrase: %s", text[:30])
         return _PHRASE_CACHE[cache_key]
 
     # Edge hands back an empty stream or stalls now and then — no error, just no audio.
-    # Apply a length-scaled hard timeout per attempt so an edge spike doesn't stall the call for 13-20s.
-    attempts = [vid, vid] + ([fallback] if fallback and fallback != vid else [])
+    # Only retry with the SAME voice (never cross-gender fallback — it causes mid-call voice change).
+    # Two attempts of the same voice is enough; if Edge is truly down, we raise.
+    attempts = [vid, vid]
+    # Shorter timeouts = less dead air when Edge hiccups.
+    # Formula: 1.0 s base + 0.02 s per char (a 50-char sentence ≈ 2 s), min 2 s.
+    # Override with EDGE_TTS_TIMEOUT env var (seconds) for slow connections.
     base_timeout = float(os.getenv("EDGE_TTS_TIMEOUT", "0.0"))
-    chunk_timeout = base_timeout if base_timeout > 0 else max(3.0, 1.5 + len(text) * 0.03)
+    chunk_timeout = base_timeout if base_timeout > 0 else max(2.0, 1.0 + len(text) * 0.02)
     last = ""
     for attempt, voice_id_ in enumerate(attempts, 1):
         async def _fetch():
             audio_buf = bytearray()
             async for chunk in edge_tts.Communicate(
-                text, voice_id_, rate=t["rate"], pitch=t["pitch"]
+                text, voice_id_, rate=effective_rate, pitch=effective_pitch, volume=effective_volume
             ).stream():
                 if chunk["type"] == "audio":
                     audio_buf += chunk["data"]

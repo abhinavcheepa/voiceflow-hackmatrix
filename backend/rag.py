@@ -135,7 +135,7 @@ GENERAL_PATTERNS = [
 CONVERSATIONAL_PATTERNS = [
     # Casual Chit-Chat & Greeting patterns (Hindi, Hinglish, English)
     r"\b(?:hi|hii+|hello|heyy*|namaste|hlo|oye|yo|wassup|sup)\b",
-    r"\b(?:kaise\s+ho|kaisi\s+ho|kaisa\s+hai|kya\s+haal|how\s+are\s+you|how\s+r\s+u)\b",
+    r"\b(?:kaise\s+ho|kaisi\s+ho|kaisa\s+hai|kya\s+ha?al|how\s+are\s+you|how\s+r\s+u)\b",
     r"\b(?:kya\s+kar\s+rahe|kya\s+kar\s+rahi|kya\s+chal\s+raha|aur\s+batao|what\s+are\s+you\s+doing|what'?s\s+up)\b",
     r"\b(?:kaha\s+ho|kidhar\s+ho|free\s+ho|busy\s+ho|where\s+are\s+you)\b",
     r"\b(?:khana\s+khaya|lunch|dinner|breakfast|nashta|chai\s+piya|chai\s+pi)\b",
@@ -146,11 +146,20 @@ CONVERSATIONAL_PATTERNS = [
 
 
 def is_conversational_query(query: str) -> bool:
-    """Detect casual chit-chat, greetings, small-talk that require natural human conversation, not business retrieval."""
+    """Detect casual chit-chat, greetings, small-talk that require natural human conversation, not business retrieval.
+    Safety guard: If the query contains ANY business keywords (fees, timing, stock, address, etc.),
+    it is NOT conversational and MUST go to the business KB retrieval path.
+    """
     if not query:
         return False
     clean_q = normalize_query(query).lower()
     raw_q = query.lower()
+
+    # Safety: business keywords take strict precedence
+    words = set(clean_q.split())
+    if words & BUSINESS_KEYWORDS:
+        return False
+
     for pat in CONVERSATIONAL_PATTERNS:
         if re.search(pat, raw_q) or re.search(pat, clean_q):
             return True
