@@ -50,6 +50,8 @@ const LINK_TEXT = {
   disconnected: "Disconnected — restart the bridge",
   auth_failure: "WhatsApp rejected the login",
   offline: "Bridge not running",
+  degraded: "Bridge degraded — recovering…",
+  needs_qr: "⛔ Max retries hit — owner action required",
 };
 
 /**
@@ -318,12 +320,32 @@ export default function WhatsApp() {
           </div>
 
           {/* Bridge offline alert banner */}
-          {!waStatus?.bridge_reachable && (
+          {(!waStatus?.bridge_reachable || waStatus?.bridge_state === "offline") && (
             <div className="mt-2.5 flex items-center justify-between rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
               <span className="flex items-center gap-1.5 font-medium">
                 <AlertTriangle className="size-3 text-rose-400" /> Bridge offline
               </span>
               <span className="font-mono text-[10px] text-dim">start.ps1</span>
+            </div>
+          )}
+
+          {/* Bridge degraded alert banner */}
+          {(waStatus?.bridge_state === "degraded" || link?.status === "degraded") && (
+            <div className="mt-2.5 flex items-center justify-between rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300">
+              <span className="flex items-center gap-1.5 font-medium">
+                <AlertTriangle className="size-3 text-amber-400" /> Bridge degraded
+              </span>
+              <span className="font-mono text-[10px] text-amber-200/70">reconnecting…</span>
+            </div>
+          )}
+
+          {/* needs_qr — recovery cap hit, owner must act */}
+          {(waStatus?.bridge_state === "needs_qr" || link?.status === "needs_qr") && (
+            <div className="mt-2.5 flex items-center justify-between rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
+              <span className="flex items-center gap-1.5 font-medium">
+                <AlertTriangle className="size-3 text-rose-400" /> Recovery cap exceeded
+              </span>
+              <span className="font-mono text-[10px] text-rose-200/70">Unlink → re-scan QR</span>
             </div>
           )}
 
@@ -553,13 +575,21 @@ export default function WhatsApp() {
 
           {/* System info footer */}
           <div className="flex items-center justify-between px-3.5 py-2 border-t border-line/50 text-[10px] text-dim bg-panel-2/20">
-            <span className="flex items-center gap-1 font-mono" title={sysInfo?.db_path}>
+            <span className="flex items-center gap-1 font-mono" title={sysInfo?.db_path ?? "voiceflow.db"}>
               <Database className="size-3 text-aqua" />
-              {sysInfo?.db_path ? sysInfo.db_path.split(/[\\/]/).pop() : "voiceflow.db"}
+              {sysInfo?.db_path ?? "voiceflow.db"}
             </span>
-            <span className="flex items-center gap-1 font-mono">
-              <GitCommit className="size-3 text-violet-soft" />
-              {sysInfo?.commit_hash || "..."}
+            <span className="flex items-center gap-1.5 font-mono">
+              <span className={`rounded px-1 text-[9px] font-semibold uppercase ${sysInfo?.instance === "docker" ? "bg-blue-500/15 text-blue-400" : "bg-emerald-500/15 text-emerald-400"}`}>
+                {sysInfo?.instance || "local"}
+              </span>
+              <span className="flex items-center gap-1">
+                <GitCommit className="size-3 text-violet-soft" />
+                <span className={sysInfo?.dirty ? "text-amber-400" : undefined}>
+                  {sysInfo?.commit_hash || "..."}
+                </span>
+                {sysInfo?.dirty && <span className="rounded bg-amber-500/15 px-0.5 text-[8px] font-semibold text-amber-400">dirty</span>}
+              </span>
             </span>
           </div>
         </div>

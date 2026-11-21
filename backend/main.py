@@ -227,16 +227,30 @@ async def shutdown() -> None:
 
 
 @app.get("/api/system/info")
-def get_system_info() -> dict:
+def get_system_info(request: Request) -> dict:
+    """System diagnostics — requires owner Bearer token.
+
+    Returns only the DB *filename* (not the absolute path) so the endpoint
+    is safe to expose in browser dev-tools without leaking host paths.
+    """
+    auth.require_auth(request)
     import subprocess
     commit = "unknown"
+    dirty = False
     try:
         commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
+        status = subprocess.check_output(["git", "status", "--porcelain"], text=True).strip()
+        dirty = bool(status)
+        if dirty:
+            commit = commit + "*"
     except Exception:
         pass
+    instance = "docker" if (os.path.exists("/.dockerenv") or os.getenv("DOCKER_CONTAINER") == "1") else "local"
     return {
-        "db_path": os.path.normpath(os.path.abspath(db.DB_PATH)),
+        "instance": instance,
+        "db_path": os.path.basename(db.DB_PATH),   # filename only — never the absolute path
         "commit_hash": commit,
+        "dirty": dirty,
         "version": "1.0.0",
         "live_allowlist_count": len(db.get_allowlist()),
     }
