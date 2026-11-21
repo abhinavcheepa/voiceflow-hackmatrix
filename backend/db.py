@@ -826,6 +826,13 @@ def clear_needs_reply(message_id: int) -> None:
         conn.execute("UPDATE messages SET needs_reply = 0 WHERE id = ?", (message_id,))
 
 
+def claim_pending_reply(message_id: int) -> bool:
+    """Atomically claim a pending reply to prevent duplicate sweep sends (ISSUE-13)."""
+    with connect() as conn:
+        cur = conn.execute("UPDATE messages SET needs_reply = 0 WHERE id = ? AND needs_reply = 1", (message_id,))
+        return cur.rowcount > 0
+
+
 def get_history(phone: str, limit: int = 12) -> list[dict]:
     """Recent turns for one number, oldest first — fed to the LLM as context."""
     phone = normalize_phone(phone)

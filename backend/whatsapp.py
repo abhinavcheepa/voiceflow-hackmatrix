@@ -375,16 +375,19 @@ async def handle(message: dict) -> None:
             log.warning("[whatsapp:trace] handle() decision: auto-reply blocked (%s) for %s — stored only", dec.reason, db.mask_phone(sender))
             return
 
+        # Atomically claim pending reply to prevent duplicate sweep sends (ISSUE-13)
+        if message_id and not db.claim_pending_reply(message_id):
+            log.info("[whatsapp:trace] message_id=%s already claimed by another worker/sweep", message_id)
+            return
+
         log.info("[whatsapp:trace] handle() decision: generating auto-reply for %s", db.mask_phone(sender))
         await reply_to(sender, name, incoming, is_voice, language, message_id)
 
     except Exception as e:  # noqa: BLE001 - never let a webhook crash the worker
-        # Logged on the thread so the owner sees the gap, but flagged so it
-        # doesn't count as a reply in the response-rate metric. needs_reply stays
-        # set, so the sweep retries it rather than leaving the customer hanging.
+        # Logged on the thread so the owner sees the gap, with status chip instead of raw error text
         log.warning("[whatsapp:trace] send result: auto-reply failed for %s: %s", db.mask_phone(sender), describe(e))
-        db.add_message(sender, "us", "text", f"[auto-reply failed: {describe(e)}]",
-                       name=name, failed=True)
+        db.add_message(sender, "us", "text", "[Reply failed to send]",
+                       name=name, failed=True, reply_status="failed")
 
 
 def describe(e: Exception) -> str:
@@ -421,9 +424,9 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
         db.add_message(sender, "us", "text", f"[auto-reply rate-limited: {rate_err}]", name=name, failed=True, reply_status="failed")
         return
 
-    # Random typing delay (2-6s default, env-configurable)
-    delay_min = float(os.getenv("TYPING_DELAY_MIN", "2.0"))
-    delay_max = float(os.getenv("TYPING_DELAY_MAX", "6.0"))
+    # Typing delay (default minimal 0.0-1.0s to avoid latency spikes; env-configurable)
+    delay_min = float(os.getenv("TYPING_DELAY_MIN", "0.0"))
+    delay_max = float(os.getenv("TYPING_DELAY_MAX", "1.0"))
     if delay_max > 0 and delay_max >= delay_min:
         delay = random.uniform(delay_min, delay_max)
         if delay > 0:
@@ -466,11 +469,21 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
                            seconds=_estimate_seconds(answer), name=name, language=language, reply_status="sent")
         except Exception as e:  # noqa: BLE001 - if TTS fails offline, fall back to text so customer receives reply
             log.warning("TTS failed for %s (%s); falling back to text reply", db.mask_phone(sender), e)
+            try:
+                await send_text(sender, answer)
+                db.add_message(sender, "us", "text", answer, name=name, language=language, reply_status="sent")
+            except Exception as send_err:
+                log.warning("Send text failed for %s: %s", db.mask_phone(sender), send_err)
+                db.add_message(sender, "us", "text", answer, name=name, language=language, failed=True, reply_status="failed")
+                raise
+    else:
+        try:
             await send_text(sender, answer)
             db.add_message(sender, "us", "text", answer, name=name, language=language, reply_status="sent")
-    else:
-        await send_text(sender, answer)
-        db.add_message(sender, "us", "text", answer, name=name, language=language, reply_status="sent")
+        except Exception as send_err:
+            log.warning("Send text failed for %s: %s", db.mask_phone(sender), send_err)
+            db.add_message(sender, "us", "text", answer, name=name, language=language, failed=True, reply_status="failed")
+            raise
 
     events.broadcast("message_update", {"phone": sender, "direction": "us", "name": name})
     rate_limiter.record_send(sender)
@@ -508,6 +521,12 @@ async def answer_pending() -> None:
                 db.mark_message_skipped_not_allowed(row["id"])
                 log.info("[whatsapp:trace] sweep skipped non-allowed message id=%s from %s (%s)", row["id"], db.mask_phone(phone), dec.reason)
                 continue
+
+            # Atomically claim pending reply before generating & sending to prevent duplicate sweep sends (ISSUE-13)
+            if not db.claim_pending_reply(row["id"]):
+                log.info("[whatsapp:trace] sweep skipped already-claimed message id=%s from %s", row["id"], db.mask_phone(phone))
+                continue
+
             await reply_to(
                 row["phone"], row["name"], row["body"],
                 row["kind"] == "voice", brain.detect_language(row["body"]), row["id"],
