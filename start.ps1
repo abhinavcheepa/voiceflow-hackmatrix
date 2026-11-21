@@ -94,13 +94,35 @@ if (-not (Test-Path $python)) {
 Stop-Ours
 Start-Sleep -Milliseconds 500
 
-# Verify port 8000 is clean; refuse to start if occupied by an unmanaged process
-$occupied = Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue
-if ($occupied) {
-    Write-Host "`n[FATAL] Port 8000 is already in use by process PID $($occupied.OwningProcess[0])!" -ForegroundColor Red
-    Write-Host "Refusing to start launcher to prevent split-brain backend/database conflict." -ForegroundColor Red
+# Verify ports 8000, 8001, 8100, 5174 are completely clean; refuse to start if occupied
+$portsToCheck = @(8000, 8001, 8100, 5174)
+$collisions = @()
+foreach ($p in $portsToCheck) {
+    $occupied = Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue
+    if ($occupied) {
+        $collisions += "Port $p is already in use by process PID $($occupied.OwningProcess[0])"
+    }
+}
+if ($collisions.Count -gt 0) {
+    Write-Host "`n[FATAL] Port conflict detected! Refusing to start launcher:" -ForegroundColor Red
+    foreach ($c in $collisions) {
+        Write-Host "  * $c" -ForegroundColor Red
+    }
+    Write-Host "Refusing to start to prevent split-brain backend/database conflict." -ForegroundColor Red
+    Write-Host "Run '.\start.ps1 -Stop' or terminate the conflicting processes." -ForegroundColor Yellow
     exit 1
 }
+
+# Check if Docker stack is active
+try {
+    $dockerContainers = & docker ps --filter "name=voiceflow" --format "{{.Names}}" 2>$null
+    if ($dockerContainers) {
+        Write-Host "`n[FATAL] Docker container(s) already running: $dockerContainers" -ForegroundColor Red
+        Write-Host "Refusing to start local stack to prevent split-brain database conflicts." -ForegroundColor Red
+        Write-Host "Run 'docker compose down' before launching locally." -ForegroundColor Yellow
+        exit 1
+    }
+} catch {}
 
 $windowStyle = if ($Hidden) { 'Hidden' } else { 'Normal' }
 
