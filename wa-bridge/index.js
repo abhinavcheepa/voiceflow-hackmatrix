@@ -75,6 +75,15 @@ const state = {
   recoveries: 0,
 };
 
+// Recovery hard-cap: after this many consecutive failed attempts the bridge
+// enters "needs_qr" and waits for owner action. Never auto-restart from that
+// state — the heartbeat and disconnect handler both check for it.
+const MAX_RECOVERIES = Number(process.env.BRIDGE_MAX_RECOVERIES || 5);
+// Base for exponential back-off between recovery attempts (ms). Each attempt
+// waits Math.min(RECOVERY_BACKOFF_MAX, RECOVERY_BACKOFF_BASE * 2^attempt).
+const RECOVERY_BACKOFF_BASE = Number(process.env.BRIDGE_BACKOFF_BASE_MS || 5_000);
+const RECOVERY_BACKOFF_MAX = Number(process.env.BRIDGE_BACKOFF_MAX_MS || 120_000);
+
 /**
  * Log to a file synchronously.
  *
@@ -124,7 +133,7 @@ cleanStaleLocks(SESSION_DIR, log);
 const client = new Client({
   authStrategy: new LocalAuth({ dataPath: "./.session" }),
   puppeteer: {
-    headless: true,
+    headless: "new",
     executablePath: chromePath, // undefined = fall back to Puppeteer's own copy
     protocolTimeout: 60_000,
     args: [
@@ -148,10 +157,14 @@ const watchdog = runReadinessWatchdog({
     state.error = "Startup deadline exceeded. Watchdog recovering...";
     return recover(reason).catch((e) => log("[watchdog] Recovery failed:", e.message));
   },
-  deadlineMs: 90_000,
+  deadlineMs: 240_000,
   log,
 });
 watchdog.timer.unref();
+
+client.on("loading_screen", (percent, message) => {
+  log(`WhatsApp Web Loading: ${percent}% - ${message}`);
+});
 
 client.on("qr", async (qr) => {
   state.status = "qr";
@@ -180,6 +193,13 @@ client.on("disconnected", (reason) => {
   state.status = "disconnected";
   state.error = reason;
   log("Disconnected:", reason);
+  // Do NOT auto-recover if we're already in needs_qr — owner must act.
+  if (state.recoveries >= MAX_RECOVERIES) {
+    state.status = "needs_qr";
+    state.error = `Disconnected after max recoveries (${MAX_RECOVERIES}). Owner action required.`;
+    log("[disconnected] cap reached — entering needs_qr, skipping auto-recover");
+    return;
+  }
   recover("disconnected event");
 });
 
@@ -285,11 +305,44 @@ let initStartedAt = Date.now();
 
 async function recover(why) {
   if (recovering) return;
+
+  // Hard cap: once we hit needs_qr, never auto-recover again. The owner must
+  // click "Unlink" in the dashboard and re-scan. This prevents the 32-restart
+  // cascade that caused the last session wipe.
+  if (state.status === "needs_qr") {
+    log(`[recover] blocked — already in needs_qr (${why}). Owner action required.`);
+    return;
+  }
+
   recovering = true;
   state.recoveries += 1;
   state.me = null; // stale until `ready` fires again — the degraded check reads this
   initStartedAt = Date.now();
-  log(`Recovering (${why}) — attempt ${state.recoveries}`);
+  log(`Recovering (${why}) — attempt ${state.recoveries}/${MAX_RECOVERIES}`);
+
+  if (state.recoveries > MAX_RECOVERIES) {
+    state.status = "needs_qr";
+    state.error =
+      `Recovery cap (${MAX_RECOVERIES}) exceeded after "${why}". ` +
+      "Session may be invalidated. Owner must unlink and re-scan QR.";
+    log(`[recover] CAP EXCEEDED — entering needs_qr. Bridge will not auto-restart.`);
+    recovering = false;
+    return;
+  }
+
+  // Exponential back-off: 5s, 10s, 20s, 40s, 80s (capped at RECOVERY_BACKOFF_MAX)
+  const backoffMs = Math.min(RECOVERY_BACKOFF_MAX, RECOVERY_BACKOFF_BASE * Math.pow(2, state.recoveries - 1));
+  if (backoffMs > 0) {
+    log(`[recover] back-off ${backoffMs}ms before attempt ${state.recoveries}`);
+    await new Promise((r) => setTimeout(r, backoffMs));
+  }
+
+  // Check again after back-off: a parallel trigger could have flipped needs_qr.
+  if (state.status === "needs_qr") {
+    recovering = false;
+    return;
+  }
+
   try {
     await killBrowser();
     // Loading a ~270 MB session profile and waiting for WhatsApp Web to finish
@@ -304,10 +357,10 @@ async function recover(why) {
     // little afterwards (12s, measured here). Wait for it before concluding
     // anything: relaunching on the gap would kill recoveries that were working.
     const readyBy = Date.now() + READY_GRACE_MS;
-    while (!state.me && Date.now() < readyBy) {
+    while (!state.me && state.status !== "qr" && Date.now() < readyBy) {
       await new Promise((r) => setTimeout(r, 2000));
     }
-    if (!state.me) return relaunch("ready never fired after recovery");
+    if (!state.me && state.status !== "qr") return relaunch("ready never fired after recovery");
   } catch (e) {
     state.status = "error";
     state.error = e.message;
@@ -351,7 +404,7 @@ const STRIKES_BEFORE_RECOVERY = 3;
 let strikes = 0;
 
 async function heartbeat() {
-  if (recovering || state.status === "qr") return;
+  if (recovering || state.status === "qr" || state.status === "starting" || state.status === "needs_qr") return;
   try {
     const reported = await withTimeout(client.getState(), 20_000, "getState");
 
@@ -559,6 +612,26 @@ app.get("/health", (_req, res) => {
   res.json({ ok: true, status: state.status });
 });
 
+/**
+ * Owner action: reset the recovery counter so the bridge will attempt to
+ * reconnect again after hitting needs_qr. The owner should re-scan the QR
+ * code after calling this. Requires the bridge token.
+ */
+app.post("/reset-recoveries", (_req, res) => {
+  log(`[reset-recoveries] Owner reset recovery counter (was ${state.recoveries})`);
+  state.recoveries = 0;
+  if (state.status === "needs_qr") {
+    state.status = "starting";
+    state.error = null;
+    client.initialize().catch((e) => {
+      state.status = "error";
+      state.error = e.message;
+      log("Re-initialize after reset failed:", e.message);
+    });
+  }
+  res.json({ ok: true, recoveries: state.recoveries });
+});
+
 app.get("/status", (_req, res) => {
   state.lastCheckAt = Date.now();
   res.json(state);
@@ -717,11 +790,22 @@ app.get("/debug/contact/:id", async (req, res) => {
   }
 });
 
-app.post("/logout", async (_req, res) => {
-  await client.logout().catch(() => {});
+app.post("/logout", async (req, res) => {
+  // Safety: session wipe is irreversible. Only proceed when the owner
+  // explicitly passes ?wipe=true (dashboard "Unlink" button). A plain
+  // /logout (e.g. from a restart script) disconnects the socket cleanly
+  // WITHOUT deleting the session directory, so the next start re-uses it.
+  const wipe = req.query.wipe === "true";
+  if (wipe) {
+    log("[logout] wipe=true — calling client.logout() which will delete the session directory");
+    await client.logout().catch((e) => log("[logout] logout() error:", e.message));
+  } else {
+    log("[logout] wipe not requested — destroying socket only, session preserved");
+    await client.destroy().catch((e) => log("[logout] destroy() error:", e.message));
+  }
   state.status = "disconnected";
   state.me = null;
-  res.json({ ok: true });
+  res.json({ ok: true, wiped: wipe });
 });
 
 /**
