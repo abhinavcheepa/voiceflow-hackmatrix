@@ -19,23 +19,28 @@ Run:
 import os
 import sys
 import tempfile
-import importlib
 
 # ── Isolate from live DB ──────────────────────────────────────────────────────
 _tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
 _tmp.close()
 os.environ["DB_PATH"] = _tmp.name
-os.environ.setdefault("OWNER_TOKEN", "test-token-system-info-123456789012")
+os.environ.setdefault("API_TOKEN", "test-token-system-info-123456789012")
+os.environ.setdefault("OWNER_TOKEN", os.environ["API_TOKEN"])
 
 # ── Bootstrap the app ────────────────────────────────────────────────────────
 sys.path.insert(0, os.path.dirname(__file__))
 
 from fastapi.testclient import TestClient
 
-import main as _main_mod  # noqa: E402  (must come after DB_PATH is set)
+import db as db_module  # noqa: E402
+import main as _main_mod  # noqa: E402
+
+# Initialise the schema in the temp DB so endpoints that query settings/agents work
+with db_module.connect() as _conn:
+    _conn.executescript(db_module.SCHEMA)
 
 client = TestClient(_main_mod.app)
-TOKEN = os.environ["OWNER_TOKEN"]
+TOKEN = os.environ["API_TOKEN"]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
