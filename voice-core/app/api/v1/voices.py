@@ -1,3 +1,4 @@
+import os
 import hashlib
 import json
 import uuid
@@ -7,7 +8,7 @@ from fastapi import APIRouter, File, UploadFile, Form, HTTPException, Header, st
 from pydantic import BaseModel
 from sqlalchemy import select, update
 from app.storage.database import async_session
-from app.storage.models import Voice, VoiceConsent, DeletionRecord, ProviderCall
+from app.storage.models import Voice, VoiceConsent, DeletionRecord, ProviderCall, AudioAsset
 from app.storage.blob import save_audio_file, delete_audio_file
 from app.config import settings
 from app.core.audio import convert_to_wav_16k_mono
@@ -29,6 +30,12 @@ async def create_voice(
     consent_json: str = Form(...),  # JSON containing text and accepted_at
     x_tenant_id: Optional[str] = Header("default", alias="X-Tenant-ID"),
 ):
+    # Production feature flag gate
+    if not settings.is_test and not settings.ENABLE_VOICE_CLONING_PROD:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Voice cloning is disabled in production pending real enrollment, STT-verified consent, and speaker match."
+        )
     # Parse consent json
     try:
         consent_data = json.loads(consent_json)
@@ -85,7 +92,7 @@ async def create_voice(
             name=name or "Owner Voice",
             voice_type="cloned",
             status="ready",
-            provider="chatterbox",
+            provider="chatterbox_gpu",
             embedding_path=sample_path,
             consent_id=consent_id
         )
@@ -114,6 +121,24 @@ async def create_voice(
         session.add(voice)
         session.add(consent)
         session.add(provider_call)
+
+        # Index initial audio assets
+        ast_sample = AudioAsset(
+            id=f"ast_{uuid.uuid4().hex[:8]}",
+            tenant_id=x_tenant_id or "default",
+            voice_id=voice_id,
+            path=sample_path,
+            kind="sample"
+        )
+        ast_consent = AudioAsset(
+            id=f"ast_{uuid.uuid4().hex[:8]}",
+            tenant_id=x_tenant_id or "default",
+            voice_id=voice_id,
+            path=consent_path,
+            kind="consent"
+        )
+        session.add(ast_sample)
+        session.add(ast_consent)
         await session.commit()
 
     return {
@@ -178,14 +203,43 @@ async def delete_voice(
         if consent:
             consent.revoked_at = datetime.datetime.utcnow()
 
-        # Delete physical artifacts
+        # Provider-side deletion hook (records that no remote provider artifact exists for local engine)
+        from app.providers.tts_providers import ChatterboxTTSProvider
+        chatterbox = ChatterboxTTSProvider()
+        await chatterbox.delete_cloned_voice(voice_id)
+
+        # Index-based asset purge: query audio_assets table for all files belonging to this voice
+        q_assets = select(AudioAsset).where(AudioAsset.voice_id == voice_id)
+        res_assets = await session.execute(q_assets)
+        assets = res_assets.scalars().all()
+
         removed = []
-        if voice.embedding_path:
-            if delete_audio_file(voice.embedding_path):
-                removed.append(voice.embedding_path)
-        if consent and consent.phrase_audio_path:
-            if delete_audio_file(consent.phrase_audio_path):
-                removed.append(consent.phrase_audio_path)
+        all_deleted = True
+
+        for ast in assets:
+            if os.path.exists(ast.path):
+                if delete_audio_file(ast.path):
+                    removed.append(ast.path)
+                    await session.delete(ast)
+                else:
+                    all_deleted = False
+            else:
+                removed.append(ast.path)
+                await session.delete(ast)
+
+        # Also ensure sample/consent paths on voice records are purged if not captured in assets
+        for p in [voice.embedding_path, consent.phrase_audio_path if consent else None]:
+            if p and p not in removed:
+                if os.path.exists(p):
+                    if delete_audio_file(p):
+                        removed.append(p)
+                    else:
+                        all_deleted = False
+                else:
+                    removed.append(p)
+
+        purge_status = "purged" if all_deleted else "purge_pending"
+        voice.status = purge_status
 
         # Write deletion audit record
         del_record = DeletionRecord(
@@ -201,7 +255,7 @@ async def delete_voice(
 
         return {
             "voice_id": voice_id,
-            "status": "purged",
+            "status": purge_status,
             "consent_revoked": True,
             "artifacts_removed": removed
         }

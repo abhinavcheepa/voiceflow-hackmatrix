@@ -76,8 +76,9 @@ async def synthesize(
                     )
                 # Hard policy: A cloned voice may ONLY be synthesized by providers where it is provisioned!
                 # Never fallback to another provider without explicit new consent.
-                allowed_providers = [voice_record.provider]
-                voice_map = {voice_record.provider: voice_record.id}
+                prov = "chatterbox_gpu" if voice_record.provider in ("chatterbox", "chatterbox_gpu") else voice_record.provider
+                allowed_providers = [prov]
+                voice_map = {prov: voice_record.id}
         else:
             # Stock voice: query stock_voice_mappings table
             from app.storage.models import StockVoiceMapping
@@ -125,6 +126,19 @@ async def synthesize(
     file_id = f"tts_{uuid.uuid4().hex[:12]}"
     ext = "ogg" if config.format == "ogg_opus" else config.format
     file_path = save_audio_file(file_id, tts_result.audio_bytes, extension=ext)
+
+    # Record AudioAsset in database for purge indexing
+    from app.storage.models import AudioAsset
+    async with async_session() as session:
+        asset = AudioAsset(
+            id=f"ast_{uuid.uuid4().hex[:8]}",
+            tenant_id=x_tenant_id or "default",
+            voice_id=payload.voice_id,
+            path=file_path,
+            kind="cache_tts"
+        )
+        session.add(asset)
+        await session.commit()
 
     # URL accessible via endpoint
     audio_url = f"/v1/audio/{file_id}.{ext}"
