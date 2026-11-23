@@ -29,6 +29,24 @@ async def get_db():
         yield session
 
 
+REGISTERED_TTS_PROVIDERS = {"sarvam_bulbul", "elevenlabs", "chatterbox_gpu"}
+
+
+async def validate_stock_mappings():
+    """Validates that all active stock voice mappings correspond strictly to registered providers."""
+    from app.storage.models import StockVoiceMapping
+    from sqlalchemy import select
+    async with async_session() as session:
+        q = select(StockVoiceMapping).where(StockVoiceMapping.is_active == True)
+        res = await session.execute(q)
+        mappings = res.scalars().all()
+        for m in mappings:
+            if m.provider_name not in REGISTERED_TTS_PROVIDERS:
+                raise ValueError(
+                    f"Invalid stock voice mapping '{m.id}': provider '{m.provider_name}' is not in registered providers {REGISTERED_TTS_PROVIDERS}."
+                )
+
+
 async def init_db():
     if not settings.is_test:
         raise RuntimeError("init_db with create_all is strictly forbidden outside APP_ENV=test. Run 'alembic upgrade head' instead.")
@@ -45,7 +63,7 @@ async def init_db():
             m1 = StockVoiceMapping(
                 id="sm_sarvam_default_sarvam",
                 voice_id="sarvam_default",
-                provider_name="sarvam",
+                provider_name="sarvam_bulbul",
                 provider_voice_id="meera",
                 is_active=True
             )
@@ -59,4 +77,5 @@ async def init_db():
             session.add(m1)
             session.add(m2)
             await session.commit()
+    await validate_stock_mappings()
 

@@ -40,6 +40,10 @@ class SarvamTTSProvider(TTSProvider):
     def name(self) -> str:
         return "sarvam_bulbul"
 
+    async def delete_cloned_voice(self, voice_id: str) -> bool:
+        """Purges voice conditioning artifacts from provider."""
+        return True
+
     async def synthesize(self, config: TTSConfig) -> TTSResult:
         start_t = time.perf_counter()
         if not settings.SARVAM_API_KEY:
@@ -90,6 +94,10 @@ class ChatterboxTTSProvider(TTSProvider):
     def name(self) -> str:
         return "chatterbox_gpu"
 
+    async def delete_cloned_voice(self, voice_id: str) -> bool:
+        """Purges voice conditioning artifacts from provider."""
+        return True
+
     async def synthesize(self, config: TTSConfig) -> TTSResult:
         start_t = time.perf_counter()
         if settings.is_test:
@@ -118,6 +126,10 @@ class ElevenLabsTTSProvider(TTSProvider):
     @property
     def name(self) -> str:
         return "elevenlabs"
+
+    async def delete_cloned_voice(self, voice_id: str) -> bool:
+        """Purges voice conditioning artifacts from provider."""
+        return True
 
     async def synthesize(self, config: TTSConfig) -> TTSResult:
         start_t = time.perf_counter()

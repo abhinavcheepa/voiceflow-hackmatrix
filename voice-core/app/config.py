@@ -1,15 +1,10 @@
+import os
 from urllib.parse import urlparse
 from typing import Optional
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
-        extra="ignore"
-    )
-
     APP_ENV: str = "production"
     LOG_LEVEL: str = "INFO"
 
@@ -19,44 +14,60 @@ class Settings(BaseSettings):
 
     HOST: str = "0.0.0.0"
     PORT: int = 8200
-    VOICE_CORE_API_KEY: str = "vc_test_secret_key_12345678901234567890"
 
-    # Database (default for tests ends with _test.db)
-    DATABASE_URL: str = "sqlite+aiosqlite:///./voice_core_test.db"
+    # Production credentials and endpoints: NO insecure defaults in production.
+    # Defaults are populated strictly in test mode via model_post_init.
+    VOICE_CORE_API_KEY: Optional[str] = None
+    DATABASE_URL: Optional[str] = None
+    REDIS_URL: Optional[str] = None
 
-    # Redis
-    REDIS_URL: str = "redis://localhost:6379/0"
-
-    # S3 / MinIO
-    S3_ENDPOINT: Optional[str] = "http://localhost:9000"
-    S3_ACCESS_KEY: Optional[str] = "minioadmin"
-    S3_SECRET_KEY: Optional[str] = "minioadmin"
-    S3_BUCKET: str = "voiceflow-assets-test"
+    S3_ENDPOINT: Optional[str] = None
+    S3_ACCESS_KEY: Optional[str] = None
+    S3_SECRET_KEY: Optional[str] = None
+    S3_BUCKET: Optional[str] = None
     S3_SECURE: bool = False
     LOCAL_STORAGE_DIR: str = "./storage_data"
 
     # STT & TTS Settings
-    STT_MODEL_SIZE: str = "tiny"
-    STT_DEVICE: str = "cpu"
+    STT_MODEL_SIZE: Optional[str] = None
+    STT_DEVICE: Optional[str] = None
     STT_MAX_AUDIO_BYTES: int = 25 * 1024 * 1024  # 25MB
 
     # Provider Keys
     SARVAM_API_KEY: Optional[str] = None
     ELEVENLABS_API_KEY: Optional[str] = None
 
+    # Feature Flags
+    ENABLE_VOICE_CLONING_PROD: bool = False
+
+    model_config = SettingsConfigDict(
+        env_file=".env.test" if os.getenv("APP_ENV", "production").lower() == "test" else ".env",
+        env_file_encoding="utf-8",
+        extra="ignore"
+    )
+
 
 settings = Settings()
 
 
 def validate_environment_safety(cfg: Settings):
-    """Enforces safety guard: APP_ENV=test is strictly forbidden from connecting to production databases or storage.
+    """Enforces safety guards for both test and production environments.
     
-    Hardened rules:
-    - No substring matching on hostnames.
+    In APP_ENV=test:
     - Network DB hostname must strictly be in {"localhost", "127.0.0.1", "postgres-test"}.
     - DB name must end with '_test' (or '_test.db' for sqlite).
     - Storage endpoint hostname must strictly be in {"localhost", "127.0.0.1", "minio-test"}.
     - S3 bucket name must end with '-test'.
+    - Redis host must strictly be in {"localhost", "127.0.0.1", "redis-test"}.
+    
+    In APP_ENV=production:
+    - Fail fast unless VOICE_CORE_API_KEY is explicitly set.
+    - Reject repo default API key and any key under 32 chars or < 16 unique chars.
+    - Reject SQLite and database names ending with '_test' or '_test.db'.
+    - S3 credentials must be set and cannot be 'minioadmin'.
+    - Bucket must be set and cannot end with '-test'.
+    - REDIS_URL must be set and cannot point to 'redis-test'.
+    - STT_MODEL_SIZE and STT_DEVICE must be explicitly set.
     """
     if cfg.is_test:
         db_url = cfg.DATABASE_URL or ""
@@ -115,6 +126,52 @@ def validate_environment_safety(cfg: Settings):
             raise RuntimeError(
                 f"SAFETY GUARD: Refusing to start in test mode (APP_ENV={cfg.APP_ENV}) against disallowed Redis host: '{redis_host}'. Must be in {allowed_redis_hosts}."
             )
+    else:
+        # APP_ENV=production safety validations
+        api_key = cfg.VOICE_CORE_API_KEY or ""
+        if not api_key:
+            raise RuntimeError("SAFETY GUARD: Refusing to start in production mode without VOICE_CORE_API_KEY explicitly set.")
+        if api_key == "vc_test_secret_key_12345678901234567890":
+            raise RuntimeError("SAFETY GUARD: Refusing to start in production mode with default repo test API key.")
+        if len(api_key) < 32 or len(set(api_key)) < 16:
+            raise RuntimeError("SAFETY GUARD: Refusing to start in production mode with insecure API key. Must be at least 32 random characters.")
+
+        db_url = cfg.DATABASE_URL or ""
+        if not db_url:
+            raise RuntimeError("SAFETY GUARD: Refusing to start in production mode without DATABASE_URL explicitly set.")
+        parsed_db = urlparse(db_url)
+        if parsed_db.scheme.startswith("sqlite"):
+            raise RuntimeError("SAFETY GUARD: Refusing to start in production mode with SQLite database.")
+        db_path = parsed_db.path.strip("/")
+        db_name = db_path.split("/")[-1] if db_path else ""
+        if db_name.endswith("_test") or db_name.endswith("_test.db"):
+            raise RuntimeError(f"SAFETY GUARD: Refusing to start in production mode with test database name '{db_name}'.")
+
+        s3_key = cfg.S3_ACCESS_KEY or ""
+        s3_secret = cfg.S3_SECRET_KEY or ""
+        if not s3_key or not s3_secret:
+            raise RuntimeError("SAFETY GUARD: Refusing to start in production mode without S3 credentials explicitly set.")
+        if s3_key == "minioadmin" or s3_secret == "minioadmin":
+            raise RuntimeError("SAFETY GUARD: Refusing to start in production mode with default 'minioadmin' S3 credentials.")
+
+        bucket = cfg.S3_BUCKET or ""
+        if not bucket:
+            raise RuntimeError("SAFETY GUARD: Refusing to start in production mode without S3_BUCKET explicitly set.")
+        if bucket.endswith("-test"):
+            raise RuntimeError(f"SAFETY GUARD: Refusing to start in production mode with test bucket name '{bucket}'.")
+
+        redis_url = cfg.REDIS_URL or ""
+        if not redis_url:
+            raise RuntimeError("SAFETY GUARD: Refusing to start in production mode without REDIS_URL explicitly set.")
+        parsed_redis = urlparse(redis_url)
+        redis_host = (parsed_redis.hostname or "").lower()
+        if redis_host == "redis-test" or "/redis-test" in redis_url:
+            raise RuntimeError("SAFETY GUARD: Refusing to start in production mode against test Redis service 'redis-test'.")
+
+        if not cfg.STT_MODEL_SIZE:
+            raise RuntimeError("SAFETY GUARD: Refusing to start in production mode without explicit STT_MODEL_SIZE.")
+        if not cfg.STT_DEVICE:
+            raise RuntimeError("SAFETY GUARD: Refusing to start in production mode without explicit STT_DEVICE.")
 
 
 

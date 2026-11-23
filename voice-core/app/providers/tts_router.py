@@ -94,19 +94,16 @@ class TTSRouter:
                 continue
 
             # Dynamically resolve provider-specific voice_id at call time
-            eff_voice_id = config.voice_id
-            if voice_map:
-                if provider.name in voice_map:
-                    eff_voice_id = voice_map[provider.name]
-                elif provider.name == "sarvam_bulbul" and "sarvam" in voice_map:
-                    eff_voice_id = voice_map["sarvam"]
-                elif provider.name == "sarvam" and "sarvam_bulbul" in voice_map:
-                    eff_voice_id = voice_map["sarvam_bulbul"]
-                elif provider.name == "chatterbox" and "chatterbox_gpu" in voice_map:
-                    eff_voice_id = voice_map["chatterbox_gpu"]
-                elif provider.name == "chatterbox_gpu" and "chatterbox" in voice_map:
-                    eff_voice_id = voice_map["chatterbox"]
-            prov_cfg = config if eff_voice_id == config.voice_id else config.model_copy(update={"voice_id": eff_voice_id})
+            if voice_map is not None:
+                eff_voice_id = voice_map.get(provider.name)
+                if not eff_voice_id:
+                    logger.warning(
+                        f"Skipping [{provider.name}]: no matching stock voice mapping found for provider '{provider.name}' (mappings={list(voice_map.keys())})."
+                    )
+                    continue
+                prov_cfg = config.model_copy(update={"voice_id": eff_voice_id})
+            else:
+                prov_cfg = config
 
             try:
                 result = await provider.synthesize(prov_cfg)

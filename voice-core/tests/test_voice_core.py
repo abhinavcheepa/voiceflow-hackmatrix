@@ -39,7 +39,7 @@ async def ensure_db():
         # On Postgres, schema is created and managed by Alembic migrations
         async with async_session() as session:
             try:
-                await session.execute(text("TRUNCATE TABLE provider_calls, deletion_records, stock_voice_mappings, voices, voice_consents CASCADE;"))
+                await session.execute(text("TRUNCATE TABLE provider_calls, deletion_records, stock_voice_mappings, audio_assets, voices, voice_consents CASCADE;"))
                 await session.commit()
             except Exception:
                 await session.rollback()
@@ -53,7 +53,7 @@ async def ensure_db():
                 m1 = StockVoiceMapping(
                     id="sm_sarvam_default_sarvam",
                     voice_id="sarvam_default",
-                    provider_name="sarvam",
+                    provider_name="sarvam_bulbul",
                     provider_voice_id="meera",
                     is_active=True
                 )
@@ -160,14 +160,21 @@ async def test_voice_cloning_and_consent_lifecycle():
 
         # Verify physical artifacts exist before deletion
         from app.storage.database import async_session
-        from app.storage.models import Voice, DeletionRecord
+        from app.storage.models import Voice, VoiceConsent, DeletionRecord
+        from app.storage.blob import save_audio_file
+        from app.providers.tts_providers import ChatterboxTTSProvider
+        from unittest.mock import patch, AsyncMock
         from sqlalchemy import select
         async with async_session() as session:
             v_rec = (await session.execute(select(Voice).where(Voice.id == voice_id))).scalars().first()
             assert v_rec is not None
             embedding_file = v_rec.embedding_path
+            c_rec = (await session.execute(select(VoiceConsent).where(VoiceConsent.voice_id == voice_id))).scalars().first()
+            assert c_rec is not None
+            consent_file = c_rec.phrase_audio_path
 
         assert os.path.exists(embedding_file) is True
+        assert os.path.exists(consent_file) is True
 
         # 2. List voices
         list_resp = await client.get("/v1/voices", headers=AUTH_HEADERS)
@@ -175,31 +182,45 @@ async def test_voice_cloning_and_consent_lifecycle():
         voices = list_resp.json()["voices"]
         assert any(v["voice_id"] == voice_id for v in voices)
 
-        # 3. Synthesize with cloned voice
+        # 3. Synthesize with cloned voice - produces real TTS output (tts_<random>.ogg), indexed in audio_assets
         tts_resp = await client.post(
             "/v1/tts",
             headers=AUTH_HEADERS,
             json={"voice_id": voice_id, "text": "दुकान चालू है", "language": "hi"}
         )
         assert tts_resp.status_code == 200
+        tts_url = tts_resp.json()["audio_url"]
+        tts_filename = tts_url.split("/")[-1]
+        real_tts_file = os.path.join(settings.LOCAL_STORAGE_DIR, tts_filename)
+        assert os.path.exists(real_tts_file) is True
 
-        # 4. Delete voice (Consent revocation & artifact deletion)
-        del_resp = await client.delete(f"/v1/voices/{voice_id}", headers=AUTH_HEADERS)
-        assert del_resp.status_code == 200
-        del_data = del_resp.json()
-        assert del_data["status"] == "purged"
-        assert del_data["consent_revoked"] is True
+        # 4. Delete voice (Consent revocation, provider purge spy, & artifact deletion)
+        with patch.object(ChatterboxTTSProvider, "delete_cloned_voice", new_callable=AsyncMock) as spy_provider_del:
+            spy_provider_del.return_value = True
 
-        # Assert physical artifact has been removed from storage
+            del_resp = await client.delete(f"/v1/voices/{voice_id}", headers=AUTH_HEADERS)
+            assert del_resp.status_code == 200
+            del_data = del_resp.json()
+            assert del_data["status"] == "purged"
+            assert del_data["consent_revoked"] is True
+
+            # Assert provider-side delete was invoked
+            spy_provider_del.assert_awaited_once_with(voice_id)
+
+        # Assert physical artifacts are gone: sample/embedding, consent, and real tts output file
         assert os.path.exists(embedding_file) is False
+        assert os.path.exists(consent_file) is False
+        assert os.path.exists(real_tts_file) is False
 
-        # Assert DeletionRecord was written to database
+        # Assert DeletionRecord was written to database and artifacts_removed lists each
         async with async_session() as session:
             q_del = select(DeletionRecord).where(DeletionRecord.voice_id == voice_id)
             del_rec = (await session.execute(q_del)).scalars().first()
             assert del_rec is not None
             assert del_rec.voice_id == voice_id
-            assert len(del_rec.artifacts_removed) > 0
+            assert embedding_file in del_rec.artifacts_removed
+            assert consent_file in del_rec.artifacts_removed
+            assert real_tts_file in del_rec.artifacts_removed
 
         # 5. Verify subsequent synthesis is forbidden
         tts_fail_resp = await client.post(
@@ -471,13 +492,148 @@ def test_app_refuses_to_start_in_test_with_prod_db_or_storage():
     validate_environment_safety(safe_test_cfg)
 
 
+VALID_PROD_OVERRIDES = {
+    "APP_ENV": "production",
+    "VOICE_CORE_API_KEY": "prod_secure_random_api_key_32_characters_long_val!",
+    "DATABASE_URL": "postgresql+asyncpg://voiceflow:voiceflow@postgres:5432/voice_core",
+    "REDIS_URL": "redis://redis:6379/0",
+    "S3_ENDPOINT": "http://minio:9000",
+    "S3_ACCESS_KEY": "prod_access_key_1234",
+    "S3_SECRET_KEY": "prod_secret_key_5678",
+    "S3_BUCKET": "voiceflow-production-assets",
+    "STT_MODEL_SIZE": "small",
+    "STT_DEVICE": "cuda"
+}
+
+
 @pytest.mark.asyncio
 async def test_app_lifespan_startup_fails_with_invalid_test_db():
     from app.main import app
     from unittest.mock import patch
 
     with patch.object(settings, "APP_ENV", "test"), patch.object(settings, "DATABASE_URL", "postgresql+asyncpg://u:p@prod-db.example.com:5432/voice_core"):
-        with pytest.raises(RuntimeError, match="SAFETY GUARD"):
+        with pytest.raises(RuntimeError, match="SAFETY GUARD.*disallowed DB host"):
+            async with app.router.lifespan_context(app):
+                pass
+
+
+@pytest.mark.asyncio
+async def test_prod_lifespan_refuses_missing_api_key():
+    from app.main import app
+    from unittest.mock import patch
+    cfg = dict(VALID_PROD_OVERRIDES, VOICE_CORE_API_KEY="")
+    with patch.multiple(settings, **cfg):
+        with pytest.raises(RuntimeError, match="SAFETY GUARD.*without VOICE_CORE_API_KEY"):
+            async with app.router.lifespan_context(app):
+                pass
+
+
+@pytest.mark.asyncio
+async def test_prod_lifespan_refuses_default_repo_api_key():
+    from app.main import app
+    from unittest.mock import patch
+    cfg = dict(VALID_PROD_OVERRIDES, VOICE_CORE_API_KEY="vc_test_secret_key_12345678901234567890")
+    with patch.multiple(settings, **cfg):
+        with pytest.raises(RuntimeError, match="SAFETY GUARD.*default repo test API key"):
+            async with app.router.lifespan_context(app):
+                pass
+
+
+@pytest.mark.asyncio
+async def test_prod_lifespan_refuses_short_api_key():
+    from app.main import app
+    from unittest.mock import patch
+    cfg = dict(VALID_PROD_OVERRIDES, VOICE_CORE_API_KEY="short_insecure_key")
+    with patch.multiple(settings, **cfg):
+        with pytest.raises(RuntimeError, match="SAFETY GUARD.*insecure API key"):
+            async with app.router.lifespan_context(app):
+                pass
+
+
+@pytest.mark.asyncio
+async def test_prod_lifespan_refuses_sqlite_database():
+    from app.main import app
+    from unittest.mock import patch
+    cfg = dict(VALID_PROD_OVERRIDES, DATABASE_URL="sqlite+aiosqlite:///./prod.db")
+    with patch.multiple(settings, **cfg):
+        with pytest.raises(RuntimeError, match="SAFETY GUARD.*SQLite database"):
+            async with app.router.lifespan_context(app):
+                pass
+
+
+@pytest.mark.asyncio
+async def test_prod_lifespan_refuses_test_database_name():
+    from app.main import app
+    from unittest.mock import patch
+    cfg = dict(VALID_PROD_OVERRIDES, DATABASE_URL="postgresql+asyncpg://u:p@pg:5432/voice_core_test")
+    with patch.multiple(settings, **cfg):
+        with pytest.raises(RuntimeError, match="SAFETY GUARD.*test database name"):
+            async with app.router.lifespan_context(app):
+                pass
+
+
+@pytest.mark.asyncio
+async def test_prod_lifespan_refuses_missing_s3_credentials():
+    from app.main import app
+    from unittest.mock import patch
+    cfg = dict(VALID_PROD_OVERRIDES, S3_ACCESS_KEY="", S3_SECRET_KEY="")
+    with patch.multiple(settings, **cfg):
+        with pytest.raises(RuntimeError, match="SAFETY GUARD.*without S3 credentials"):
+            async with app.router.lifespan_context(app):
+                pass
+
+
+@pytest.mark.asyncio
+async def test_prod_lifespan_refuses_minioadmin_s3_credentials():
+    from app.main import app
+    from unittest.mock import patch
+    cfg = dict(VALID_PROD_OVERRIDES, S3_ACCESS_KEY="minioadmin", S3_SECRET_KEY="minioadmin")
+    with patch.multiple(settings, **cfg):
+        with pytest.raises(RuntimeError, match="SAFETY GUARD.*'minioadmin'"):
+            async with app.router.lifespan_context(app):
+                pass
+
+
+@pytest.mark.asyncio
+async def test_prod_lifespan_refuses_test_bucket_name():
+    from app.main import app
+    from unittest.mock import patch
+    cfg = dict(VALID_PROD_OVERRIDES, S3_BUCKET="my-assets-test")
+    with patch.multiple(settings, **cfg):
+        with pytest.raises(RuntimeError, match="SAFETY GUARD.*test bucket name"):
+            async with app.router.lifespan_context(app):
+                pass
+
+
+@pytest.mark.asyncio
+async def test_prod_lifespan_refuses_redis_test_service():
+    from app.main import app
+    from unittest.mock import patch
+    cfg = dict(VALID_PROD_OVERRIDES, REDIS_URL="redis://redis-test:6379/0")
+    with patch.multiple(settings, **cfg):
+        with pytest.raises(RuntimeError, match="SAFETY GUARD.*test Redis service 'redis-test'"):
+            async with app.router.lifespan_context(app):
+                pass
+
+
+@pytest.mark.asyncio
+async def test_prod_lifespan_refuses_missing_stt_model_size():
+    from app.main import app
+    from unittest.mock import patch
+    cfg = dict(VALID_PROD_OVERRIDES, STT_MODEL_SIZE="")
+    with patch.multiple(settings, **cfg):
+        with pytest.raises(RuntimeError, match="SAFETY GUARD.*without explicit STT_MODEL_SIZE"):
+            async with app.router.lifespan_context(app):
+                pass
+
+
+@pytest.mark.asyncio
+async def test_prod_lifespan_refuses_missing_stt_device():
+    from app.main import app
+    from unittest.mock import patch
+    cfg = dict(VALID_PROD_OVERRIDES, STT_DEVICE="")
+    with patch.multiple(settings, **cfg):
+        with pytest.raises(RuntimeError, match="SAFETY GUARD.*without explicit STT_DEVICE"):
             async with app.router.lifespan_context(app):
                 pass
 
@@ -791,12 +947,12 @@ async def test_stock_voice_fallback_uses_target_provider_voice_id():
     sarvam_vid = "sarvam_voice_xyz"
     eleven_vid = "eleven_voice_abc"
 
-    # Insert two mappings for the same stock voice: sarvam and elevenlabs
+    # Insert two mappings for the same stock voice: sarvam_bulbul and elevenlabs
     async with async_session() as session:
         m1 = StockVoiceMapping(
             id=f"sm1_{uuid.uuid4().hex[:6]}",
             voice_id=stock_id,
-            provider_name="sarvam",
+            provider_name="sarvam_bulbul",
             provider_voice_id=sarvam_vid,
             is_active=True
         )
@@ -834,6 +990,63 @@ async def test_stock_voice_fallback_uses_target_provider_voice_id():
 
 
 @pytest.mark.asyncio
+async def test_stock_voice_mismatch_skips_provider_without_mapping():
+    from app.storage.database import async_session
+    from app.storage.models import StockVoiceMapping
+    from app.providers.tts_base import TTSResult
+    from unittest.mock import patch, AsyncMock
+    import uuid
+
+    stock_id = f"stock_mismatch_{uuid.uuid4().hex[:6]}"
+    eleven_vid = "eleven_voice_mismatch_target"
+
+    # Mapping row has 'sarvam' which does NOT match provider.name 'sarvam_bulbul'
+    # Mapping row for 'elevenlabs' matches provider.name 'elevenlabs'
+    async with async_session() as session:
+        m1 = StockVoiceMapping(
+            id=f"sm_mismatch_{uuid.uuid4().hex[:6]}",
+            voice_id=stock_id,
+            provider_name="sarvam",  # Mismatch: does NOT match provider.name 'sarvam_bulbul'
+            provider_voice_id="sarvam_voice_unmatched",
+            is_active=True
+        )
+        m2 = StockVoiceMapping(
+            id=f"sm_match_{uuid.uuid4().hex[:6]}",
+            voice_id=stock_id,
+            provider_name="elevenlabs",
+            provider_voice_id=eleven_vid,
+            is_active=True
+        )
+        session.add(m1)
+        session.add(m2)
+        await session.commit()
+
+    with patch("app.providers.tts_providers.SarvamTTSProvider.synthesize", new_callable=AsyncMock) as mock_sarvam, \
+         patch("app.providers.tts_providers.ElevenLabsTTSProvider.synthesize", new_callable=AsyncMock) as mock_el:
+
+        mock_el.return_value = TTSResult(
+            audio_bytes=_dummy_wav_bytes(1.0),
+            format="ogg_opus",
+            duration_seconds=1.0,
+            provider="elevenlabs",
+            latency_ms=95
+        )
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post(
+                "/v1/tts",
+                headers=AUTH_HEADERS,
+                json={"voice_id": stock_id, "text": "Testing provider name mismatch", "language": "hi"}
+            )
+            assert resp.status_code == 200
+            assert resp.json()["provider"] == "elevenlabs"
+            # Crucial assertion: Sarvam was SKIPPED due to name mismatch and never called with stock_id
+            mock_sarvam.assert_not_called()
+            mock_el.assert_called_once()
+            assert mock_el.call_args[0][0].voice_id == eleven_vid
+
+
+@pytest.mark.asyncio
 async def test_unknown_voice_id_returns_404():
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -858,36 +1071,160 @@ def test_audio_ffmpeg_failure_paths():
         convert_to_wav_16k_mono(b"this_is_not_an_audio_file_garbage_bytes_12345")
 
 
+def test_audio_ffmpeg_unsupported_codec_fails():
+    from app.core.audio import convert_to_wav_16k_mono
+
+    # Header claiming unsupported/corrupted format tag 0xFFFF
+    unsupported_codec_bytes = b"RIFF\x28\x00\x00\x00WAVEfmt \x10\x00\x00\x00\xff\xff\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data\x04\x00\x00\x00\x00\x00\x00\x00"
+    with pytest.raises(RuntimeError, match="ffmpeg conversion failed"):
+        convert_to_wav_16k_mono(unsupported_codec_bytes)
+
+
+@pytest.mark.skip(reason="Pending human ground-truth fixture recordings (NOT VERIFIED)")
 @pytest.mark.slow
 @pytest.mark.asyncio
 async def test_real_faster_whisper_tiny_code_path():
     from app.providers.stt_whisper import FasterWhisperSTTProvider
-    from faster_whisper import WhisperModel
+    from app.core.audio import convert_to_wav_16k_mono
+
+    # Provider's own loader _get_model() is tested: DO NOT inject _model by hand
     provider = FasterWhisperSTTProvider(model_size="tiny", device="cpu")
-    provider._model = WhisperModel("tiny", device="cpu", compute_type="default")
-    dummy_wav = _dummy_wav_bytes(2.0)
-    # This runs lines 73-97 of stt_whisper.py
-    res = await provider.transcribe(dummy_wav, language="hi")
+    clip_path = "tests/data/WEB-01268C20.mp3"
+    with open(clip_path, "rb") as f:
+        clip_bytes = f.read()
+    wav_bytes = convert_to_wav_16k_mono(clip_bytes)
+
+    # Invokes provider._get_model() -> loads WhisperModel and transcribes real audio
+    res = await provider.transcribe(wav_bytes, language="en")
     assert res is not None
     assert res.provider == "faster-whisper"
     assert res.is_mock is False
+    assert len(res.text.strip()) > 0
     assert res.latency_ms > 0
 
 
 @pytest.mark.asyncio
 async def test_production_lifespan_against_postgres():
-    from app.main import app
+    import uuid
+    import asyncio
+    import asyncpg
+    from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
+    from alembic.config import Config
+    from alembic import command
     from unittest.mock import patch
+    import app.storage.database as db_mod
+    from app.main import app
 
-    # Run real lifespan under APP_ENV=production against Postgres
-    with patch.object(settings, "APP_ENV", "production"):
+    fresh_db_name = f"voice_core_fresh_{uuid.uuid4().hex[:8]}"
+    admin_conn_str = "postgresql://voiceflow:voiceflow@postgres-test:5432/postgres"
+    conn = await asyncpg.connect(admin_conn_str)
+    try:
+        await conn.execute(f'CREATE DATABASE "{fresh_db_name}";')
+    finally:
+        await conn.close()
+
+    fresh_sync_url = f"postgresql://voiceflow:voiceflow@postgres-test:5432/{fresh_db_name}"
+    fresh_async_url = f"postgresql+asyncpg://voiceflow:voiceflow@postgres-test:5432/{fresh_db_name}"
+
+    # Run alembic upgrade head against fresh DB in a separate thread so asyncio.run in env.py works
+    alembic_cfg = Config("alembic.ini")
+    alembic_cfg.set_main_option("custom_db_url", fresh_sync_url)
+    await asyncio.to_thread(command.upgrade, alembic_cfg, "head")
+
+    # Build fresh async engine and sessionmaker from fresh DB URL
+    fresh_engine = create_async_engine(fresh_async_url, echo=False)
+    fresh_sessionmaker = async_sessionmaker(fresh_engine, expire_on_commit=False, class_=AsyncSession)
+
+    prod_patches = {
+        "APP_ENV": "production",
+        "VOICE_CORE_API_KEY": "prod_secure_random_api_key_32_characters_long_val!",
+        "DATABASE_URL": fresh_async_url,
+        "REDIS_URL": "redis://redis:6379/0",
+        "S3_ENDPOINT": "http://minio:9000",
+        "S3_ACCESS_KEY": "prod_access_key_1234",
+        "S3_SECRET_KEY": "prod_secret_key_5678",
+        "S3_BUCKET": "voiceflow-production-assets",
+        "STT_MODEL_SIZE": "small",
+        "STT_DEVICE": "cuda"
+    }
+
+    with patch.multiple(settings, **prod_patches), \
+         patch.object(db_mod, "engine", fresh_engine), \
+         patch.object(db_mod, "async_session", fresh_sessionmaker):
+        async with app.router.lifespan_context(app):
+            transport = ASGITransport(app=app)
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                resp = await client.get("/health")
+                assert resp.status_code == 200
+                data = resp.json()
+                assert data["status"] == "UP"
+                assert data["database"] == "connected"
+                assert data["app_env"] == "production"
+
+    await fresh_engine.dispose()
+    conn2 = await asyncpg.connect(admin_conn_str)
+    try:
+        await conn2.execute(f'DROP DATABASE "{fresh_db_name}";')
+    finally:
+        await conn2.close()
+
+
+@pytest.mark.asyncio
+async def test_health_returns_503_when_database_is_down():
+    from unittest.mock import patch
+    import app.storage.database as db_mod
+    from app.main import app
+
+    class FailingSessionContext:
+        async def __aenter__(self):
+            raise ConnectionRefusedError("Database connection refused")
+        async def __aexit__(self, exc_type, exc, tb):
+            pass
+
+    with patch.object(db_mod, "async_session", return_value=FailingSessionContext()):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.get("/health")
-            assert resp.status_code == 200
+            assert resp.status_code == 503
             data = resp.json()
-            assert data["status"] == "UP"
-            assert "version" in data
+            assert data["status"] == "DOWN"
+            assert data["database"] == "unhealthy"
+
+
+@pytest.mark.asyncio
+async def test_voice_purge_failure_returns_purge_pending():
+    from app.main import app
+    from unittest.mock import patch
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        consent_payload = {"text": "Consent phrase test for purge retry"}
+        form_data = {
+            "owner_id": "owner_purge_fail_test",
+            "name": "Purge Retry Voice",
+            "consent_json": json.dumps(consent_payload),
+        }
+        files = {
+            "sample_audio": ("sample.wav", _dummy_wav_bytes(6.0), "audio/wav"),
+            "consent_audio": ("consent.wav", _dummy_wav_bytes(6.0), "audio/wav"),
+        }
+        create_resp = await client.post("/v1/voices", headers=AUTH_HEADERS, data=form_data, files=files)
+        assert create_resp.status_code == 200
+        vid = create_resp.json()["voice_id"]
+
+        with patch("app.api.v1.voices.delete_audio_file", return_value=False):
+            del_resp = await client.delete(f"/v1/voices/{vid}", headers=AUTH_HEADERS)
+            assert del_resp.status_code == 200
+            del_data = del_resp.json()
+            assert del_data["status"] == "purge_pending"
+
+
+def test_alembic_upgrade_and_check_no_drift():
+    from alembic.config import Config
+    from alembic import command
+    alembic_cfg = Config("alembic.ini")
+    command.upgrade(alembic_cfg, "head")
+    command.check(alembic_cfg)
 
 
 

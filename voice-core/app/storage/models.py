@@ -79,3 +79,15 @@ class StockVoiceMapping(Base):
     is_active = Column(Boolean, default=True, nullable=False)
 
 
+class AudioAsset(Base):
+    __tablename__ = "audio_assets"
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(64), nullable=False, default="default")
+    voice_id = Column(String(64), nullable=True, index=True)
+    path = Column(Text, nullable=False)
+    kind = Column(String(32), nullable=False)  # 'sample', 'consent', 'cache_tts'
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+

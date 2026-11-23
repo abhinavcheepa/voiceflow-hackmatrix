@@ -29,6 +29,10 @@ async def lifespan(app: FastAPI):
     if settings.is_test:
         from app.storage.database import init_db
         await init_db()
+    else:
+        # Validate stock mappings against registered provider set in production
+        from app.storage.database import validate_stock_mappings
+        await validate_stock_mappings()
     logger.info("voice-core service initialization complete.")
     yield
     logger.info("Shutting down voice-core service...")
@@ -53,14 +57,34 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
-    # Health Check (Public, no auth)
+    # Health Check (Public, probes database with SELECT 1, returns 503 if down)
     @app.get("/health", tags=["system"])
     async def health_check():
+        from app.storage.database import async_session
+        from sqlalchemy import text
+        from fastapi.responses import JSONResponse
+        try:
+            async with async_session() as session:
+                await session.execute(text("SELECT 1"))
+            db_status = "connected"
+        except Exception as e:
+            logger.error("Health check DB probe failed: %s", e)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "DOWN",
+                    "version": "1.0.0",
+                    "app_env": settings.APP_ENV,
+                    "database": "unhealthy",
+                    "error": str(e)
+                }
+            )
+
         return {
             "status": "UP",
             "version": "1.0.0",
             "app_env": settings.APP_ENV,
-            "database": "connected",
+            "database": db_status,
         }
 
     # Protected router includes

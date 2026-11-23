@@ -41,7 +41,8 @@ def do_run_migrations(connection: Connection) -> None:
 
 async def run_async_migrations() -> None:
     configuration = config.get_section(config.config_ini_section, {})
-    db_url = settings.DATABASE_URL
+    custom_url = config.get_main_option("custom_db_url")
+    db_url = custom_url or settings.DATABASE_URL or config.get_main_option("sqlalchemy.url")
     if db_url.startswith("postgresql://"):
         db_url = db_url.replace("postgresql://", "postgresql+asyncpg://", 1)
     configuration["sqlalchemy.url"] = db_url
