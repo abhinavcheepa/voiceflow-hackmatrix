@@ -1,0 +1,896 @@
+import pytest
+import pytest_asyncio
+import os
+import json
+from httpx import AsyncClient, ASGITransport
+from app.main import app
+from app.config import settings
+
+AUTH_HEADERS = {
+    "Authorization": f"Bearer {settings.VOICE_CORE_API_KEY}",
+    "X-Tenant-ID": "test_tenant_01",
+}
+
+
+def _dummy_wav_bytes(duration_sec=1.0, sample_rate=16000):
+    import struct
+    num_samples = int(sample_rate * duration_sec)
+    header = bytearray(b"RIFF")
+    header.extend(struct.pack("<I", 36 + num_samples * 2))
+    header.extend(b"WAVEfmt ")
+    header.extend(struct.pack("<IHHIIHH", 16, 1, 1, sample_rate, sample_rate * 2, 2, 16))
+    header.extend(b"data")
+    header.extend(struct.pack("<I", num_samples * 2))
+    samples = bytearray(num_samples * 2)
+    return bytes(header + samples)
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def ensure_db():
+    orig_app_env = settings.APP_ENV
+    settings.APP_ENV = "test"
+    from app.storage.database import init_db, Base, engine, async_session
+    from sqlalchemy import text
+    if "sqlite" in str(engine.url):
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+        await init_db()
+    else:
+        # On Postgres, schema is created and managed by Alembic migrations
+        async with async_session() as session:
+            try:
+                await session.execute(text("TRUNCATE TABLE provider_calls, deletion_records, stock_voice_mappings, voices, voice_consents CASCADE;"))
+                await session.commit()
+            except Exception:
+                await session.rollback()
+        # Ensure default stock mappings exist
+        from app.storage.models import StockVoiceMapping
+        from sqlalchemy import select
+        async with async_session() as session:
+            q = select(StockVoiceMapping).where(StockVoiceMapping.voice_id == "sarvam_default")
+            res = await session.execute(q)
+            if not res.scalars().first():
+                m1 = StockVoiceMapping(
+                    id="sm_sarvam_default_sarvam",
+                    voice_id="sarvam_default",
+                    provider_name="sarvam",
+                    provider_voice_id="meera",
+                    is_active=True
+                )
+                m2 = StockVoiceMapping(
+                    id="sm_sarvam_default_eleven",
+                    voice_id="sarvam_default",
+                    provider_name="elevenlabs",
+                    provider_voice_id="21m00Tcm4TlvDq8ikWAM",
+                    is_active=True
+                )
+                session.add(m1)
+                session.add(m2)
+                await session.commit()
+    yield
+    settings.APP_ENV = orig_app_env
+
+
+
+@pytest.mark.asyncio
+async def test_health_endpoint():
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get("/health")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "UP"
+
+
+@pytest.mark.asyncio
+async def test_auth_rejection_without_key():
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get("/v1/providers")
+        assert resp.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_providers_endpoint():
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get("/v1/providers", headers=AUTH_HEADERS)
+        assert resp.status_code == 200
+        data = resp.json()
+        assert "stt" in data
+        assert "tts" in data
+
+
+@pytest.mark.asyncio
+async def test_stt_transcription():
+    transport = ASGITransport(app=app)
+    wav_data = _dummy_wav_bytes(duration_sec=2.0)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        files = {"file": ("test.wav", wav_data, "audio/wav")}
+        resp = await client.post("/v1/stt", headers=AUTH_HEADERS, files=files)
+        assert resp.status_code == 200
+        data = resp.json()
+        assert "text" in data
+        assert "language" in data
+        assert isinstance(data["text"], str)
+
+
+@pytest.mark.asyncio
+async def test_tts_synthesis():
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        payload = {
+            "voice_id": "sarvam_default",
+            "text": "नमस्ते, आपका स्वागत है",
+            "language": "hi",
+            "format": "ogg_opus"
+        }
+        resp = await client.post("/v1/tts", headers=AUTH_HEADERS, json=payload)
+        assert resp.status_code == 200
+        data = resp.json()
+        assert "audio_url" in data
+        assert data["duration_seconds"] > 0
+        assert data["format"] == "ogg_opus"
+
+
+@pytest.mark.asyncio
+async def test_voice_cloning_and_consent_lifecycle():
+    transport = ASGITransport(app=app)
+    sample_wav = _dummy_wav_bytes(duration_sec=5.0)
+    consent_wav = _dummy_wav_bytes(duration_sec=5.0)
+    consent_json = json.dumps({"text": "I hereby consent to VoiceFlow AI cloning my voice"})
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Create voice
+        files = {
+            "sample_audio": ("sample.wav", sample_wav, "audio/wav"),
+            "consent_audio": ("consent.wav", consent_wav, "audio/wav"),
+        }
+        data = {
+            "owner_id": "owner_123",
+            "name": "Ramesh Store Owner",
+            "consent_json": consent_json,
+        }
+        resp = await client.post("/v1/voices", headers=AUTH_HEADERS, files=files, data=data)
+        assert resp.status_code == 200
+        v_data = resp.json()
+        assert "voice_id" in v_data
+        assert v_data["consent_verified"] is True
+        voice_id = v_data["voice_id"]
+
+        # Verify physical artifacts exist before deletion
+        from app.storage.database import async_session
+        from app.storage.models import Voice, DeletionRecord
+        from sqlalchemy import select
+        async with async_session() as session:
+            v_rec = (await session.execute(select(Voice).where(Voice.id == voice_id))).scalars().first()
+            assert v_rec is not None
+            embedding_file = v_rec.embedding_path
+
+        assert os.path.exists(embedding_file) is True
+
+        # 2. List voices
+        list_resp = await client.get("/v1/voices", headers=AUTH_HEADERS)
+        assert list_resp.status_code == 200
+        voices = list_resp.json()["voices"]
+        assert any(v["voice_id"] == voice_id for v in voices)
+
+        # 3. Synthesize with cloned voice
+        tts_resp = await client.post(
+            "/v1/tts",
+            headers=AUTH_HEADERS,
+            json={"voice_id": voice_id, "text": "दुकान चालू है", "language": "hi"}
+        )
+        assert tts_resp.status_code == 200
+
+        # 4. Delete voice (Consent revocation & artifact deletion)
+        del_resp = await client.delete(f"/v1/voices/{voice_id}", headers=AUTH_HEADERS)
+        assert del_resp.status_code == 200
+        del_data = del_resp.json()
+        assert del_data["status"] == "purged"
+        assert del_data["consent_revoked"] is True
+
+        # Assert physical artifact has been removed from storage
+        assert os.path.exists(embedding_file) is False
+
+        # Assert DeletionRecord was written to database
+        async with async_session() as session:
+            q_del = select(DeletionRecord).where(DeletionRecord.voice_id == voice_id)
+            del_rec = (await session.execute(q_del)).scalars().first()
+            assert del_rec is not None
+            assert del_rec.voice_id == voice_id
+            assert len(del_rec.artifacts_removed) > 0
+
+        # 5. Verify subsequent synthesis is forbidden
+        tts_fail_resp = await client.post(
+            "/v1/tts",
+            headers=AUTH_HEADERS,
+            json={"voice_id": voice_id, "text": "दुकान चालू है", "language": "hi"}
+        )
+        assert tts_fail_resp.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_voice_synthesis_rejected_without_active_consent_row():
+    from app.storage.database import async_session
+    from app.storage.models import Voice, VoiceConsent
+    import uuid
+    import datetime
+
+    fake_voice_id = f"custom_voice_{uuid.uuid4().hex[:6]}"
+    # 1. Voice in DB with no consent_id
+    async with async_session() as session:
+        v = Voice(
+            id=fake_voice_id,
+            tenant_id="test_tenant_01",
+            owner_id="owner_test",
+            name="Unconsented Voice",
+            voice_type="cloned",
+            status="ready",
+            provider="chatterbox",
+            consent_id=None
+        )
+        session.add(v)
+        await session.commit()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/v1/tts",
+            headers=AUTH_HEADERS,
+            json={"voice_id": fake_voice_id, "text": "Testing unconsented voice", "language": "en"}
+        )
+        assert resp.status_code == 403
+        assert "consent" in resp.json()["detail"].lower()
+
+    # 2. Voice in DB with consent_id that points to revoked consent
+    revoked_voice_id = f"revoked_voice_{uuid.uuid4().hex[:6]}"
+    cst_id = f"cst_{uuid.uuid4().hex[:6]}"
+    async with async_session() as session:
+        v2 = Voice(
+            id=revoked_voice_id,
+            tenant_id="test_tenant_01",
+            owner_id="owner_test",
+            name="Revoked Voice",
+            voice_type="cloned",
+            status="ready",
+            provider="chatterbox",
+            consent_id=cst_id
+        )
+        c2 = VoiceConsent(
+            id=cst_id,
+            voice_id=revoked_voice_id,
+            tenant_id="test_tenant_01",
+            owner_id="owner_test",
+            phrase_text="consent phrase",
+            phrase_audio_path="dummy.wav",
+            audio_hash="dummyhash",
+            revoked_at=datetime.datetime.utcnow()
+        )
+        session.add(v2)
+        session.add(c2)
+        await session.commit()
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp2 = await client.post(
+            "/v1/tts",
+            headers=AUTH_HEADERS,
+            json={"voice_id": revoked_voice_id, "text": "Testing revoked consent", "language": "en"}
+        )
+        assert resp2.status_code == 403
+        assert "revoked" in resp2.json()["detail"].lower()
+
+
+@pytest.mark.asyncio
+async def test_audit_provider_calls_rows():
+    from app.storage.database import async_session
+    from app.storage.models import ProviderCall
+    from sqlalchemy import select
+
+    # Perform STT, TTS, and Clone calls to generate audit rows deterministically
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # STT call
+        wav_data = _dummy_wav_bytes(duration_sec=1.0)
+        await client.post("/v1/stt", headers=AUTH_HEADERS, files={"file": ("test.wav", wav_data, "audio/wav")})
+        # TTS call
+        await client.post("/v1/tts", headers=AUTH_HEADERS, json={"voice_id": "sarvam_default", "text": "नमस्ते", "language": "hi"})
+        # Clone call
+        files = {
+            "sample_audio": ("sample.wav", _dummy_wav_bytes(5.0), "audio/wav"),
+            "consent_audio": ("consent.wav", _dummy_wav_bytes(5.0), "audio/wav"),
+        }
+        await client.post("/v1/voices", headers=AUTH_HEADERS, files=files, data={"owner_id": "o_audit", "consent_json": json.dumps({"text": "consent audit"})})
+
+    async with async_session() as session:
+        q = select(ProviderCall).order_by(ProviderCall.created_at.desc())
+        res = await session.execute(q)
+        calls = res.scalars().all()
+        print("\n--- AUDIT: provider_calls table dump ---")
+        for c in calls:
+            print(f"ID={c.id} | TYPE={c.call_type} | PROVIDER={c.provider_name} | IS_MOCK={c.is_mock} | LATENCY={c.latency_ms}ms | UNITS={c.input_units} | SUCCESS={c.success}")
+        print("--- END AUDIT ---")
+        types = {c.call_type for c in calls}
+        assert "stt" in types
+        assert "tts" in types
+        assert "clone" in types
+        # Verify that all mock calls are explicitly tagged as mock
+        for c in calls:
+            if c.is_mock:
+                assert c.provider_name == "mock"
+
+
+@pytest.mark.asyncio
+async def test_mock_never_active_outside_test_stt_returns_503():
+    from unittest.mock import patch
+    from app.api.v1.stt import stt_provider
+
+    # Simulate production mode where faster-whisper model is unavailable/fails
+    with patch.object(settings, "APP_ENV", "production"), patch.object(stt_provider, "_model", None), patch("faster_whisper.WhisperModel", side_effect=RuntimeError("weights missing")):
+        transport = ASGITransport(app=app)
+        wav_data = _dummy_wav_bytes(duration_sec=2.0)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            files = {"file": ("test.wav", wav_data, "audio/wav")}
+            resp = await client.post("/v1/stt", headers=AUTH_HEADERS, files=files)
+            assert resp.status_code == 503
+            assert "unavailable" in resp.json()["detail"].lower()
+
+
+
+@pytest.mark.asyncio
+async def test_all_providers_down_returns_503():
+    from unittest.mock import patch
+    from app.core.exceptions import ProviderUnavailable
+
+    # In production without any provider keys and explicitly unavailable Chatterbox
+    with patch.object(settings, "APP_ENV", "production"):
+        with patch.object(settings, "SARVAM_API_KEY", None), patch.object(settings, "ELEVENLABS_API_KEY", None):
+            with patch("app.providers.tts_providers.ChatterboxTTSProvider.synthesize", side_effect=ProviderUnavailable("Chatterbox GPU unavailable")):
+                transport = ASGITransport(app=app)
+                async with AsyncClient(transport=transport, base_url="http://test") as client:
+                    payload = {
+                        "voice_id": "sarvam_default",
+                        "text": "नमस्ते",
+                        "language": "hi",
+                        "format": "ogg_opus"
+                    }
+                    resp = await client.post("/v1/tts", headers=AUTH_HEADERS, json=payload)
+                    assert resp.status_code == 503
+                    assert "unavailable" in resp.json()["detail"].lower()
+
+
+
+@pytest.mark.asyncio
+async def test_no_key_routes_to_next_provider():
+    import httpx
+    from unittest.mock import patch
+
+    # In production: Sarvam has NO key (ProviderUnavailable), but ElevenLabs has key and its HTTP endpoint returns 200
+    with patch.object(settings, "APP_ENV", "production"):
+        with patch.object(settings, "SARVAM_API_KEY", None), patch.object(settings, "ELEVENLABS_API_KEY", "el_live_key_test"):
+            # Stub HTTP transport for ElevenLabs API endpoint
+            def eleven_transport_handler(request: httpx.Request) -> httpx.Response:
+                if "api.elevenlabs.io" in str(request.url):
+                    # Verify required auth header was actually sent by ElevenLabs provider code
+                    assert request.headers.get("xi-api-key") == "el_live_key_test"
+                    return httpx.Response(200, content=_dummy_wav_bytes(1.0))
+                return httpx.Response(404)
+
+            stubbed_transport = httpx.MockTransport(eleven_transport_handler)
+
+            # Patch AsyncClient in tts_providers to route through the stubbed HTTP transport
+            orig_client_cls = httpx.AsyncClient
+
+            def custom_client_factory(*args, **kwargs):
+                kwargs["transport"] = stubbed_transport
+                return orig_client_cls(*args, **kwargs)
+
+            with patch("app.providers.tts_providers.httpx.AsyncClient", side_effect=custom_client_factory):
+                with patch("app.providers.tts_providers.ChatterboxTTSProvider.synthesize", side_effect=httpx.HTTPError("No GPU")):
+                    transport = ASGITransport(app=app)
+                    async with AsyncClient(transport=transport, base_url="http://test") as client:
+                        payload = {
+                            "voice_id": "sarvam_default",
+                            "text": "नमस्ते, दुकान खुली है",
+                            "language": "hi",
+                            "format": "ogg_opus"
+                        }
+                        resp = await client.post("/v1/tts", headers=AUTH_HEADERS, json=payload)
+                        assert resp.status_code == 200
+                        data = resp.json()
+                        # Router skipped unconfigured Sarvam & Chatterbox and executed ElevenLabs via HTTP
+                        assert data["provider"] == "elevenlabs"
+
+
+def test_default_app_env_is_production():
+    from app.config import Settings
+    from unittest.mock import patch
+    env = dict(os.environ)
+    env.pop("APP_ENV", None)
+    with patch.dict(os.environ, env, clear=True):
+        s = Settings(_env_file=None)
+        assert s.APP_ENV == "production"
+        assert s.is_test is False
+
+
+def test_app_refuses_to_start_in_test_with_prod_db_or_storage():
+    from app.config import Settings, validate_environment_safety
+
+    # 1. Reject prod Postgres URL when APP_ENV=test
+    prod_db_cfg = Settings(_env_file=None, APP_ENV="test", DATABASE_URL="postgresql+asyncpg://admin:secret@prod-rds.amazonaws.com:5432/voice_core_test", S3_ENDPOINT="http://localhost:9000", S3_BUCKET="test-bucket-test")
+    with pytest.raises(RuntimeError, match="SAFETY GUARD.*disallowed DB host"):
+        validate_environment_safety(prod_db_cfg)
+
+    # 2. Reject 'postgres' compose service as DB host
+    postgres_host_cfg = Settings(_env_file=None, APP_ENV="test", DATABASE_URL="postgresql+asyncpg://admin:secret@postgres:5432/voice_core_test", S3_ENDPOINT="http://localhost:9000", S3_BUCKET="test-bucket-test")
+    with pytest.raises(RuntimeError, match="SAFETY GUARD.*disallowed DB host: 'postgres'"):
+        validate_environment_safety(postgres_host_cfg)
+
+    # 3. Reject 'prod-test-db.example.com' (must be rejected)
+    sneaky_host_cfg = Settings(_env_file=None, APP_ENV="test", DATABASE_URL="postgresql+asyncpg://admin:secret@prod-test-db.example.com:5432/voice_core_test", S3_ENDPOINT="http://localhost:9000", S3_BUCKET="test-bucket-test")
+    with pytest.raises(RuntimeError, match="SAFETY GUARD.*disallowed DB host"):
+        validate_environment_safety(sneaky_host_cfg)
+
+    # 4. Reject 'localhost.evil.com' for DB host (must be rejected)
+    evil_db_cfg = Settings(_env_file=None, APP_ENV="test", DATABASE_URL="postgresql+asyncpg://admin:secret@localhost.evil.com:5432/voice_core_test", S3_ENDPOINT="http://localhost:9000", S3_BUCKET="test-bucket-test")
+    with pytest.raises(RuntimeError, match="SAFETY GUARD.*disallowed DB host"):
+        validate_environment_safety(evil_db_cfg)
+
+    # 5. Reject DB not ending with '_test' (e.g. 'voice_core')
+    not_ending_test_cfg = Settings(_env_file=None, APP_ENV="test", DATABASE_URL="postgresql+asyncpg://admin:secret@localhost:5432/voice_core", S3_ENDPOINT="http://localhost:9000", S3_BUCKET="test-bucket-test")
+    with pytest.raises(RuntimeError, match="SAFETY GUARD.*must end with '_test'"):
+        validate_environment_safety(not_ending_test_cfg)
+
+    # 6. Reject 'minio' compose service as storage host
+    minio_host_cfg = Settings(_env_file=None, APP_ENV="test", DATABASE_URL="sqlite+aiosqlite:///./voice_core_test.db", S3_ENDPOINT="http://minio:9000", S3_BUCKET="test-bucket-test")
+    with pytest.raises(RuntimeError, match="SAFETY GUARD.*disallowed storage host: 'minio'"):
+        validate_environment_safety(minio_host_cfg)
+
+    # 7. Reject 'localhost.evil.com' for storage endpoint (must be rejected)
+    evil_s3_cfg = Settings(_env_file=None, APP_ENV="test", DATABASE_URL="sqlite+aiosqlite:///./voice_core_test.db", S3_ENDPOINT="http://localhost.evil.com:9000", S3_BUCKET="test-bucket-test")
+    with pytest.raises(RuntimeError, match="SAFETY GUARD.*disallowed storage host"):
+        validate_environment_safety(evil_s3_cfg)
+
+    # 8. Reject bucket not ending with '-test'
+    bad_bucket_cfg = Settings(_env_file=None, APP_ENV="test", DATABASE_URL="sqlite+aiosqlite:///./voice_core_test.db", S3_ENDPOINT="http://localhost:9000", S3_BUCKET="voiceflow-assets")
+    with pytest.raises(RuntimeError, match="SAFETY GUARD.*Bucket name must end with '-test'"):
+        validate_environment_safety(bad_bucket_cfg)
+
+    # 9. Reject 'redis' compose service as Redis host
+    redis_host_cfg = Settings(_env_file=None, APP_ENV="test", DATABASE_URL="sqlite+aiosqlite:///./voice_core_test.db", S3_ENDPOINT="http://localhost:9000", S3_BUCKET="test-bucket-test", REDIS_URL="redis://redis:6379/0")
+    with pytest.raises(RuntimeError, match="SAFETY GUARD.*disallowed Redis host: 'redis'"):
+        validate_environment_safety(redis_host_cfg)
+
+    # 10. Reject SQLite database not ending with '_test' or '_test.db'
+    bad_sqlite_cfg = Settings(_env_file=None, APP_ENV="test", DATABASE_URL="sqlite+aiosqlite:///./prod_database.db", S3_ENDPOINT="http://localhost:9000", S3_BUCKET="test-bucket-test", REDIS_URL="redis://localhost:6379/0")
+    with pytest.raises(RuntimeError, match="SAFETY GUARD.*SQLite database 'prod_database.db'"):
+        validate_environment_safety(bad_sqlite_cfg)
+
+    # 11. Allow valid test configuration (localhost, postgres-test, redis-test, bucket ending with -test)
+    safe_test_cfg = Settings(_env_file=None, APP_ENV="test", DATABASE_URL="sqlite+aiosqlite:///./voice_core_test.db", S3_ENDPOINT="http://localhost:9000", S3_BUCKET="assets-test", REDIS_URL="redis://localhost:6379/0")
+    validate_environment_safety(safe_test_cfg)
+
+
+@pytest.mark.asyncio
+async def test_app_lifespan_startup_fails_with_invalid_test_db():
+    from app.main import app
+    from unittest.mock import patch
+
+    with patch.object(settings, "APP_ENV", "test"), patch.object(settings, "DATABASE_URL", "postgresql+asyncpg://u:p@prod-db.example.com:5432/voice_core"):
+        with pytest.raises(RuntimeError, match="SAFETY GUARD"):
+            async with app.router.lifespan_context(app):
+                pass
+
+
+@pytest_asyncio.fixture
+async def cloned_voice_fixture():
+    from app.storage.database import async_session
+    from app.storage.models import Voice, VoiceConsent
+    import uuid
+
+    cloned_id = f"v_clone_fix_{uuid.uuid4().hex[:6]}"
+    cst_id = f"cst_fix_{uuid.uuid4().hex[:6]}"
+    async with async_session() as session:
+        v = Voice(
+            id=cloned_id,
+            tenant_id="test_tenant_01",
+            owner_id="owner_fixture",
+            name="Strict Cloned Voice Fixture",
+            voice_type="cloned",
+            status="ready",
+            provider="chatterbox_gpu",
+            consent_id=cst_id
+        )
+        c = VoiceConsent(
+            id=cst_id,
+            voice_id=cloned_id,
+            tenant_id="test_tenant_01",
+            owner_id="owner_fixture",
+            phrase_text="consent phrase fixture",
+            phrase_audio_path="dummy.wav",
+            audio_hash="dummyhash_fixture"
+        )
+        session.add(v)
+        session.add(c)
+        await session.commit()
+    yield cloned_id
+
+
+@pytest.mark.asyncio
+async def test_cloned_voice_fallback_policy_and_stock_mapping(cloned_voice_fixture):
+    from app.storage.database import async_session
+    from app.storage.models import StockVoiceMapping
+    from app.providers.tts_base import TTSResult
+    from app.core.exceptions import ProviderUnavailable
+    from unittest.mock import patch, AsyncMock
+    import uuid
+
+    cloned_id = cloned_voice_fixture
+
+    # Insert a StockVoiceMapping row mapping stock_custom_voice to elevenlabs provider voice ID 'el_voice_123'
+    mapping_id = f"sm_{uuid.uuid4().hex[:6]}"
+    async with async_session() as session:
+        stock_map = StockVoiceMapping(
+            id=mapping_id,
+            voice_id="stock_custom_voice",
+            provider_name="elevenlabs",
+            provider_voice_id="el_voice_123",
+            is_active=True
+        )
+        session.add(stock_map)
+        await session.commit()
+
+    # 1. Cloned voice ONLY attempts provisioned provider (chatterbox_gpu). If unavailable, NEVER fall back to other providers!
+    with patch("app.providers.tts_providers.ChatterboxTTSProvider.synthesize", side_effect=ProviderUnavailable("GPU worker offline")):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            payload = {"voice_id": cloned_id, "text": "Testing policy", "language": "hi"}
+            resp = await client.post("/v1/tts", headers=AUTH_HEADERS, json=payload)
+            # Must return 503 so caller sends a text reply!
+            assert resp.status_code == 503
+            assert "unavailable" in resp.json()["detail"].lower()
+
+    # 2. Stock voice mapped to elevenlabs only routes to elevenlabs and uses routed provider_voice_id 'el_voice_123'
+    with patch("app.providers.tts_providers.ElevenLabsTTSProvider.synthesize", new_callable=AsyncMock) as mock_el:
+        mock_el.return_value = TTSResult(
+            audio_bytes=_dummy_wav_bytes(1.0),
+            format="ogg_opus",
+            duration_seconds=1.0,
+            provider="elevenlabs",
+            latency_ms=100
+        )
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            payload = {"voice_id": "stock_custom_voice", "text": "Hello", "language": "en"}
+            resp = await client.post("/v1/tts", headers=AUTH_HEADERS, json=payload)
+            assert resp.status_code == 200
+            assert resp.json()["provider"] == "elevenlabs"
+            mock_el.assert_called_once()
+            # Assert the routed provider_voice_id 'el_voice_123' was actually passed to the provider
+            called_config = mock_el.call_args[0][0]
+            assert called_config.voice_id == "el_voice_123"
+
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_full_recovery_lifecycle_through_router():
+    import httpx
+    from unittest.mock import patch
+    from app.providers.tts_base import TTSConfig
+    from app.providers.tts_router import TTSRouter
+
+    router = TTSRouter()
+    breaker = router.breakers[router.sarvam.name]
+    breaker.reset_timeout_sec = 10.0
+    cfg = TTSConfig(voice_id="sarvam_default", text="test timeout", language="hi")
+
+    # 1. Trip breaker from CLOSED -> OPEN using real adapter raising httpx.ConnectTimeout through router
+    with patch.object(settings, "SARVAM_API_KEY", "real_key_for_timeout"):
+        with patch("app.providers.tts_providers.httpx.AsyncClient.post", side_effect=httpx.ConnectTimeout("Connect timeout")):
+            for _ in range(3):
+                try:
+                    await router.route_synthesis(cfg, allowed_providers=[router.sarvam.name])
+                except Exception:
+                    pass
+
+            assert breaker.state == "OPEN"
+            assert breaker.can_attempt() is False
+
+        # 2. Before timeout: router skips provider due to OPEN breaker
+        with patch("app.providers.tts_providers.httpx.AsyncClient.post", side_effect=httpx.ConnectTimeout("Timeout")):
+            try:
+                await router.route_synthesis(cfg, allowed_providers=[router.sarvam.name])
+            except Exception:
+                pass
+            assert breaker.state == "OPEN"
+
+        # 3. After timeout window: transitions to HALF_OPEN (probing)
+        import time
+        breaker.last_failure_time = time.time() - 15.0
+        assert breaker.can_attempt() is True
+        assert breaker.state == "HALF_OPEN"
+
+        # 4a. If probe fails: transitions back to OPEN
+        with patch("app.providers.tts_providers.httpx.AsyncClient.post", side_effect=httpx.ConnectTimeout("Timeout")):
+            try:
+                await router.route_synthesis(cfg, allowed_providers=[router.sarvam.name])
+            except Exception:
+                pass
+            assert breaker.state == "OPEN"
+
+        # 4b. Advance past cooldown again, probe succeeds -> transitions to CLOSED
+        breaker.last_failure_time = time.time() - 15.0
+        assert breaker.can_attempt() is True
+        assert breaker.state == "HALF_OPEN"
+
+        # Patch successful response for probe
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            import base64
+            import json
+            payload = {"audios": [base64.b64encode(_dummy_wav_bytes(1.0)).decode()]}
+            return httpx.Response(200, text=json.dumps(payload))
+
+        orig_client = httpx.AsyncClient
+
+        def probe_ok_factory(*args, **kwargs):
+            kwargs["transport"] = httpx.MockTransport(ok_handler)
+            return orig_client(*args, **kwargs)
+
+        with patch("app.providers.tts_providers.httpx.AsyncClient", side_effect=probe_ok_factory):
+            res = await router.route_synthesis(cfg, allowed_providers=[router.sarvam.name])
+            assert breaker.state == "CLOSED"
+            assert breaker.failure_count == 0
+
+
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_tripped_by_runtime_errors_not_missing_keys():
+    from app.providers.tts_base import TTSConfig
+    from app.providers.tts_router import TTSRouter
+    from app.core.exceptions import ProviderUnavailable
+    from unittest.mock import patch, AsyncMock
+    import httpx
+
+    router = TTSRouter()
+    cfg = TTSConfig(voice_id="test_voice", text="test text", language="hi")
+
+    # Case 1: Provider raises ProviderUnavailable (missing key) -> breaker is NOT tripped
+    breaker = router.breakers[router.sarvam.name]
+    breaker.record_success()  # Ensure initial clean state
+    assert breaker.failure_count == 0
+    assert breaker.state == "CLOSED"
+
+    with patch.object(router.sarvam, "synthesize", side_effect=ProviderUnavailable("No key")):
+        with patch.object(router.chatterbox, "synthesize", side_effect=ProviderUnavailable("No GPU")):
+            with patch.object(router.elevenlabs, "synthesize", side_effect=ProviderUnavailable("No key")):
+                try:
+                    await router.route_synthesis(cfg)
+                except Exception:
+                    pass
+                # ProviderUnavailable should NOT increment failure count
+                assert breaker.failure_count == 0
+                assert breaker.state == "CLOSED"
+
+    # Case 2: Provider raises runtime errors (5xx / Timeout) -> breaker counts failure and trips to OPEN after threshold
+    breaker.record_success()
+    assert breaker.failure_count == 0
+
+    with patch.object(router.sarvam, "synthesize", side_effect=httpx.ConnectTimeout("Connection timed out")):
+        for i in range(1, 4):
+            try:
+                await router.route_synthesis(cfg)
+            except Exception:
+                pass
+            assert breaker.failure_count == i
+
+        # After 3 failures (threshold = 3), breaker must be TRIPPED to OPEN
+        assert breaker.state == "OPEN"
+        assert breaker.can_attempt() is False
+
+
+@pytest.mark.asyncio
+async def test_voice_creation_and_deletion_failure_paths():
+    transport = ASGITransport(app=app)
+    sample_wav = _dummy_wav_bytes(duration_sec=5.0)
+    consent_wav = _dummy_wav_bytes(duration_sec=5.0)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Invalid consent JSON -> 400
+        files = {
+            "sample_audio": ("sample.wav", sample_wav, "audio/wav"),
+            "consent_audio": ("consent.wav", consent_wav, "audio/wav"),
+        }
+        resp = await client.post("/v1/voices", headers=AUTH_HEADERS, files=files, data={"owner_id": "o1", "consent_json": "invalid-json"})
+        assert resp.status_code == 400
+        assert "valid json" in resp.json()["detail"].lower()
+
+        # 2. Empty phrase text -> 400
+        files = {
+            "sample_audio": ("sample.wav", sample_wav, "audio/wav"),
+            "consent_audio": ("consent.wav", consent_wav, "audio/wav"),
+        }
+        resp = await client.post("/v1/voices", headers=AUTH_HEADERS, files=files, data={"owner_id": "o1", "consent_json": json.dumps({"text": "   "})})
+        assert resp.status_code == 400
+        assert "phrase is mandatory" in resp.json()["detail"].lower()
+
+        # 3. Sample audio too short (< 8000 bytes) -> 422
+        short_audio = b"RIFF" + b"\x00" * 100
+        files = {
+            "sample_audio": ("sample.wav", short_audio, "audio/wav"),
+            "consent_audio": ("consent.wav", consent_wav, "audio/wav"),
+        }
+        resp = await client.post("/v1/voices", headers=AUTH_HEADERS, files=files, data={"owner_id": "o1", "consent_json": json.dumps({"text": "consent"})})
+        assert resp.status_code == 422
+        assert "too short" in resp.json()["detail"].lower()
+
+        # 4. Consent audio too short (< 8000 bytes) -> 422
+        files = {
+            "sample_audio": ("sample.wav", sample_wav, "audio/wav"),
+            "consent_audio": ("consent.wav", short_audio, "audio/wav"),
+        }
+        resp = await client.post("/v1/voices", headers=AUTH_HEADERS, files=files, data={"owner_id": "o1", "consent_json": json.dumps({"text": "consent"})})
+        assert resp.status_code == 422
+        assert "too short" in resp.json()["detail"].lower()
+
+        # 5. Delete non-existent voice ID -> 404
+        resp = await client.delete("/v1/voices/non_existent_voice_999", headers=AUTH_HEADERS)
+        assert resp.status_code == 404
+        assert "not found" in resp.json()["detail"].lower()
+
+
+@pytest.mark.asyncio
+async def test_stt_and_tts_validation_failure_paths():
+    import httpx
+    from unittest.mock import patch
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. STT: neither file nor audio_url -> 400
+        resp = await client.post("/v1/stt", headers=AUTH_HEADERS, data={})
+        assert resp.status_code == 400
+        assert "must be provided" in resp.json()["detail"].lower()
+
+        # 2. STT: audio_url with invalid scheme (SSRF guard) -> 400
+        resp = await client.post("/v1/stt", headers=AUTH_HEADERS, data={"audio_url": "ftp://example.com/audio.wav"})
+        assert resp.status_code == 400
+        assert "must be http or https" in resp.json()["detail"].lower()
+
+        # 3. STT: audio_url network download failure -> 400
+        with patch("app.api.v1.stt.httpx.AsyncClient.get", side_effect=httpx.ConnectError("Connection refused")):
+            resp = await client.post("/v1/stt", headers=AUTH_HEADERS, data={"audio_url": "http://127.0.0.1:9999/audio.wav"})
+            assert resp.status_code == 400
+            assert "error downloading" in resp.json()["detail"].lower()
+
+        # 4. STT: empty audio file -> 400
+        files = {"file": ("empty.wav", b"", "audio/wav")}
+        resp = await client.post("/v1/stt", headers=AUTH_HEADERS, files=files)
+        assert resp.status_code == 400
+        assert "empty" in resp.json()["detail"].lower()
+
+        # 5. STT: audio payload exceeding limit -> 413
+        with patch.object(settings, "STT_MAX_AUDIO_BYTES", 500):
+            files = {"file": ("toolarge.wav", b"\x00" * 1000, "audio/wav")}
+            resp = await client.post("/v1/stt", headers=AUTH_HEADERS, files=files)
+            assert resp.status_code == 413
+            assert "exceeds" in resp.json()["detail"].lower()
+
+        # 6. TTS: empty text -> 400
+        resp = await client.post("/v1/tts", headers=AUTH_HEADERS, json={"voice_id": "sarvam_default", "text": "   ", "language": "hi"})
+        assert resp.status_code == 400
+        assert "cannot be empty" in resp.json()["detail"].lower()
+
+
+@pytest.mark.asyncio
+async def test_stock_voice_fallback_uses_target_provider_voice_id():
+    from app.storage.database import async_session
+    from app.storage.models import StockVoiceMapping
+    from app.providers.tts_base import TTSResult
+    from app.core.exceptions import ProviderUnavailable
+    from unittest.mock import patch, AsyncMock
+    import uuid
+
+    stock_id = f"stock_fallback_{uuid.uuid4().hex[:6]}"
+    sarvam_vid = "sarvam_voice_xyz"
+    eleven_vid = "eleven_voice_abc"
+
+    # Insert two mappings for the same stock voice: sarvam and elevenlabs
+    async with async_session() as session:
+        m1 = StockVoiceMapping(
+            id=f"sm1_{uuid.uuid4().hex[:6]}",
+            voice_id=stock_id,
+            provider_name="sarvam",
+            provider_voice_id=sarvam_vid,
+            is_active=True
+        )
+        m2 = StockVoiceMapping(
+            id=f"sm2_{uuid.uuid4().hex[:6]}",
+            voice_id=stock_id,
+            provider_name="elevenlabs",
+            provider_voice_id=eleven_vid,
+            is_active=True
+        )
+        session.add(m1)
+        session.add(m2)
+        await session.commit()
+
+    # Sarvam fails with ProviderUnavailable; ElevenLabs succeeds
+    with patch("app.providers.tts_providers.SarvamTTSProvider.synthesize", side_effect=ProviderUnavailable("Sarvam down")), \
+         patch("app.providers.tts_providers.ElevenLabsTTSProvider.synthesize", new_callable=AsyncMock) as mock_el:
+
+        mock_el.return_value = TTSResult(
+            audio_bytes=_dummy_wav_bytes(1.0),
+            format="ogg_opus",
+            duration_seconds=1.0,
+            provider="elevenlabs",
+            latency_ms=120
+        )
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post("/v1/tts", headers=AUTH_HEADERS, json={"voice_id": stock_id, "text": "Testing fallback", "language": "hi"})
+            assert resp.status_code == 200
+            assert resp.json()["provider"] == "elevenlabs"
+            mock_el.assert_called_once()
+            called_config = mock_el.call_args[0][0]
+            # Crucial assertion: ElevenLabs receives its own mapped voice id, NEVER Sarvam's!
+            assert called_config.voice_id == eleven_vid
+
+
+@pytest.mark.asyncio
+async def test_unknown_voice_id_returns_404():
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/v1/tts",
+            headers=AUTH_HEADERS,
+            json={"voice_id": "non_existent_unregistered_voice", "text": "Testing unknown", "language": "hi"}
+        )
+        assert resp.status_code == 404
+        assert "not found" in resp.json()["detail"].lower()
+
+
+def test_audio_ffmpeg_failure_paths():
+    from app.core.audio import convert_to_wav_16k_mono
+
+    # 1. Zero-length input -> raises ValueError
+    with pytest.raises(ValueError, match="zero bytes"):
+        convert_to_wav_16k_mono(b"")
+
+    # 2. Corrupt/invalid non-audio bytes -> raises RuntimeError
+    with pytest.raises(RuntimeError, match="ffmpeg conversion failed"):
+        convert_to_wav_16k_mono(b"this_is_not_an_audio_file_garbage_bytes_12345")
+
+
+@pytest.mark.slow
+@pytest.mark.asyncio
+async def test_real_faster_whisper_tiny_code_path():
+    from app.providers.stt_whisper import FasterWhisperSTTProvider
+    from faster_whisper import WhisperModel
+    provider = FasterWhisperSTTProvider(model_size="tiny", device="cpu")
+    provider._model = WhisperModel("tiny", device="cpu", compute_type="default")
+    dummy_wav = _dummy_wav_bytes(2.0)
+    # This runs lines 73-97 of stt_whisper.py
+    res = await provider.transcribe(dummy_wav, language="hi")
+    assert res is not None
+    assert res.provider == "faster-whisper"
+    assert res.is_mock is False
+    assert res.latency_ms > 0
+
+
+@pytest.mark.asyncio
+async def test_production_lifespan_against_postgres():
+    from app.main import app
+    from unittest.mock import patch
+
+    # Run real lifespan under APP_ENV=production against Postgres
+    with patch.object(settings, "APP_ENV", "production"):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.get("/health")
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["status"] == "UP"
+            assert "version" in data
+
+
+
+
+
+

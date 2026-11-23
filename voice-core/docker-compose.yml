@@ -1,0 +1,126 @@
+services:
+  voice-core-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: voice-core-api
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8200"
+    ports:
+      - "8200:8200"
+    environment:
+      - APP_ENV=production
+      - PORT=8200
+      - VOICE_CORE_API_KEY=vc_test_secret_key_12345678901234567890
+      - DATABASE_URL=postgresql+asyncpg://voiceflow:voiceflow@postgres:5432/voice_core
+      - REDIS_URL=redis://redis:6379/0
+      - S3_ENDPOINT=http://minio:9000
+      - S3_ACCESS_KEY=minioadmin
+      - S3_SECRET_KEY=minioadmin
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  voice-core-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: voice-core-worker
+    command: ["python", "-m", "app.workers.arq_worker"]
+    environment:
+      - APP_ENV=production
+      - DATABASE_URL=postgresql+asyncpg://voiceflow:voiceflow@postgres:5432/voice_core
+      - REDIS_URL=redis://redis:6379/0
+      - S3_ENDPOINT=http://minio:9000
+      - S3_ACCESS_KEY=minioadmin
+      - S3_SECRET_KEY=minioadmin
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  redis:
+    image: redis:7-alpine
+    container_name: voice-core-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: voice-core-postgres
+    environment:
+      - POSTGRES_USER=voiceflow
+      - POSTGRES_PASSWORD=voiceflow
+      - POSTGRES_DB=voice_core
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U voiceflow -d voice_core"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  minio:
+    image: minio/minio:latest
+    container_name: voice-core-minio
+    command: server /data --console-address ":9001"
+    environment:
+      - MINIO_ROOT_USER=minioadmin
+      - MINIO_ROOT_PASSWORD=minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - miniodata:/data
+
+  # Dedicated Test Services (used strictly when APP_ENV=test)
+  postgres-test:
+    image: postgres:16-alpine
+    container_name: voice-core-postgres-test
+    environment:
+      - POSTGRES_USER=voiceflow
+      - POSTGRES_PASSWORD=voiceflow
+      - POSTGRES_DB=voice_core_test
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U voiceflow -d voice_core_test"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  minio-test:
+    image: minio/minio:latest
+    container_name: voice-core-minio-test
+    command: server /data --console-address ":9003"
+    environment:
+      - MINIO_ROOT_USER=minioadmin
+      - MINIO_ROOT_PASSWORD=minioadmin
+    ports:
+      - "9002:9000"
+      - "9003:9003"
+
+  redis-test:
+    image: redis:7-alpine
+    container_name: voice-core-redis-test
+    ports:
+      - "6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  pgdata:
+  miniodata:
+

@@ -53,6 +53,7 @@ from fastapi import (  # noqa: E402
     Form,
     Header,
     HTTPException,
+    Query,
     Request,
     Response,
     UploadFile,
@@ -61,14 +62,17 @@ from fastapi import (  # noqa: E402
 )
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse  # noqa: E402
+from pydantic import BaseModel, ValidationError  # noqa: E402
 
 import asterisk_ari  # noqa: E402
 import brain  # noqa: E402
 import db  # noqa: E402
 import kb  # noqa: E402
+import rag  # noqa: E402
 import recording  # noqa: E402
 import vapi  # noqa: E402
 import voice  # noqa: E402
+import studio  # noqa: E402
 import webcall
 import webcall_gate  # noqa: E402
 import upload_security  # noqa: E402
@@ -83,6 +87,7 @@ import push  # noqa: E402
 import worker  # noqa: E402
 
 app = FastAPI(title="VoiceFlow AI", version="0.1.0")
+app.include_router(studio.router)
 
 log = logging.getLogger("voiceflow")
 
@@ -322,7 +327,7 @@ def _effective_tts_provider() -> str:
 def get_models_hub() -> dict:
     active_llm = brain.CHAT_MODEL
     active_tts = _effective_tts_provider()
-    active_stt = "groq" if (brain.STT_PROVIDER in ("auto", "groq") and brain.GROQ_KEY) else "local"
+    active_stt = brain.stt_backend()
 
     providers_by_cat = {"llm": [], "tts": [], "stt": []}
     for model_id, entry in PROVIDER_REGISTRY.items():
@@ -386,6 +391,16 @@ def switch_model(request: Request, payload: dict = Body(...)) -> dict:
     entry = PROVIDER_REGISTRY.get(model_id)
     if not entry or entry["type"] != cat:
         raise HTTPException(400, f"Unknown or unregistered model_id: '{model_id}' for type '{cat}'")
+    if model_id in (studio.TTS, studio.ASR):
+        try:
+            # This sync endpoint runs in FastAPI's worker thread. Confirm the
+            # local runtime before replacing a working call provider.
+            available = asyncio.run(studio.models())
+            expected = "tts-1" if cat == "tts" else "whisper-1"
+            if not any(model.get("id") == expected for model in available):
+                raise studio.StudioError(f"VoiceStudio does not offer {expected} on this service.")
+        except (studio.StudioError, ValueError) as e:
+            raise HTTPException(503, str(e)) from e
 
     # 3. NVIDIA_ENABLED check
     if entry.get("requires_nvidia") and not is_nvidia_enabled():
@@ -557,8 +572,13 @@ def languages() -> list[dict]:
 
 
 @app.get("/api/conversations")
-def conversations() -> list[dict]:
-    return db.get_conversations()
+def conversations(summary: bool = False) -> list[dict]:
+    return db.get_conversations(summary=summary)
+
+
+@app.get("/api/conversations/{conversation_id}/messages")
+def conversation_messages(conversation_id: int, limit: int = Query(50, ge=1)) -> dict:
+    return db.get_thread_messages(conversation_id, limit)
 
 
 # --- outbound / setup ---------------------------------------------------
@@ -616,32 +636,46 @@ async def whatsapp_receive(request: Request, tasks: BackgroundTasks) -> dict:
     return {"ok": True}
 
 
+def _verify_bridge_token(token: str | None) -> None:
+    import hmac
+    is_prod = os.getenv("ENV", "").lower() in ("production", "prod")
+    bridge_secret = whatsapp_web.get_bridge_token()
+    if not bridge_secret:
+        if not is_prod and os.getenv("ALLOW_UNSIGNED_WEBHOOKS", "").lower() in ("true", "1", "yes"):
+            return
+        raise HTTPException(401, "BRIDGE_SECRET / WA_BRIDGE_TOKEN is unset (fail closed)")
+    if not token or not hmac.compare_digest(token, bridge_secret):
+        raise HTTPException(401, "bad or missing bridge token")
+
+
 @app.post("/api/whatsapp/web/incoming")
 async def whatsapp_web_incoming(
     request: Request, tasks: BackgroundTasks, x_bridge_token: str | None = Header(default=None)
 ) -> dict:
     """Inbound from the local wa-bridge. Same pipeline as the Meta webhook."""
-    import hmac
-    is_prod = os.getenv("ENV", "").lower() in ("production", "prod")
-    bridge_secret = os.getenv("WA_BRIDGE_TOKEN") or os.getenv("BRIDGE_SECRET") or whatsapp_web.get_bridge_token()
+    _verify_bridge_token(x_bridge_token)
     payload = await request.json()
-    msg_id = payload.get("id")
-    sender = payload.get("from")
-
-    if not bridge_secret:
-        if not is_prod and os.getenv("ALLOW_UNSIGNED_WEBHOOKS", "").lower() in ("true", "1", "yes"):
-            log.info("[whatsapp:trace] backend accepted (unsigned dev flag): msg_id=%s from=%s", msg_id, sender)
-            tasks.add_task(whatsapp.handle, whatsapp_web.parse(payload))
-            return {"ok": True}
-        log.warning("[whatsapp:trace] backend rejected: BRIDGE_SECRET unset (fail closed) msg_id=%s from=%s", msg_id, sender)
-        raise HTTPException(401, "BRIDGE_SECRET / WA_BRIDGE_TOKEN is unset (fail closed)")
-    if not x_bridge_token or not hmac.compare_digest(x_bridge_token, bridge_secret):
-        log.warning("[whatsapp:trace] backend rejected: bad or missing bridge token msg_id=%s from=%s", msg_id, sender)
-        raise HTTPException(401, "bad or missing bridge token")
-
-    log.info("[whatsapp:trace] backend accepted: msg_id=%s from=%s", msg_id, sender)
+    log.info("[whatsapp:trace] backend accepted: msg_id=%s", payload.get("id"))
     tasks.add_task(whatsapp.handle, whatsapp_web.parse(payload))
     return {"ok": True}
+
+
+async def _store_chat_history(threads: list[dict]) -> dict:
+    try:
+        count = await asyncio.to_thread(db.import_whatsapp_history, threads)
+    except (KeyError, TypeError, ValueError) as err:
+        raise HTTPException(422, "Invalid WhatsApp history batch") from err
+    if count:
+        events.broadcast("message_update", {"history": True, "messages": count})
+    return {"threads": len(threads), "messages": count}
+
+
+@app.post("/api/whatsapp/web/history")
+async def whatsapp_web_history(threads: list[dict] = Body(embed=True), x_bridge_token: str | None = Header(default=None)) -> dict:
+    _verify_bridge_token(x_bridge_token)
+    if whatsapp.PROVIDER != "web":
+        raise HTTPException(400, "WhatsApp Web history requires the web provider")
+    return await _store_chat_history(threads)
 
 
 @app.get("/api/whatsapp/status")
@@ -763,6 +797,7 @@ async def whatsapp_link() -> dict:
         "error": state.get("error"),
         "quietMinutes": quiet_minutes,
         "recoveries": state.get("recoveries", 0),
+        "sync": state.get("sync"),
     }
 
 
@@ -837,7 +872,8 @@ def auto_reply_thread(phone: str, enabled: bool = Body(..., embed=True)) -> dict
 
 
 @app.post("/api/whatsapp/sync")
-async def whatsapp_sync(request: Request, chats: int = Body(20, embed=True), messages: int = Body(10, embed=True)) -> dict:
+async def whatsapp_sync(request: Request, chats: int = Body(20, embed=True, gt=0), messages: int = Body(10, embed=True, gt=0),
+                        full: bool = Body(False, embed=True)) -> dict:
     """Pull existing WhatsApp chats into the dashboard.
 
     History only — these are written straight to the database and never run
@@ -849,31 +885,14 @@ async def whatsapp_sync(request: Request, chats: int = Body(20, embed=True), mes
         raise HTTPException(400, "Chat import is only available on the WhatsApp Web provider")
 
     try:
+        if full:
+            return await whatsapp_web.start_sync()
         threads = await whatsapp_web.sync(chats, messages)
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 503:
             raise HTTPException(503, e.response.json().get("error", "Chat import unavailable"))
         raise
-    imported = 0
-    for thread in threads:
-        for m in thread["messages"]:
-            # Differentiate manually sent owner messages from agent replies
-            sender = "owner" if m.get("sender") == "us" else "them"
-            db.add_message(
-                thread["from"],
-                sender,
-                "voice" if m["type"] == "audio" else "text",
-                m["text"] or "🎤 Voice note",
-                name=thread.get("name"),
-                language=brain.detect_language(m["text"] or ""),
-                at=m.get("at"),
-                wa_id=m.get("id"),
-                needs_reply=False,
-                reply_status="imported",
-                imported=1,
-            )
-            imported += 1
-    return {"threads": len(threads), "messages": imported}
+    return await _store_chat_history(threads)
 
 
 @app.post("/api/whatsapp/logout")
@@ -891,7 +910,7 @@ async def whatsapp_send(to: str = Body(...), text: str = Body(...)) -> dict:
         result = await whatsapp.send_text(to, text)
     except RuntimeError as e:
         raise HTTPException(503, str(e))
-    db.add_message(to, "us", "text", text)
+    db.add_message(to, "us", "text", text, wa_id=whatsapp.receipt_id(result))
     events.broadcast("message_update", {"phone": to, "direction": "us"})
     return result
 
@@ -1032,35 +1051,54 @@ def kb_list(agent_id: int | None = None) -> list[dict]:
     return db.list_kb_docs(agent_id)
 
 
+async def _prepare_kb_files(request: Request, files: list[UploadFile]) -> list[db.PreparedDocument]:
+    """Validate and index the whole selection before committing any of it."""
+    client_ip = webcall_gate.get_real_client_ip(request)
+    documents = []
+    total_bytes = 0
+    timeout = upload_security.PARSING_TIMEOUT_SECONDS
+    for file in files:
+        safe_name = upload_security.sanitize_filename(file.filename or "document")
+        await upload_security.quota_manager.acquire(client_ip)
+        try:
+            data = await upload_security.read_bounded(file, min(kb.MAX_BYTES, upload_security.MAX_KB_FILE_BYTES))
+            total_bytes += len(data)
+            upload_security.check_total_storage_cap(total_bytes)
+            chunks = await asyncio.wait_for(asyncio.to_thread(kb.document_chunks, safe_name, data), timeout)
+            try:
+                embeddings = await asyncio.wait_for(asyncio.to_thread(kb.document_embeddings, chunks), timeout)
+            except asyncio.TimeoutError:
+                # Text is already searchable even if the optional embedding model is cold.
+                embeddings = None
+            documents.append(db.PreparedDocument(filename=safe_name, chunks=chunks, embeddings=embeddings))
+        except HTTPException as e:
+            raise HTTPException(e.status_code, f"{safe_name}: {e.detail}") from e
+        except asyncio.TimeoutError:
+            raise HTTPException(408, f"{safe_name}: Document parsing timed out.")
+        except ValueError as e:
+            raise HTTPException(400, f"{safe_name}: {e}") from e
+        finally:
+            await upload_security.quota_manager.release(client_ip)
+    return documents
+
+
 @app.post("/api/kb")
 async def kb_upload(
     request: Request, file: UploadFile = File(...), agent_id: int | None = Form(None)
 ) -> dict:
-    """Upload one reference file the agent will answer from with bounded streaming & magic validation."""
-    client_ip = webcall_gate.get_real_client_ip(request)
-    await upload_security.quota_manager.acquire(client_ip)
+    (document,) = await _prepare_kb_files(request, [file])
     try:
-        safe_name = upload_security.sanitize_filename(file.filename or "document")
-        data = await upload_security.read_bounded(file, upload_security.MAX_KB_FILE_BYTES)
-        upload_security.validate_magic_bytes_document(data, safe_name)
-        upload_security.check_total_storage_cap(len(data))
-
-        try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(kb.add_document, agent_id, safe_name, data),
-                timeout=upload_security.PARSING_TIMEOUT_SECONDS
-            )
-        except asyncio.TimeoutError:
-            raise HTTPException(408, "Document parsing and embedding timed out.")
-        except ValueError as e:
-            raise HTTPException(400, str(e))
-    finally:
-        await upload_security.quota_manager.release(client_ip)
+        record = db.add_kb_document(agent_id, **document, require_agent=agent_id is not None)
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e
+    rag.clear_rag_cache()
+    return record
 
 
 @app.delete("/api/kb/{doc_id}")
 def kb_delete(doc_id: int) -> dict:
     db.delete_kb_doc(doc_id)
+    rag.clear_rag_cache()
     return {"ok": True}
 
 
@@ -1131,31 +1169,46 @@ def agents() -> list[dict]:
     return db.get_agents()
 
 
+class AgentProfile(BaseModel):
+    name: str
+    prompt: str
+    greeting: str
+    language: str = "Hindi"
+    facts: str = ""
+    is_default: bool = False
+
+
 @app.post("/api/agents")
-def agent_create(
-    name: str = Body(...),
-    prompt: str = Body(...),
-    greeting: str = Body(...),
-    language: str = Body("Hindi"),
-    facts: str = Body(""),
-    is_default: bool = Body(False),
-) -> dict:
-    return db.save_agent(None, name=name, prompt=prompt, greeting=greeting,
-                         language=language, facts=facts, is_default=is_default)
+def agent_create(profile: AgentProfile) -> dict:
+    return db.save_agent(None, **profile.model_dump())
 
 
 @app.put("/api/agents/{agent_id}")
-def agent_update(
-    agent_id: int,
-    name: str = Body(...),
-    prompt: str = Body(...),
-    greeting: str = Body(...),
-    language: str = Body("Hindi"),
-    facts: str = Body(""),
-    is_default: bool = Body(False),
+def agent_update(agent_id: int, profile: AgentProfile) -> dict:
+    try:
+        return db.save_agent(agent_id, **profile.model_dump())
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e
+
+
+@app.post("/api/agents/with-documents")
+async def agent_save_with_documents(
+    request: Request, profile: str = Form(...), agent_id: int | None = Form(None),
+    files: list[UploadFile] = File(default=[]), remove_ids: list[int] = Form(default=[]),
 ) -> dict:
-    return db.save_agent(agent_id, name=name, prompt=prompt, greeting=greeting,
-                         language=language, facts=facts, is_default=is_default)
+    try:
+        fields = AgentProfile.model_validate_json(profile)
+    except ValidationError as e:
+        raise HTTPException(422, "Provide a valid agent name, instructions and greeting.") from e
+    if remove_ids and agent_id is None:
+        raise HTTPException(400, "Only saved agents have documents to remove.")
+    documents = await _prepare_kb_files(request, files)
+    try:
+        agent = db.save_agent(agent_id, **fields.model_dump(), documents=documents, remove_document_ids=remove_ids)
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e
+    rag.clear_rag_cache()
+    return agent
 
 
 @app.delete("/api/agents/{agent_id}")
@@ -1164,6 +1217,7 @@ def agent_delete(agent_id: int) -> dict:
         db.delete_agent(agent_id)
     except ValueError as e:
         raise HTTPException(400, str(e))
+    rag.clear_rag_cache()
     return {"ok": True}
 
 
@@ -1811,6 +1865,27 @@ async def webhook(request: Request, x_vapi_secret: str | None = Header(default=N
 
     if kind == "end-of-call-report":
         _save_report(msg)
+        # M6 post-call pipeline: emit telephony.call.ended event to trigger automation rules
+        try:
+            import automation
+            call_obj = msg.get("call") or {}
+            phone_num = _caller(call_obj)
+            analysis = msg.get("analysis") or {}
+            structured = analysis.get("structuredData") or {}
+            asyncio.create_task(automation.emit_event(
+                event_type="telephony.call.ended",
+                payload={
+                    "call_id": call_obj.get("id"),
+                    "caller_phone": phone_num,
+                    "duration_seconds": _duration(msg, call_obj),
+                    "outcome": structured.get("outcome") or "Answered",
+                    "intent": structured.get("intent") or "General enquiry",
+                    "transcript_summary": analysis.get("summary") or msg.get("transcript") or ""
+                },
+                idempotency_key=f"vapi_eoc_{call_obj.get('id')}"
+            ))
+        except Exception as e:
+            log.warning(f"Failed to emit post-call automation event: {e}")
         return {"ok": True}
 
     if kind == "tool-calls":

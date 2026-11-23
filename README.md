@@ -344,6 +344,8 @@ Two switches control it:
 Each conversation also has its own toggle, for taking one chat over by hand.
 
 ### Voice Studio
+
+Open **Voice Studio → Production workspace** for the integrated VoiceStudio editor. VoiceFlow can also use its voice profiles and transcription engine for web calls and WhatsApp. The feature list covers each workspace, its model requirements and local or Docker setup. [VoiceStudio integration](docs/voicestudio-integration.md)
 Pick the voice for every call and voice note. 55 voices, filtered to Hindi,
 Tamil, Telugu and English. Preview auditions a voice without switching to it.
 

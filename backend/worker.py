@@ -105,8 +105,8 @@ async def _process_job(job: dict) -> None:
                 db.complete_job(job["id"], "skipped_not_allowed", dec.reason)
                 return
 
-            await whatsapp.send_text(payload["phone"], payload["text"])
-            db.add_message(payload["phone"], "us", "text", payload["text"])
+            receipt = await whatsapp.send_text(payload["phone"], payload["text"])
+            db.add_message(payload["phone"], "us", "text", payload["text"], wa_id=whatsapp.receipt_id(receipt))
 
         elif job_type == "reminder":
             import push
