@@ -19,6 +19,7 @@ import re
 import httpx
 
 import db
+import studio
 
 log = logging.getLogger("voiceflow.voice")
 
@@ -183,6 +184,9 @@ LIBRARY_LANGUAGES = os.getenv("VOICE_LIBRARY_LANGUAGES", "hi,ta,te,en").split(",
 
 def tts_status() -> dict:
     """Structured TTS status for startup self-check and /health."""
+    if PROVIDER == studio.TTS:
+        return {"provider": PROVIDER, "status": "configured", "voice": voice_id(),
+                "detail": "VoiceStudio speech engine. Connection status is available in Voice Studio."}
     if PROVIDER == EDGE_MODEL:
         vid = voice_id()
         return {"provider": "edge", "status": "ok", "voice": vid, "detail": f"Edge TTS (voice: {vid})"}
@@ -195,11 +199,13 @@ def tts_status() -> dict:
 
 def configured() -> bool:
     # Edge needs nothing at all; Cartesia needs its key.
-    return True if PROVIDER == EDGE_MODEL else bool(API_KEY)
+    return True if PROVIDER in (EDGE_MODEL, studio.TTS) else bool(API_KEY)
 
 
 def voice_id() -> str:
     """The chosen voice, or a sensible default so the agent is never mute."""
+    if PROVIDER == studio.TTS:
+        return db.get_setting("studio_voice_id") or "default"
     chosen = db.get_setting(VOICE_ID_KEY) or os.getenv("VOICE_ID", "")
     if chosen:
         return chosen
@@ -207,6 +213,10 @@ def voice_id() -> str:
 
 
 def profile() -> dict:
+    if PROVIDER == studio.TTS:
+        return {"voiceId": voice_id(), "name": db.get_setting("studio_voice_name") or "Engine default",
+                "source": "studio", "ready": True, "cloned": False, "configured": True,
+                "provider": PROVIDER, "canClone": True, "cloneMissing": None, "gender": gender(), **tuning()}
     source = db.get_setting(VOICE_SOURCE_KEY)
     vid = voice_id()
     return {
@@ -247,7 +257,7 @@ def gender(vid: str | None = None) -> str:
     if forced in ("female", "male"):
         return forced
     vid = vid or voice_id()
-    if vid == voice_id():
+    if PROVIDER != studio.TTS and vid == voice_id():
         stored = db.get_setting(VOICE_GENDER_KEY)
         if stored in ("female", "male"):
             return stored
@@ -259,6 +269,10 @@ def gender(vid: str | None = None) -> str:
 
 
 def select(voice_id: str, name: str) -> None:
+    if PROVIDER == studio.TTS:
+        db.set_setting("studio_voice_id", voice_id)
+        db.set_setting("studio_voice_name", name)
+        return
     db.set_setting(VOICE_ID_KEY, voice_id)
     db.set_setting(VOICE_NAME_KEY, name)
     db.set_setting(VOICE_SOURCE_KEY, "library")
@@ -280,6 +294,8 @@ _library_cache: list[dict] = []
 async def library(refresh: bool = False) -> list[dict]:
     """Voices to choose from, Indian languages only."""
     global _library_cache
+    if PROVIDER == studio.TTS:
+        return await studio.voices()
     if _library_cache and not refresh:
         return _library_cache
     _library_cache = await (_edge_library() if PROVIDER == EDGE_MODEL else _cartesia_library())
@@ -568,7 +584,9 @@ async def synthesize(text: str, language: str | None = None,
     log.info("TTS SPEECH: text=%r vid=%s prosody=%s (emotion=%s)", text[:60], vid, effective_prosody, emotion)
 
     try:
-        if vid.startswith(CLONE_PREFIX):
+        if PROVIDER == studio.TTS:
+            audio = await studio.speak(text, vid, locale)
+        elif vid.startswith(CLONE_PREFIX):
             log.info("Reply voice requested: clone %s (locale: %s)", vid, locale)
             audio = await _clone_speak(text, vid, locale, prosody=effective_prosody)
         elif PROVIDER == "magpie" or vid.startswith("Magpie"):
@@ -808,6 +826,8 @@ async def _magpie_speak(text: str, vid: str = "", locale: str = "hi-IN") -> byte
 async def clone(name: str, samples: list[tuple[str, bytes, str]],
                 language: str | None = None, gender_: str = "female") -> str:
     """Clone the owner's voice from recorded samples."""
+    if PROVIDER == studio.TTS:
+        raise ValueError("Create a voice profile in the production workspace, then choose it as the agent voice.")
     if not samples:
         raise RuntimeError("No audio sample provided")
 
@@ -845,6 +865,8 @@ async def clone(name: str, samples: list[tuple[str, bytes, str]],
 
 async def delete_clone() -> None:
     """Forget the clone locally, and best-effort remove it upstream."""
+    if PROVIDER == studio.TTS:
+        raise ValueError("Manage VoiceStudio voice profiles in the production workspace.")
     vid = db.get_setting(VOICE_ID_KEY)
     source = db.get_setting(VOICE_SOURCE_KEY)
     for key in (VOICE_ID_KEY, VOICE_NAME_KEY, VOICE_SOURCE_KEY, VOICE_GENDER_KEY):

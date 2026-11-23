@@ -126,6 +126,13 @@ try {
 
 $windowStyle = if ($Hidden) { 'Hidden' } else { 'Normal' }
 
+# A separately installed VoiceStudio supervises its own runtime and model cache.
+$studioExe = $env:VOICESTUDIO_DESKTOP_EXE
+if (-not $studioExe) { $studioExe = Join-Path $env:LOCALAPPDATA 'Programs\VoiceStudio\VoiceStudio.exe' }
+if ((Test-Path -LiteralPath $studioExe -PathType Leaf) -and -not (Get-Process -Name VoiceStudio -ErrorAction SilentlyContinue)) {
+    Start-Process -FilePath $studioExe -ArgumentList '--voicestudio-background' -WindowStyle Hidden
+}
+
 # ==============================================================================
 # TERMINAL 1: Backend (FastAPI, Uvicorn, Brain Routing, RAG, WebCall WebSocket)
 # ==============================================================================

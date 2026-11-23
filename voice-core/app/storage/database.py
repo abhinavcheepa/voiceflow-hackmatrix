@@ -1,0 +1,62 @@
+import os
+from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+from sqlalchemy.orm import DeclarativeBase
+from app.config import settings
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+from sqlalchemy.pool import NullPool
+
+engine = create_async_engine(
+    settings.DATABASE_URL,
+    echo=False,
+    future=True,
+    poolclass=NullPool if settings.is_test else None,
+)
+
+async_session = async_sessionmaker(
+    engine,
+    class_=AsyncSession,
+    expire_on_commit=False,
+)
+
+
+async def get_db():
+    async with async_session() as session:
+        yield session
+
+
+async def init_db():
+    if not settings.is_test:
+        raise RuntimeError("init_db with create_all is strictly forbidden outside APP_ENV=test. Run 'alembic upgrade head' instead.")
+    import app.storage.models  # noqa: F401
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    from app.storage.models import StockVoiceMapping
+    from sqlalchemy import select
+    async with async_session() as session:
+        q = select(StockVoiceMapping).where(StockVoiceMapping.voice_id == "sarvam_default")
+        res = await session.execute(q)
+        if not res.scalars().first():
+            m1 = StockVoiceMapping(
+                id="sm_sarvam_default_sarvam",
+                voice_id="sarvam_default",
+                provider_name="sarvam",
+                provider_voice_id="meera",
+                is_active=True
+            )
+            m2 = StockVoiceMapping(
+                id="sm_sarvam_default_eleven",
+                voice_id="sarvam_default",
+                provider_name="elevenlabs",
+                provider_voice_id="21m00Tcm4TlvDq8ikWAM",
+                is_active=True
+            )
+            session.add(m1)
+            session.add(m2)
+            await session.commit()
+

@@ -889,10 +889,10 @@ def _whatsapp_ready() -> str | None:
 async def _deliver(phone: str, text: str, ctx: dict, name: str | None = None) -> None:
     import whatsapp
 
-    await whatsapp.send_text(phone, text)
+    receipt = await whatsapp.send_text(phone, text)
     # Storing the message with the owner's name for this person also saves the
     # contact, so next time "Lavish bhai ko bhejo" works without the number.
-    db.add_message(phone, "us", "text", text, name=name or None)
+    db.add_message(phone, "us", "text", text, name=name or None, wa_id=whatsapp.receipt_id(receipt))
     # The call loop checks this before letting the agent say "bhej diya".
     ctx["_delivered_turn"] = ctx.get("_turn", 0)
 

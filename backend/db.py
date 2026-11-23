@@ -7,10 +7,19 @@ Swap the DSN for Postgres when there's a reason to; nothing here needs it yet.
 import logging
 import os
 import sqlite3
-
-log = logging.getLogger("voiceflow.db")
+from collections.abc import Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from typing import TypedDict
+
+log = logging.getLogger("voiceflow.db")
+
+
+class PreparedDocument(TypedDict):
+    filename: str
+    chunks: list[str]
+    embeddings: list[bytes] | None
+
 
 _raw_db_path = os.getenv("DB_PATH") or os.getenv("DATABASE_PATH") or "voiceflow.db"
 if not os.path.isabs(_raw_db_path):
@@ -505,6 +514,13 @@ def _migrate(conn) -> None:
 
     if current_version < 5:
         existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
+        # The earliest inbox tables predate voice duration and delivery flags.
+        for column, definition in (("seconds", "INTEGER"), ("read", "INTEGER NOT NULL DEFAULT 0"),
+                                   ("failed", "INTEGER NOT NULL DEFAULT 0")):
+            if column not in existing_cols:
+                conn.execute(f"ALTER TABLE messages ADD COLUMN {column} {definition}")
+        if "language" not in {r[1] for r in conn.execute("PRAGMA table_info(conversations)")}:
+            conn.execute("ALTER TABLE conversations ADD COLUMN language TEXT NOT NULL DEFAULT 'Hindi'")
         if "imported" not in existing_cols:
             conn.execute("ALTER TABLE messages ADD COLUMN imported INTEGER NOT NULL DEFAULT 0")
 
@@ -687,17 +703,49 @@ def past_calls_for(caller_key: str, limit: int = 3) -> list[dict]:
             for r in rows]
 
 
-def get_conversations() -> list[dict]:
+def _dashboard_message(m) -> dict:
+    return {
+        "id": m["id"], "from": m["sender"], "type": m["kind"], "text": m["body"],
+        "seconds": m["seconds"], "failed": bool(m["failed"]),
+        "replyStatus": m["reply_status"] or ("failed" if m["failed"] else ("sent" if m["sender"] == "us" else None)),
+        "time": _clock(m["created_at"]), "isoTime": m["created_at"],
+    }
+
+
+def get_thread_messages(conversation_id: int, limit: int) -> dict:
     with connect() as conn:
-        convs = conn.execute("SELECT * FROM conversations ORDER BY updated_at DESC").fetchall()
+        rows = conn.execute(
+            "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+            (conversation_id, limit + 1),
+        ).fetchall()
+    return {"messages": [_dashboard_message(m) for m in reversed(rows[:limit])], "hasOlder": len(rows) > limit}
+
+
+def get_conversations(summary: bool = False) -> list[dict]:
+    allowlist = get_allowlist()
+    with connect() as conn:
+        convs = conn.execute("SELECT * FROM conversations ORDER BY updated_at DESC, id DESC").fetchall()
         out = []
         for c in convs:
-            msgs = conn.execute(
-                "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at", (c["id"],)
-            ).fetchall()
-            unread = sum(1 for m in msgs if m["sender"] == "them" and not m["read"])
-            last = msgs[-1] if msgs else None
-            in_al = is_in_allowlist(c["phone"])
+            cid = (c["id"],)
+            if summary:
+                last = conn.execute(
+                    "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC, id DESC LIMIT 1", cid
+                ).fetchone()
+                last_inbound = conn.execute(
+                    "SELECT created_at FROM messages WHERE conversation_id = ? AND sender = 'them' ORDER BY created_at DESC, id DESC LIMIT 1", cid
+                ).fetchone()
+                unread = conn.execute(
+                    "SELECT COUNT(*) FROM messages WHERE conversation_id = ? AND sender = 'them' AND read = 0", cid
+                ).fetchone()[0]
+            else:
+                msgs = conn.execute(
+                    "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at, id", cid
+                ).fetchall()
+                unread = sum(1 for m in msgs if m["sender"] == "them" and not m["read"])
+                last = msgs[-1] if msgs else None
+                last_inbound = next((m for m in reversed(msgs) if m["sender"] == "them"), None)
+            in_al = "@" not in c["phone"] and is_in_allowlist(c["phone"], allowlist)
             is_opted = is_opted_out(c["phone"], conn=conn)
             raw_phone = (c["phone"] or "").lower()
             is_grp = ("@g.us" in raw_phone or "-g.us" in raw_phone or "@broadcast" in raw_phone or raw_phone == "status@broadcast")
@@ -714,8 +762,6 @@ def get_conversations() -> list[dict]:
             raw_name = (c["name"] or "").strip()
             display_name = raw_name if (raw_name and raw_name != c["phone"]) else f"Unknown ({c['phone']})"
 
-            inbound_msgs = [m for m in msgs if m["sender"] == "them"]
-            last_inbound = inbound_msgs[-1] if inbound_msgs else None
             last_inbound_time = _clock(last_inbound["created_at"]) if last_inbound else None
             last_inbound_iso = last_inbound["created_at"] if last_inbound else None
 
@@ -736,20 +782,7 @@ def get_conversations() -> list[dict]:
                     "time": _ago(c["updated_at"], short=True),
                     "lastInboundTime": last_inbound_time,
                     "lastInboundIso": last_inbound_iso,
-                    "messages": [
-                        {
-                            "id": m["id"],
-                            "from": m["sender"],
-                            "type": m["kind"],
-                            "text": m["body"],
-                            "seconds": m["seconds"],
-                            "failed": bool(m["failed"]),
-                            "replyStatus": m["reply_status"] if ("reply_status" in m.keys() and m["reply_status"]) else ("failed" if m["failed"] else ("sent" if m["sender"] == "us" else None)),
-                            "time": _clock(m["created_at"]),
-                            "isoTime": m["created_at"],
-                        }
-                        for m in msgs
-                    ],
+                    **({} if summary else {"messages": [_dashboard_message(m) for m in msgs]}),
                 }
             )
     return out
@@ -848,9 +881,78 @@ def get_history(phone: str, limit: int = 12) -> list[dict]:
             (phone, limit),
         ).fetchall()
     return [
-        {"role": "assistant" if r["sender"] == "us" else "user", "content": r["body"]}
+        {"role": "assistant" if r["sender"] in ("us", "owner") else "user", "content": r["body"]}
         for r in reversed(rows)
     ]
+
+
+def _upsert_conversation(conn, phone, name, language, at, auto_reply):
+    stored_name = (name or "").strip() or phone
+    return conn.execute(
+        """INSERT INTO conversations (name, phone, language, updated_at, auto_reply) VALUES (?,?,?,?,?)
+           ON CONFLICT(phone) DO UPDATE SET
+               updated_at = MAX(conversations.updated_at, excluded.updated_at),
+               name = CASE WHEN excluded.name != excluded.phone THEN excluded.name ELSE conversations.name END
+           RETURNING id""",
+        (stored_name, phone, language, at, int(auto_reply)),
+    ).fetchone()[0]
+
+
+def import_whatsapp_history(threads: list[dict]) -> int:
+    """Commit bridge history in batches. Only a live delivery may claim a reply."""
+    import brain
+    import hashlib
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=get_retention_days())
+    inserted = 0
+    with connect() as conn:
+        for thread in threads:
+            phone = normalize_phone(thread["from"])
+            messages = thread["messages"]
+            if not phone or not messages or "@broadcast" in thread["from"] or "@newsletter" in thread["from"]:
+                continue
+            direct = "@" not in phone
+            allowed_number = direct and is_in_allowlist(phone) and not is_opted_out(phone, conn=conn)
+            name = thread.get("name")
+            rows = []
+            for m in messages:
+                when = _parse(m["at"]).astimezone(timezone.utc)
+                sender = "owner" if m["sender"] in ("us", "owner") else "them"
+                kind = "voice" if m["type"] == "audio" else "text"
+                body = m["text"] or ("Voice note" if kind == "voice" else "")
+                # Older bridge versions omitted the ID for some LID messages.
+                wa_id = m.get("id") or "history-" + hashlib.sha256(
+                    repr((phone, sender, when.isoformat(), kind, body)).encode()
+                ).hexdigest()
+                if not allowed_number and when < cutoff:
+                    body = "[Purged: Retention policy]"
+                rows.append({"sender": sender, "kind": kind, "body": body, "wa_id": wa_id,
+                             "at": when.isoformat(), "status": "imported" if allowed_number else "skipped_not_allowed"})
+            latest = max(rows, key=lambda row: row["at"])
+            conv_id = _upsert_conversation(conn, phone, name, brain.detect_language(latest["body"]),
+                                           latest["at"], allowed_number)
+            for row in rows:
+                row["conv"] = conv_id
+            # Older app sends lacked receipts. Attach an ID only for a single
+            # successful matching message in the same WhatsApp timestamp second.
+            if conn.execute("SELECT 1 FROM messages WHERE conversation_id=? AND wa_id IS NULL LIMIT 1",
+                            (conv_id,)).fetchone():
+                conn.executemany(
+                    """UPDATE messages SET wa_id = :wa_id
+                       WHERE id = (SELECT MIN(id) FROM messages WHERE conversation_id = :conv AND wa_id IS NULL
+                           AND failed = 0 AND kind = :kind AND body = :body AND body != '[Purged: Retention policy]'
+                           AND (sender = :sender OR (sender = 'us' AND :sender = 'owner'))
+                           AND strftime('%s', created_at) = strftime('%s', :at) HAVING COUNT(*) = 1)
+                       AND NOT EXISTS (SELECT 1 FROM messages WHERE wa_id = :wa_id)""", rows,
+                )
+            count = conn.executemany(
+                """INSERT INTO messages (conversation_id, sender, kind, body, wa_id, created_at, reply_status, imported, read)
+                   VALUES (:conv,:sender,:kind,:body,:wa_id,:at,:status,1,1) ON CONFLICT(wa_id) DO NOTHING""", rows,
+            ).rowcount
+            if count and direct:
+                _touch_contact(conn, phone, name, latest["at"])
+            inserted += count
+    return inserted
 
 
 def add_message(phone: str, sender: str, kind: str, body: str, seconds: int | None = None,
@@ -866,32 +968,27 @@ def add_message(phone: str, sender: str, kind: str, body: str, seconds: int | No
     of duplicating the thread.
     """
     phone = normalize_phone(phone)
-    now = at or datetime.now(timezone.utc).isoformat()
+    now = (_parse(at).astimezone(timezone.utc) if at else datetime.now(timezone.utc)).isoformat()
     with connect() as conn:
         # Default auto_reply is 1 ONLY if the number is already on the allowlist
         initial_ar = 1 if (is_in_allowlist(phone) and not is_opted_out(phone, conn=conn)) else 0
-        stored_name = name.strip() if (name and name.strip()) else phone
-        conn.execute(
-            """INSERT INTO conversations (name, phone, language, updated_at, auto_reply) VALUES (?,?,?,?,?)
-               ON CONFLICT(phone) DO UPDATE SET
-                   updated_at = MAX(conversations.updated_at, excluded.updated_at),
-                   name = CASE 
-                       WHEN excluded.name IS NOT NULL AND excluded.name != excluded.phone AND excluded.name != '' THEN excluded.name
-                       ELSE conversations.name
-                   END""",
-            (stored_name, phone, language, now, initial_ar),
-        )
-        conv_id = conn.execute("SELECT id FROM conversations WHERE phone = ?", (phone,)).fetchone()[0]
-        cur = conn.execute(
+        conv_id = _upsert_conversation(conn, phone, name, language, now, initial_ar)
+        row = conn.execute(
             """INSERT OR IGNORE INTO messages
                    (conversation_id, sender, kind, body, seconds, failed, needs_reply,
                     wa_id, reply_status, imported, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(wa_id) DO UPDATE SET
+                   conversation_id = excluded.conversation_id, sender = excluded.sender, kind = excluded.kind,
+                   body = excluded.body, seconds = excluded.seconds, needs_reply = excluded.needs_reply,
+                   reply_status = excluded.reply_status, imported = 0, read = 0
+               WHERE messages.imported = 1 AND excluded.imported = 0
+               RETURNING id""",
             (conv_id, sender, kind, body, seconds, int(failed), int(needs_reply), wa_id, reply_status, int(imported), now),
-        )
-        message_id = cur.lastrowid if cur.rowcount else None
-    touch_contact(phone, name)
-    return message_id
+        ).fetchone()
+        if row and "@" not in phone:
+            _touch_contact(conn, phone, name, now)
+    return row[0] if row else None
 
 
 def mark_message_skipped_not_allowed(message_id: int) -> None:
@@ -963,7 +1060,7 @@ def get_allowlist() -> list[str]:
     return res
 
 
-def is_in_allowlist(phone: str) -> bool:
+def is_in_allowlist(phone: str, allowlist: list[str] | None = None) -> bool:
     """Check whether phone is on allowlist or matches owner exemption."""
     norm = normalize_phone(phone)
     if not norm:
@@ -972,7 +1069,7 @@ def is_in_allowlist(phone: str) -> bool:
     if owner and (norm == owner or (len(owner) >= 10 and norm[-10:] == owner[-10:])):
         return True
     mode = os.getenv("AUTO_REPLY_MODE", "allowlist").strip().lower()
-    allow = get_allowlist()
+    allow = get_allowlist() if allowlist is None else allowlist
     if mode == "all":
         if not allow:
             return True
@@ -1296,14 +1393,18 @@ def get_agent(agent_id: int | None = None) -> dict | None:
     return _row_to_agent(r) if r else None
 
 
-def save_agent(agent_id: int | None, **fields) -> dict:
+def save_agent(agent_id: int | None, *, documents: Sequence[PreparedDocument] = (),
+               remove_document_ids: Sequence[int] = (), **fields) -> dict:
+    """Commit the profile and changes to its own reference documents together."""
     with connect() as conn:
         if fields.pop("is_default", False):
             conn.execute("UPDATE agents SET is_default = 0")
             fields["is_default"] = 1
-        if agent_id:
+        if agent_id is not None:
             sets = ",".join(f"{k}=?" for k in fields)
-            conn.execute(f"UPDATE agents SET {sets} WHERE id = ?", [*fields.values(), agent_id])
+            updated = conn.execute(f"UPDATE agents SET {sets} WHERE id = ?", [*fields.values(), agent_id])
+            if not updated.rowcount:
+                raise LookupError("Agent not found")
         else:
             fields["created_at"] = datetime.now(timezone.utc).isoformat()
             cols = ",".join(fields)
@@ -1312,7 +1413,14 @@ def save_agent(agent_id: int | None, **fields) -> dict:
                 list(fields.values()),
             )
             agent_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-    return get_agent(agent_id)
+        conn.executemany(
+            "DELETE FROM kb_docs WHERE id = ? AND agent_id = ?",
+            [(doc_id, agent_id) for doc_id in remove_document_ids],
+        )
+        for document in documents:
+            _insert_kb_document(conn, agent_id, **document)
+        row = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
+        return _row_to_agent(row)
 
 
 def delete_agent(agent_id: int) -> None:
@@ -1326,6 +1434,7 @@ def delete_agent(agent_id: int) -> None:
         conn.execute("DELETE FROM eval_cases WHERE agent_id = ?", (agent_id,))
         conn.execute("UPDATE calls SET agent_id = NULL WHERE agent_id = ?", (agent_id,))
         conn.execute("UPDATE conversations SET agent_id = NULL WHERE agent_id = ?", (agent_id,))
+        conn.execute("DELETE FROM kb_docs WHERE agent_id = ?", (agent_id,))
         conn.execute("DELETE FROM agents WHERE id = ?", (agent_id,))
         if not conn.execute("SELECT 1 FROM agents WHERE is_default = 1").fetchone():
             conn.execute("UPDATE agents SET is_default = 1 WHERE id = (SELECT MIN(id) FROM agents)")
@@ -1344,13 +1453,17 @@ def touch_contact(phone: str, name: str | None = None) -> None:
     phone = normalize_phone(phone)
     now = datetime.now(timezone.utc).isoformat()
     with connect() as conn:
-        conn.execute(
-            """INSERT INTO contacts (name, phone, created_at, last_seen_at) VALUES (?,?,?,?)
-               ON CONFLICT(phone) DO UPDATE SET
-                   last_seen_at = excluded.last_seen_at,
-                   name = COALESCE(NULLIF(excluded.name,''), contacts.name)""",
-            (name, phone, now, now),
-        )
+        _touch_contact(conn, phone, name, now)
+
+
+def _touch_contact(conn, phone, name, at):
+    conn.execute(
+        """INSERT INTO contacts (name, phone, created_at, last_seen_at) VALUES (?,?,?,?)
+           ON CONFLICT(phone) DO UPDATE SET
+               last_seen_at = MAX(contacts.last_seen_at, excluded.last_seen_at),
+               name = COALESCE(NULLIF(excluded.name,''), contacts.name)""",
+        (name, phone, at, at),
+    )
 
 
 def find_candidate_contacts(tokens: list[str]) -> list[dict]:
@@ -1616,30 +1729,36 @@ def _preview(msg) -> str:
     if msg is None:
         return ""
     if msg["kind"] == "voice":
-        return f"🎤 Voice note · 0:{msg['seconds']:02d}"
+        return f"🎤 Voice note · 0:{msg['seconds']:02d}" if msg["seconds"] is not None else "🎤 Voice note"
     return msg["body"]
 
 
 
 # --- knowledge base -----------------------------------------------------
 
-def add_kb_document(agent_id: int | None, filename: str, chunks: list[str],
-                    embeddings: list[bytes] | None = None) -> dict:
-    """Store one uploaded reference file, its text chunks, and (optionally) each
-    chunk's embedding vector for semantic search. `embeddings` aligns 1:1 with
-    `chunks`; pass None to store text only (BM25-only)."""
+def _insert_kb_document(conn, agent_id: int | None, filename: str, chunks: list[str],
+                        embeddings: list[bytes] | None) -> dict:
     embs = embeddings if embeddings is not None else [None] * len(chunks)
-    with connect() as conn:
-        cur = conn.execute(
-            "INSERT INTO kb_docs (agent_id, filename, chunks, created_at) VALUES (?,?,?,?)",
-            (agent_id, filename, len(chunks), datetime.now(timezone.utc).isoformat()),
-        )
-        doc_id = cur.lastrowid
-        conn.executemany(
-            "INSERT INTO kb_chunks (doc_id, agent_id, text, embedding) VALUES (?,?,?,?)",
-            [(doc_id, agent_id, c, e) for c, e in zip(chunks, embs)],
-        )
+    cur = conn.execute(
+        "INSERT INTO kb_docs (agent_id, filename, chunks, created_at) VALUES (?,?,?,?)",
+        (agent_id, filename, len(chunks), datetime.now(timezone.utc).isoformat()),
+    )
+    doc_id = cur.lastrowid
+    conn.executemany(
+        "INSERT INTO kb_chunks (doc_id, agent_id, text, embedding) VALUES (?,?,?,?)",
+        ((doc_id, agent_id, c, e) for c, e in zip(chunks, embs, strict=True)),
+    )
     return {"id": doc_id, "filename": filename, "chunks": len(chunks), "agentId": agent_id}
+
+
+def add_kb_document(agent_id: int | None, filename: str, chunks: list[str],
+                    embeddings: list[bytes] | None = None, *, require_agent: bool = False) -> dict:
+    """Store a reference file and its search index in one transaction."""
+    with connect() as conn:
+        record = _insert_kb_document(conn, agent_id, filename, chunks, embeddings)
+        if require_agent and not conn.execute("SELECT 1 FROM agents WHERE id = ?", (agent_id,)).fetchone():
+            raise LookupError("Agent not found")
+        return record
 
 
 def list_kb_docs(agent_id: int | None = None) -> list[dict]:

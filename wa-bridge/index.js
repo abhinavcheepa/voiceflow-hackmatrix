@@ -24,6 +24,7 @@ import qrcodeTerminal from "qrcode-terminal";
 import pkg from "whatsapp-web.js";
 
 import { cleanStaleLocks, safeCompare, resolveToken, runReadinessWatchdog } from "./lock_utils.js";
+import { chatPhone, createHistorySync, historyMessage, isChatAddress, listChats, threadAddress } from "./chat_history.js";
 
 const { Client, LocalAuth, MessageMedia } = pkg;
 
@@ -131,7 +132,7 @@ if (chromePath) console.log(`Using browser: ${chromePath}`);
 cleanStaleLocks(SESSION_DIR, log);
 
 const client = new Client({
-  authStrategy: new LocalAuth({ dataPath: "./.session" }),
+  authStrategy: new LocalAuth({ dataPath: SESSION_DIR }),
   puppeteer: {
     headless: "new",
     executablePath: chromePath, // undefined = fall back to Puppeteer's own copy
@@ -145,9 +146,33 @@ const client = new Client({
       "--no-zygote",
     ],
   },
-  qrMaxRetries: 10,
+  qrMaxRetries: 0, // Keep refreshing the pairing code while waiting for the phone.
   authTimeoutMs: 120_000,
 });
+
+async function saveHistory(thread) {
+  try {
+    const r = await fetch(`${getBackendUrl()}/api/whatsapp/web/history`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Bridge-Token": TOKEN },
+      body: JSON.stringify({ threads: [thread] }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!r.ok) throw new Error(`History delivery returned HTTP ${r.status}`);
+    return await r.json();
+  } catch (err) {
+    err.deliveryFailed = true;
+    throw err;
+  }
+}
+
+const history = createHistorySync({
+  list: () => listChats(client), addressOf: chat => threadAddress(client, chat),
+  save: saveHistory, log,
+});
+let linkedAt = 0;
+let currentQr = null;
+setInterval(() => history.run(), 15_000).unref();
 
 // Watchdog: recover if bridge remains unready after deadline
 const watchdog = runReadinessWatchdog({
@@ -167,29 +192,50 @@ client.on("loading_screen", (percent, message) => {
 });
 
 client.on("qr", async (qr) => {
+  if (state.status === "qr" && qr === currentQr) return;
+  currentQr = qr;
+  linkedAt = 0;
+  if (state.status !== "qr") history.setConnected(false);
   state.status = "qr";
-  state.qr = await qrcode.toDataURL(qr);
+  state.me = null;
+  const image = await qrcode.toDataURL(qr);
+  if (state.status !== "qr" || qr !== currentQr) return;
+  state.qr = image;
   console.log("\nScan this with WhatsApp → Settings → Linked devices:\n");
   qrcodeTerminal.generate(qr, { small: true });
   console.log(`\nOr open http://localhost:${PORT}/qr in a browser.\n`);
 });
 
 client.on("ready", () => {
+  if (state.status === "connected" && state.me === client.info?.wid?.user && linkedAt) return;
+  if (!client.info?.wid?.user) return;
+  linkedAt = Math.floor(Date.now() / 1000);
+  currentQr = null;
   state.status = "connected";
   state.qr = null;
   state.me = client.info?.wid?.user ?? null;
   state.lastEventAt = Date.now();
   state.error = null;
+  state.recoveries = 0;
   log(`Connected as ${state.me}`);
+  history.setConnected(true);
 });
 
 client.on("auth_failure", (m) => {
+  linkedAt = 0;
+  history.setConnected(false);
+  state.me = null;
+  state.qr = null;
   state.status = "auth_failure";
   state.error = m;
   console.error("Auth failed:", m);
 });
 
 client.on("disconnected", (reason) => {
+  linkedAt = 0;
+  history.setConnected(false);
+  state.me = null;
+  state.qr = null;
   state.status = "disconnected";
   state.error = reason;
   log("Disconnected:", reason);
@@ -315,6 +361,7 @@ async function recover(why) {
   }
 
   recovering = true;
+  history.setConnected(false);
   state.recoveries += 1;
   state.me = null; // stale until `ready` fires again — the degraded check reads this
   initStartedAt = Date.now();
@@ -430,7 +477,8 @@ async function heartbeat() {
     // WhatsApp ships a new web build (the "getChats failed: r: r" in this log).
     // Calling that "connected" is how the bridge sat green for hours while
     // nothing arrived and nothing could be answered.
-    if (!state.me && Date.now() - initStartedAt > READY_GRACE_MS) {
+    if (!state.me) {
+      if (Date.now() - initStartedAt <= READY_GRACE_MS) return;
       if (state.status !== "degraded") {
         state.status = "degraded";
         state.error =
@@ -471,33 +519,9 @@ setInterval(() => {
 process.on("unhandledRejection", (e) => log("Unhandled rejection:", e?.message ?? e));
 process.on("uncaughtException", (e) => log("Uncaught exception:", e?.message ?? e));
 
-// Ids already forwarded. Two events can describe the same message, and a
-// customer must never get two replies. Bounded so a long-running bridge does
-// not grow this forever.
+// The library emits both message and message_create for an incoming message.
 const seen = new Set();
-
-/**
- * Dedupe key for a message.
- *
- * `msg.id._serialized` is undefined for @lid senders on this whatsapp-web.js
- * version, so it cannot be trusted on its own — an earlier version of this
- * function treated a missing id as "already seen" and silently dropped every
- * real message. Fall back to sender+timestamp+body, which is stable across
- * both the `message` and `message_create` events for the same message.
- */
-function dedupeKey(msg) {
-  return (
-    msg.id?._serialized ||
-    `${msg.from}|${msg.timestamp}|${(msg.body || "").slice(0, 60)}`
-  );
-}
-
-function firstTime(key) {
-  if (seen.has(key)) return false;
-  seen.add(key);
-  if (seen.size > 500) seen.delete(seen.values().next().value);
-  return true;
-}
+const inFlight = new Set();
 
 async function onIncoming(msg, source) {
   // Log before filtering: when "the agent isn't replying", the first thing you
@@ -507,50 +531,34 @@ async function onIncoming(msg, source) {
     `[whatsapp:trace] bridge received: from=${msg.from} type=${msg.type} fromMe=${msg.fromMe} status=${msg.isStatus} (event=${source})`
   );
 
-  // Ignore groups, status broadcasts and our own messages — this agent answers
-  // one-to-one customer chats only.
-  if (msg.fromMe || msg.isStatus || msg.from?.endsWith("@g.us")) {
-    log(`[msg:${source}] skipped (own message, status, or group)`);
-    return;
+  const address = msg.fromMe ? msg.to : msg.from;
+  if (msg.isStatus || !isChatAddress(address)) return;
+  const row = historyMessage(msg);
+  if (!row || seen.has(row.id) || inFlight.has(row.id)) return;
+  inFlight.add(row.id);
+  try {
+    const group = address.endsWith("@g.us");
+    const contact = group ? null : await client.getContactById(address).catch(() => null);
+    const from = await chatPhone(client, address, contact);
+    const name = group ? (await msg.getChat().catch(() => null))?.name : contact?.name || contact?.pushname;
+    const historical = !linkedAt || msg.timestamp < linkedAt;
+    if (msg.fromMe || group || historical || (!msg.body && row.type !== "audio")) {
+      await saveHistory({ from, name, messages: [row] });
+    } else {
+      const media = row.type === "audio" && msg.hasMedia ? await msg.downloadMedia().catch(() => null) : null;
+      if (row.type === "audio" && !media?.data) {
+        await saveHistory({ from, name, messages: [row] });
+      } else {
+        await forward({ id: row.id, from, name, type: row.type, text: row.text, at: row.at, audio_base64: media?.data });
+      }
+    }
+    seen.add(row.id);
+    if (seen.size > 1000) seen.delete(seen.values().next().value);
+  } catch (err) {
+    log(`[msg:${source}] delivery failed; history sync will retry:`, err.message);
+  } finally {
+    inFlight.delete(row.id);
   }
-  if (!firstTime(dedupeKey(msg))) {
-    log(`[msg:${source}] skipped (already handled)`);
-    return;
-  }
-
-  const contact = await msg.getContact().catch((e) => {
-    log(`[msg:${source}] getContact failed:`, e);
-    return null;
-  });
-  const from = phoneOf(contact) || msg.from.replace(/@(c\.us|lid)$/, "");
-
-  // A LID is an opaque WhatsApp id, not a phone number. Without a contact to
-  // resolve it, the backend gets something no allowlist entry can ever match,
-  // and the reply is dropped further downstream with no obvious cause. Say so
-  // here, where the reason is still visible.
-  if (!phoneOf(contact) && msg.from?.endsWith("@lid")) {
-    log(`[msg:${source}] WARNING: could not resolve ${msg.from} to a phone number — ` +
-        `forwarding the raw id, which will not match the allowlist`);
-  }
-
-  const payload = {
-    id: msg.id?._serialized || (typeof msg.id === "string" ? msg.id : dedupeKey(msg)),
-    from,
-    name: contact?.pushname || contact?.name || null,
-    type: msg.type === "ptt" || msg.type === "audio" ? "audio" : "text",
-    text: msg.body || "",
-    audio_base64: null,
-  };
-  log(`[msg:${source}] forwarding as ${from} (${payload.name || "no name"})`);
-
-  if (payload.type === "audio" && msg.hasMedia) {
-    const media = await msg.downloadMedia().catch(() => null);
-    // Send the bytes inline. Meta needs a second fetch to resolve a media id;
-    // here we already have the data, so the backend gets it in one hop.
-    if (media) payload.audio_base64 = media.data;
-  }
-
-  await forward(payload);
 }
 
 /**
@@ -567,6 +575,7 @@ async function forward(payload, attempt = 1) {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Bridge-Token": TOKEN },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(20_000),
     });
     log(`[whatsapp:trace] POST status=${r.status} id=${payload.id} from=${payload.from} (attempt=${attempt})`);
     if (r.ok) {
@@ -574,15 +583,14 @@ async function forward(payload, attempt = 1) {
       return;
     }
     // A 4xx is our bug, not a blip — retrying can't fix a rejected payload.
-    if (r.status < 500) return log("Backend rejected message:", r.status, await r.text());
+    if (r.status < 500) throw Object.assign(new Error(`Backend rejected message (HTTP ${r.status})`), { permanent: true });
     throw new Error(`backend returned ${r.status}`);
   } catch (e) {
-    if (attempt >= MAX) {
-      return log(`Backend unreachable after ${MAX} attempts — message lost:`, e.message);
-    }
+    if (e.permanent || attempt >= MAX) throw e;
     const wait = attempt * 3000;
     log(`Backend unreachable (${e.message}) — retry ${attempt + 1}/${MAX} in ${wait / 1000}s`);
-    setTimeout(() => forward(payload, attempt + 1), wait);
+    await new Promise(resolve => setTimeout(resolve, wait));
+    return forward(payload, attempt + 1);
   }
 }
 
@@ -634,12 +642,13 @@ app.post("/reset-recoveries", (_req, res) => {
 
 app.get("/status", (_req, res) => {
   state.lastCheckAt = Date.now();
-  res.json(state);
+  res.json({ ...state, sync: history.state });
 });
 
 /** QR as an image or HTML page so dashboard or browser can view it cleanly. */
 app.get("/qr", (req, res) => {
   state.lastCheckAt = Date.now();
+  res.set("Cache-Control", "no-store");
   const acceptsHtml = (req.get("accept") || "").includes("text/html");
   if (!state.qr) {
     if (acceptsHtml) {
@@ -647,14 +656,14 @@ app.get("/qr", (req, res) => {
 <html><head><title>WhatsApp Bridge QR</title><meta http-equiv="refresh" content="3"></head>
 <body style="font-family:sans-serif;text-align:center;padding:50px;">
   <h2>Status: ${state.status}</h2>
-  <p>${state.status === "ready" ? `WhatsApp is already connected! (${state.me || ""})` : "Waiting for QR code... page will auto-refresh."}</p>
+  <p>${state.status === "connected" ? "WhatsApp is connected." : "Waiting for QR code... page will auto-refresh."}</p>
 </body></html>`);
     }
     return res.status(200).json({ status: state.status, qr: null });
   }
   if (acceptsHtml) {
     return res.send(`<!DOCTYPE html>
-<html><head><title>Scan WhatsApp QR</title></head>
+<html><head><title>Scan WhatsApp QR</title><meta http-equiv="refresh" content="5"></head>
 <body style="font-family:sans-serif;text-align:center;padding:40px;">
   <h2>Scan with WhatsApp</h2>
   <p>Open WhatsApp &rarr; Settings &rarr; Linked Devices &rarr; Link a device</p>
@@ -697,51 +706,28 @@ app.post("/send/audio", async (req, res) => {
 });
 
 /**
- * Recent one-to-one chats with their latest messages.
+ * Start a full background scan or return a bounded snapshot for older clients.
  *
  * Read-only history so the dashboard isn't empty before the first new message
  * arrives. The backend stores these directly — it does NOT run them through
  * the agent, so importing never fires replies at old conversations.
  */
 app.post("/sync", async (req, res) => {
+  if (state.status !== "connected") return res.status(503).json({ error: "Link WhatsApp to sync chats." });
+  if (req.body?.full) {
+    history.run(true);
+    return res.status(202).json({ status: "syncing" });
+  }
   const chatLimit = Number(req.body?.chats || 20);
   const msgLimit = Number(req.body?.messages || 10);
-  let allChats;
   try {
-    allChats = await client.getChats();
-  } catch (e) {
-    // getChats() reaches into WhatsApp Web's own minified bundle, so it breaks
-    // whenever WhatsApp ships a change ahead of whatsapp-web.js. Live message
-    // events use a different path and keep working, so this is not fatal —
-    // report it plainly instead of a one-letter error from the bundle.
-    log("getChats failed:", e);
-    return res.status(503).json({
-      error:
-        "Chat import unavailable — WhatsApp Web changed. Live messages still work.",
-      detail: e.message,
-    });
-  }
-
-  try {
-    const chats = allChats
-      .filter((c) => !c.isGroup && c.id?.server === "c.us")
-      .slice(0, chatLimit);
-
+    const chats = (await listChats(client)).slice(0, chatLimit);
     const threads = [];
     for (const chat of chats) {
-      const msgs = await chat.fetchMessages({ limit: msgLimit }).catch(() => []);
+      const msgs = await chat.fetchMessages({ limit: msgLimit });
       threads.push({
-        from: chat.id.user,
-        name: chat.name || null,
-        messages: msgs
-          .filter((m) => m.body || m.type === "ptt" || m.type === "audio")
-          .map((m) => ({
-            id: m.id?._serialized ?? null,
-            sender: m.fromMe ? "us" : "them",
-            type: m.type === "ptt" || m.type === "audio" ? "audio" : "text",
-            text: m.body || "",
-            at: new Date(m.timestamp * 1000).toISOString(),
-          })),
+        ...await threadAddress(client, chat),
+        messages: msgs.map(historyMessage).filter(Boolean),
       });
     }
     res.json({ threads });
@@ -805,6 +791,7 @@ app.post("/logout", async (req, res) => {
   }
   state.status = "disconnected";
   state.me = null;
+  history.setConnected(false);
   res.json({ ok: true, wiped: wipe });
 });
 
@@ -816,28 +803,8 @@ app.post("/logout", async (req, res) => {
  * unhelpful "cannot read properties of undefined". getNumberId asks WhatsApp
  * for the real id, which also tells us whether the number exists at all.
  */
-/**
- * The real phone number behind a contact.
- *
- * WhatsApp is migrating senders to LID addressing, so msg.from is often
- * "<opaque-id>@lid". Do NOT use contact.number for these — it echoes the LID
- * straight back, which is how LIDs ended up stored as phone numbers and made
- * the allowlist unmatchable. contact.id resolves to the real c.us wid:
- *
- *   number  : "201769057575153"   <- the LID
- *   id.user : "917067133630"      <- the actual number
- */
-function phoneOf(contact) {
-  if (!contact) return null;
-  if (contact.id?.server === "c.us" && contact.id.user) {
-    return String(contact.id.user).replace(/\D/g, "");
-  }
-  // Only trust contact.number when it isn't just the LID repeated back.
-  const n = String(contact.number || "").replace(/\D/g, "");
-  return n && n !== String(contact.id?.user || "") ? n : null;
-}
-
 async function resolveChatId(number) {
+  if (String(number).includes("@")) throw new Error("Sending requires a resolved individual phone number");
   const digits = String(number).replace(/\D/g, "");
   const info = await client.getNumberId(digits);
   if (!info) throw new Error(`${digits} is not registered on WhatsApp`);
@@ -867,38 +834,6 @@ async function shutdown(signal) {
 for (const sig of ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"]) {
   process.on(sig, () => shutdown(sig));
 }
-
-/**
- * Clear anything left over from a previous run before the first launch.
- *
- * A hard kill (Ctrl+C, a tool timeout, a crash) leaves Chrome running and the
- * profile locked. The next start then fails with "browser is already running"
- * and the bridge sits there receiving nothing.
- */
-function clearStaleSession() {
-  for (const name of ["SingletonLock", "SingletonCookie", "SingletonSocket"]) {
-    try {
-      fs.rmSync(`${SESSION_DIR}/session/${name}`, { force: true });
-    } catch {
-      /* best effort */
-    }
-  }
-  if (process.platform === "win32") {
-    if (!existsSync(SESSION_DIR)) return;
-    // Only Chrome instances pointed at OUR profile — never the user's browser.
-    const dir = fs.realpathSync(SESSION_DIR).replace(/\\/g, "\\\\");
-    exec(
-      `wmic process where "name='chrome.exe' and commandline like '%${dir}%'" get processid`,
-      (err, out) => {
-        const pids = (out || "").match(/\d+/g) || [];
-        for (const pid of pids) exec(`taskkill /PID ${pid} /T /F`);
-        if (pids.length) log(`Cleared ${pids.length} stale browser process(es)`);
-      }
-    );
-  }
-}
-
-clearStaleSession();
 
 client.initialize().catch((e) => {
   state.status = "error";

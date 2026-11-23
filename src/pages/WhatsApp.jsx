@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Mic,
   Send,
@@ -6,20 +6,18 @@ import {
   MessageSquare,
   AlertTriangle,
   QrCode,
-  LogOut,
   RefreshCw,
   X,
   Search,
   ChevronDown,
   ChevronUp,
-  Check,
   Shield,
   Database,
   GitCommit,
   Bot,
 } from "lucide-react";
-import { Card, EmptyState, ErrorNote, Waveform } from "../ui.jsx";
-import { API, useApi, post, put } from "../api.js";
+import { EmptyState, ErrorNote, Waveform } from "../ui.jsx";
+import { useApi, post, put } from "../api.js";
 
 /** Small switch. `on` drives the colour; the label sits outside. */
 function Toggle({ on, onChange, disabled, title }) {
@@ -51,24 +49,24 @@ const LINK_TEXT = {
   auth_failure: "WhatsApp rejected the login",
   offline: "Bridge not running",
   degraded: "Bridge degraded — recovering…",
-  needs_qr: "⛔ Max retries hit — owner action required",
+  needs_qr: "Restart the bridge to pair WhatsApp",
 };
 
 /**
  * Shown until a number is linked. Only relevant for the WhatsApp Web provider —
  * the Meta Cloud API has no QR step.
  */
-function LinkPanel({ link, onChanged }) {
+function LinkPanel({ link }) {
   if (!link || link.provider !== "web" || link.status === "connected") return null;
 
   return (
-    <div className="border-b border-line p-4">
+    <div className="mt-2 rounded-lg border border-line bg-panel/60 p-2.5">
       <p className="flex items-center gap-2 text-sm font-medium">
         <QrCode className="size-4 text-violet-soft" />
         {LINK_TEXT[link.status] ?? link.status}
       </p>
 
-      {link.qr ? (
+      {link.status === "qr" && link.qr ? (
         <>
           <img
             src={link.qr}
@@ -96,14 +94,6 @@ function LinkPanel({ link, onChanged }) {
         Use a dedicated number. Driving WhatsApp Web is against WhatsApp's terms
         and numbers can be banned.
       </p>
-      {link.status === "connected" && (
-        <button
-          onClick={() => post("/api/whatsapp/logout", {}).then(onChanged)}
-          className="mt-2.5 flex items-center gap-1.5 text-xs text-dim transition hover:text-white"
-        >
-          <LogOut className="size-3" /> Unlink
-        </button>
-      )}
     </div>
   );
 }
@@ -126,10 +116,17 @@ function getDateLabel(iso) {
   }
 }
 
+function localTime(iso, fallback) {
+  const date = new Date(iso);
+  return iso && !Number.isNaN(date.getTime())
+    ? date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })
+    : fallback;
+}
+
 function Bubble({ m }) {
-  const mine = m.from === "us";
+  const mine = m.from === "us" || m.from === "owner";
   const isFailed = Boolean(m.failed || m.replyStatus === "failed");
-  const isSkipped = m.replyStatus === "skipped_not_allowed";
+  const isSkipped = m.from === "us" && m.replyStatus === "skipped_not_allowed";
   const isSent = m.replyStatus === "sent";
 
   return (
@@ -169,8 +166,8 @@ function Bubble({ m }) {
           {m.text}
         </p>
         <div className="mt-1 flex items-center justify-end gap-1.5 text-[10px] text-dim">
-          <span>{m.time}</span>
-          {mine && m.type === "voice" && !isFailed && <span>· cloned voice</span>}
+          <span>{localTime(m.isoTime, m.time)}</span>
+          {m.from === "us" && m.type === "voice" && !isFailed && <span>· cloned voice</span>}
           {mine && isSent && (
             <span className="text-emerald-400 font-semibold" title="Sent">✓</span>
           )}
@@ -190,14 +187,64 @@ function Bubble({ m }) {
   );
 }
 
+function ThreadMessages({ id }) {
+  const [limit, setLimit] = useState(50);
+  const { data, error } = useApi(`/api/conversations/${id}/messages?limit=${limit}`, null, 5000);
+  const pane = useRef(null);
+  const followLatest = useRef(true);
+  const anchor = useRef(null);
+  const first = data?.messages[0]?.id;
+  const last = data?.messages.at(-1)?.id;
+
+  useLayoutEffect(() => {
+    const el = pane.current;
+    if (anchor.current && first !== anchor.current.first) {
+      el.scrollTop += el.scrollHeight - anchor.current.height;
+      anchor.current = null;
+    } else if (followLatest.current && !anchor.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [first, last]);
+
+  return (
+    <div ref={pane} className="min-h-0 flex-1 space-y-3 overflow-y-auto p-5 [overflow-anchor:none]"
+      onScroll={e => {
+        const el = e.currentTarget;
+        followLatest.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+      }}>
+      {error && <ErrorNote error={error} />}
+      {!data && !error && <p className="text-center text-xs text-dim">Loading messages…</p>}
+      {data?.hasOlder && (
+        <button className="mx-auto block text-xs text-violet-soft" onClick={() => {
+          anchor.current = { first, height: pane.current.scrollHeight };
+          followLatest.current = false;
+          setLimit(n => n + 50);
+        }}>Load earlier messages</button>
+      )}
+      {data?.messages.map((m, i, messages) => {
+        const day = getDateLabel(m.isoTime);
+        return (
+          <div key={m.id} className="space-y-3">
+            {(i === 0 || day !== getDateLabel(messages[i - 1].isoTime)) && (
+              <div className="my-3 flex justify-center">
+                <span className="rounded-full border border-line bg-panel-2 px-3 py-0.5 text-[10px] font-medium text-dim">{day}</span>
+              </div>
+            )}
+            <Bubble m={m} />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export default function WhatsApp() {
-  const { data: conversations, error, reload } = useApi("/api/conversations", [], 5000);
-  const { data: link, reload: reloadLink } = useApi("/api/whatsapp/link", null, 5000);
-  const { data: waStatus, reload: reloadWaStatus } = useApi("/api/whatsapp/status", null, 5000);
+  const { data: conversations, error, reload } = useApi("/api/conversations?summary=true", [], 5000);
+  const { data: link, error: linkError, reload: reloadLink } = useApi("/api/whatsapp/link", null, 5000);
   const { data: autoReply, reload: reloadAuto } = useApi("/api/whatsapp/auto-reply", null, 0);
   const { data: decisions, reload: reloadDecisions } = useApi("/api/whatsapp/decisions", [], 5000);
   const { data: sysInfo } = useApi("/api/system/info", null, 30000);
-  const { data: agents = [], reload: reloadAgents } = useApi("/api/agents", [], 0);
+  const { data: agents = [] } = useApi("/api/agents", [], 0);
 
   const [selectedAgentId, setSelectedAgentId] = useState(null);
   const [agentSaving, setAgentSaving] = useState(false);
@@ -210,17 +257,10 @@ export default function WhatsApp() {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [importing, setImporting] = useState(false);
-  const [imported, setImported] = useState(null);
+  const [importError, setImportError] = useState("");
   const [allowlist, setAllowlist] = useState("");
   const [allowlistSaved, setAllowlistSaved] = useState(false);
   const saveTimerRef = useRef(null);
-
-  // Clear the import result on its own
-  useEffect(() => {
-    if (!imported) return;
-    const t = setTimeout(() => setImported(null), imported.ok ? 5000 : 10000);
-    return () => clearTimeout(t);
-  }, [imported]);
 
   // Keep local textarea in sync with server allowlist
   useEffect(() => {
@@ -251,13 +291,12 @@ export default function WhatsApp() {
   /** History only — the backend stores these without running the agent. */
   async function importChats() {
     setImporting(true);
-    setImported(null);
+    setImportError("");
     try {
-      const r = await post("/api/whatsapp/sync", { chats: 25, messages: 15 });
-      setImported({ ok: true, text: `Imported ${r.messages} messages from ${r.threads} chats` });
-      reload();
+      await post("/api/whatsapp/sync", { full: true });
+      await reloadLink();
     } catch (e) {
-      setImported({ ok: false, text: e.message });
+      setImportError(e.message);
     } finally {
       setImporting(false);
     }
@@ -277,9 +316,11 @@ export default function WhatsApp() {
     filteredConvs[0] ??
     (conversations || [])[0] ??
     null;
+  const readOnly = active?.isGroup || active?.phone?.endsWith("@lid");
+  const syncing = importing || link?.sync?.status === "syncing";
 
   async function send() {
-    if (!draft.trim() || !active) return;
+    if (!draft.trim() || !active || readOnly) return;
     setSending(true);
     try {
       await post("/api/whatsapp/send", { to: active.phone, text: draft.trim() });
@@ -293,61 +334,42 @@ export default function WhatsApp() {
   }
 
   return (
-    <div className="flex h-screen flex-col md:flex-row">
+    <div className="flex h-[calc(100dvh-7rem)] flex-col md:h-[calc(100dvh-3.5rem)] md:flex-row">
       {/* LEFT SIDEBAR: Always shows conversations at the top */}
-      <div className="flex shrink-0 flex-col border-b border-line md:h-full md:w-80 md:border-r md:border-b-0 bg-panel/20">
+      <div className="flex max-h-[48%] shrink-0 flex-col overflow-y-auto border-b border-line bg-panel/20 md:h-full md:max-h-none md:w-80 md:border-r md:border-b-0">
         {/* Header */}
         <div className="border-b border-line p-4">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <h1 className="text-base font-semibold tracking-tight">WhatsApp</h1>
               <p className="mt-0.5 truncate text-xs text-dim">
-                {link?.status === "connected" && link.number
-                  ? `Connected as ${link.number}`
-                  : "Auto-replied by your agent, in your style"}
+                {linkError ? "WhatsApp connection status unavailable" : link?.status === "connected"
+                  ? (link.number ? `Connected as ${link.number}` : "WhatsApp connected")
+                  : link ? "Showing saved conversations" : "Checking WhatsApp connection…"}
               </p>
             </div>
-            {link?.status === "connected" && (
+            {link?.provider === "web" && link.status === "connected" && (
               <button
                 onClick={importChats}
-                disabled={importing}
+                disabled={syncing}
                 title="Pull your existing WhatsApp chats into the dashboard"
                 className="shrink-0 rounded-lg border border-line p-1.5 text-dim transition hover:text-white disabled:opacity-40"
               >
-                <RefreshCw className={`size-3.5 ${importing ? "animate-spin" : ""}`} />
+                <RefreshCw className={`size-3.5 ${syncing ? "animate-spin" : ""}`} />
               </button>
             )}
           </div>
 
-          {/* Bridge offline alert banner */}
-          {(!waStatus?.bridge_reachable || waStatus?.bridge_state === "offline") && (
-            <div className="mt-2.5 flex items-center justify-between rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
-              <span className="flex items-center gap-1.5 font-medium">
-                <AlertTriangle className="size-3 text-rose-400" /> Bridge offline
-              </span>
-              <span className="font-mono text-[10px] text-dim">start.ps1</span>
-            </div>
+          <LinkPanel link={link} />
+          {link?.status === "connected" && link.sync && (
+            <p role="status" className={`mt-1.5 text-xs ${link.sync.error ? "text-amber-300" : "text-dim"}`}>
+              {link.sync.error || (syncing
+                ? `Syncing chats… ${link.sync.total ? `${link.sync.chats}/${link.sync.total}` : ""}`
+                : link.sync.status === "synced" ? "Chat history synced" : "Waiting for chat history…")}
+            </p>
           )}
-
-          {/* Bridge degraded alert banner */}
-          {(waStatus?.bridge_state === "degraded" || link?.status === "degraded") && (
-            <div className="mt-2.5 flex items-center justify-between rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300">
-              <span className="flex items-center gap-1.5 font-medium">
-                <AlertTriangle className="size-3 text-amber-400" /> Bridge degraded
-              </span>
-              <span className="font-mono text-[10px] text-amber-200/70">reconnecting…</span>
-            </div>
-          )}
-
-          {/* needs_qr — recovery cap hit, owner must act */}
-          {(waStatus?.bridge_state === "needs_qr" || link?.status === "needs_qr") && (
-            <div className="mt-2.5 flex items-center justify-between rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
-              <span className="flex items-center gap-1.5 font-medium">
-                <AlertTriangle className="size-3 text-rose-400" /> Recovery cap exceeded
-              </span>
-              <span className="font-mono text-[10px] text-rose-200/70">Unlink → re-scan QR</span>
-            </div>
-          )}
+          {importError && <p role="alert" className="mt-1.5 text-xs text-amber-300">{importError}</p>}
+          {error && <ErrorNote error={error} />}
 
           {/* WhatsApp Replying Agent Selector */}
           <div className="mt-2.5 flex items-center justify-between gap-2 rounded-lg border border-line bg-panel/60 px-2.5 py-1.5">
@@ -524,8 +546,7 @@ export default function WhatsApp() {
                   className="mt-2 w-full resize-none rounded border border-line bg-panel-2 px-2 py-1.5 font-mono text-[10px] outline-none focus:border-violet/50"
                 />
                 <div className="mt-2 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-300 leading-tight">
-                  <span className="font-bold">🚫 Groups Denied: </span>
-                  <span>Group chats (@g.us), broadcasts and status updates are strictly denied by design.</span>
+                  <span>Group chats appear read-only. Auto-replies apply to individual chats.</span>
                 </div>
                 <div className="mt-1 text-[9px] text-dim">
                   Privacy Retention: non-allowed message bodies purged after 7 days
@@ -569,7 +590,6 @@ export default function WhatsApp() {
                 )}
               </div>
 
-              <LinkPanel link={link} onChanged={reloadLink} />
             </div>
           )}
 
@@ -624,7 +644,7 @@ export default function WhatsApp() {
                   )}
                   {active.lastInboundTime && (
                     <span className="ml-1 text-aqua font-medium">
-                      · Last In: {active.lastInboundTime}
+                      · Last In: {localTime(active.lastInboundIso, active.lastInboundTime)}
                     </span>
                   )}
                 </p>
@@ -634,7 +654,7 @@ export default function WhatsApp() {
               {(() => {
                 const isGroup = Boolean(active.isGroup);
                 const isOptedOut = Boolean(active.isOptedOut);
-                const isAllowlisted = Boolean(
+                const isAllowlisted = !readOnly && Boolean(
                   active.isAllowlisted ||
                   autoReply?.allowlist?.includes(active.phone) ||
                   autoReply?.allowlist?.some((a) => a.slice(-10) === active.phone?.slice(-10))
@@ -678,7 +698,7 @@ export default function WhatsApp() {
                       <span className="text-xs text-dim">Agent on:</span>
                       <Toggle
                         on={isReplying}
-                        disabled={!masterOn || isGroup || isOptedOut || toggling}
+                        disabled={!masterOn || readOnly || isOptedOut || toggling}
                         onChange={async (v) => {
                           if (v && !isAllowlisted) {
                             const masked = (active.phone || "").replace(/^(\d{2})\d+(\d{4})$/, "$1****$2");
@@ -720,35 +740,16 @@ export default function WhatsApp() {
               })()}
             </div>
 
-            {/* Messages Thread with Date Separators */}
-            <div className="flex-1 space-y-3 overflow-y-auto p-5">
-              {active.messages.map((m, i) => {
-                const dateLabel = getDateLabel(m.isoTime);
-                const prevDateLabel = i > 0 ? getDateLabel(active.messages[i - 1].isoTime) : null;
-                const showDate = dateLabel !== prevDateLabel;
-
-                return (
-                  <div key={m.id || i} className="space-y-3">
-                    {showDate && (
-                      <div className="flex justify-center my-3">
-                        <span className="rounded-full border border-line bg-panel-2 px-3 py-0.5 text-[10px] font-medium text-dim shadow-xs">
-                          {dateLabel}
-                        </span>
-                      </div>
-                    )}
-                    <Bubble m={m} />
-                  </div>
-                );
-              })}
-            </div>
+            <ThreadMessages key={active.id} id={active.id} />
 
             {/* Input bar */}
             <div className="flex items-center gap-3 border-t border-line p-4">
               <input
                 value={draft}
+                disabled={readOnly}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && send()}
-                placeholder="The agent replies automatically — type to take over"
+                placeholder={readOnly ? "Read-only conversation" : "Type a message"}
                 className="flex-1 rounded-xl border border-line bg-panel px-4 py-2.5 text-sm outline-none placeholder:text-dim focus:border-violet/50"
               />
               <button
@@ -760,7 +761,7 @@ export default function WhatsApp() {
               </button>
               <button
                 onClick={send}
-                disabled={sending || !draft.trim()}
+                disabled={readOnly || sending || !draft.trim()}
                 className="grid size-10 shrink-0 place-items-center rounded-xl bg-violet text-white transition hover:bg-violet-soft disabled:opacity-40"
               >
                 <Send className="size-4" />

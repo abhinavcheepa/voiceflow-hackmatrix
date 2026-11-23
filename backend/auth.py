@@ -39,6 +39,7 @@ _OPEN_PATHS = frozenset({
     "/api/vapi/webhook",          # Verified via X-Vapi-Secret
     "/api/whatsapp/webhook",      # Verified via Meta verify token / signature
     "/api/whatsapp/web/incoming", # Verified via X-Bridge-Token
+    "/api/whatsapp/web/history",  # Verified via the same bridge token
     "/api/web-call/ticket",       # Guarded by webcall_gate based on WEBCALL_PUBLIC
     "/api/assistant/auth",        # Authenticated via ASSISTANT_PIN in assistant_auth
     "/api/assistant/status",      # Verified via session token in assistant_auth

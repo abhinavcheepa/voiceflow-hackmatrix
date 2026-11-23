@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 // Empty = same origin: Vite proxies /api to the backend (vite.config.js). That
 // is what lets a phone on the Wi-Fi use the app — "localhost:8000" on a phone
@@ -65,18 +65,29 @@ export function useApi(path, initial, pollMs = 15000) {
   const [data, setData] = useState(initial);
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(true);
+  const sequence = useRef(0);
+  const applied = useRef(0);
 
   const load = useCallback(
-    (signal) =>
-      request(path, { signal })
+    (signal) => {
+      const version = ++sequence.current;
+      return request(path, { signal })
         .then((d) => {
+          if (signal?.aborted || version < applied.current) return;
+          applied.current = version;
           setData(d);
           setError(null);
         })
         .catch((e) => {
-          if (e.name !== "AbortError") setError(e.message);
+          if (!signal?.aborted && version >= applied.current && e.name !== "AbortError") {
+            applied.current = version;
+            setError(e.message);
+          }
         })
-        .finally(() => setLoading(false)),
+        .finally(() => {
+          if (!signal?.aborted && version >= applied.current) setLoading(false);
+        });
+    },
     [path],
   );
 
@@ -86,13 +97,13 @@ export function useApi(path, initial, pollMs = 15000) {
 
     const onVisibility = () => {
       if (document.visibilityState === "visible") {
-        load();
+        load(ctrl.signal);
       }
     };
     document.addEventListener("visibilitychange", onVisibility);
 
     const onRefresh = () => {
-      load();
+      load(ctrl.signal);
     };
     window.addEventListener("voiceflow:refresh", onRefresh);
 
@@ -110,8 +121,10 @@ export function useApi(path, initial, pollMs = 15000) {
       window.removeEventListener("voiceflow:refresh", onRefresh);
       if (timer) clearInterval(timer);
       ctrl.abort();
+      applied.current = ++sequence.current;
     };
   }, [load, pollMs]);
 
-  return { data, error, loading, reload: () => load() };
+  const reload = useCallback(() => load(), [load]);
+  return { data, error, loading, reload };
 }

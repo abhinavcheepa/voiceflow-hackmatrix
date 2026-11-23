@@ -1,0 +1,63 @@
+> import asyncio
+> import io
+> import subprocess
+> from typing import Tuple
+  
+  
+> def convert_to_wav_16k_mono(audio_bytes: bytes) -> bytes:
+>     """Converts any input audio (ogg, mp3, webm, wav) to 16kHz mono 16-bit PCM WAV using ffmpeg."""
+>     cmd = [
+>         "ffmpeg",
+>         "-y",
+>         "-i", "pipe:0",
+>         "-ac", "1",
+>         "-ar", "16000",
+>         "-f", "wav",
+>         "pipe:1"
+>     ]
+>     try:
+>         proc = subprocess.Popen(
+>             cmd,
+>             stdin=subprocess.PIPE,
+>             stdout=subprocess.PIPE,
+>             stderr=subprocess.PIPE
+>         )
+>         out, err = proc.communicate(input=audio_bytes, timeout=15)
+>         if proc.returncode != 0:
+              # If ffmpeg is unavailable or fails, fall back gracefully if input is already wav
+!             if audio_bytes.startswith(b"RIFF"):
+!                 return audio_bytes
+!             raise RuntimeError(f"ffmpeg conversion failed: {err.decode('utf-8', errors='ignore')[:200]}")
+>         return out
+!     except FileNotFoundError:
+          # ffmpeg binary not installed on host, return original if wav
+!         if audio_bytes.startswith(b"RIFF"):
+!             return audio_bytes
+!         return audio_bytes
+  
+  
+> def convert_wav_to_ogg_opus(wav_bytes: bytes) -> bytes:
+>     """Converts WAV to WhatsApp-compatible OGG Opus (mono, 24kHz or 16kHz)."""
+>     cmd = [
+>         "ffmpeg",
+>         "-y",
+>         "-i", "pipe:0",
+>         "-c:a", "libopus",
+>         "-b:a", "32k",
+>         "-f", "ogg",
+>         "pipe:1"
+>     ]
+>     try:
+>         proc = subprocess.Popen(
+>             cmd,
+>             stdin=subprocess.PIPE,
+>             stdout=subprocess.PIPE,
+>             stderr=subprocess.PIPE
+>         )
+>         out, _ = proc.communicate(input=wav_bytes, timeout=15)
+>         if proc.returncode == 0 and len(out) > 0:
+>             return out
+!         return wav_bytes
+!     except Exception:
+!         return wav_bytes
+  

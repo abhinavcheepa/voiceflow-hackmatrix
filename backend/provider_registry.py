@@ -60,6 +60,19 @@ PROVIDER_REGISTRY: Dict[str, Dict[str, Any]] = {
     # -------------------------------------------------------------------------
     # Text-to-Speech (TTS)
     # -------------------------------------------------------------------------
+    "voicestudio": {
+        "id": "voicestudio", "type": "tts", "provider": "voicestudio",
+        "name": "VoiceStudio speech", "provider_display": "VoiceStudio",
+        "badge": "Local studio", "latency": "Depends on the selected engine and device",
+        "cost": "Local compute", "description": "Use the active studio engine and a saved voice profile for agent speech.",
+    },
+    "voicestudio-asr": {
+        "id": "voicestudio-asr", "type": "stt", "provider": "voicestudio",
+        "name": "VoiceStudio transcription", "provider_display": "VoiceStudio",
+        "model_name": "Active studio ASR engine", "badge": "Local studio",
+        "latency": "Depends on the selected engine and device", "cost": "Local compute",
+        "description": "Transcribe web calls and WhatsApp voice notes with the studio's selected speech recognizer.",
+    },
     "edge": {
         "id": "edge",
         "type": "tts",

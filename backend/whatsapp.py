@@ -136,6 +136,13 @@ def verify_signature(raw_body: bytes, signature_header: str | None) -> bool:
 
 # --- outbound -----------------------------------------------------------
 
+def receipt_id(receipt: dict | None) -> str | None:
+    if not isinstance(receipt, dict):
+        return None
+    messages = receipt.get("messages") or []
+    return receipt.get("id") or (messages[0].get("id") if messages else None)
+
+
 async def send_text(to: str, body: str) -> dict:
     """Send a text reply through whichever provider is active."""
     if PROVIDER == "web":
@@ -257,14 +264,22 @@ async def handle(message: dict) -> None:
             last_lang = None
             with db.connect() as conn:
                 row = conn.execute(
-                    "SELECT language FROM messages WHERE phone = ? AND language IS NOT NULL ORDER BY created_at DESC LIMIT 1",
-                    (sender,),
+                    "SELECT language FROM conversations WHERE phone = ?",
+                    (db.normalize_phone(sender),),
                 ).fetchone()
                 if row and row[0]:
                     last_lang = row[0]
-            incoming = await brain.transcribe(
-                audio, fallback_language=last_lang or os.getenv("VOICE_LANGUAGE", "hi")
-            )
+            try:
+                incoming = await brain.transcribe(audio, fallback_language=last_lang or os.getenv("VOICE_LANGUAGE", "hi"))
+            except Exception as err:
+                log.warning("Voice note transcription unavailable: %s", describe(err))
+                incoming = ""
+            if not incoming or not incoming.strip():
+                status = None if db.may_auto_reply(phone=sender).allowed else "skipped_not_allowed"
+                db.add_message(sender, "them", "voice", "Voice note", name=name, at=message.get("at"),
+                               wa_id=wa_id, reply_status=status)
+                events.broadcast("message_update", {"phone": sender, "direction": "them"})
+                return
         elif is_image:
             import vision
             wa_agent_id = db.get_setting("whatsapp_agent_id")
@@ -320,11 +335,15 @@ async def handle(message: dict) -> None:
         import opt_out
         if opt_out.is_opt_out_keyword(incoming):
             log.info("[whatsapp:trace] handle() decision: opt-out request from %s: '%s'", db.mask_phone(sender), incoming)
-            db.add_message(sender, "them", "voice" if is_voice else "text", incoming, name=name, language=language, needs_reply=False, wa_id=wa_id)
+            mid = db.add_message(sender, "them", "voice" if is_voice else "text", incoming, name=name, language=language,
+                                 needs_reply=False, at=message.get("at"), wa_id=wa_id)
+            if wa_id and mid is None:
+                return
+            events.broadcast("message_update", {"phone": sender, "direction": "them"})
             db.opt_out(sender, reason=f"keyword: {incoming[:50]}")
             if dec.allowed:
-                await send_text(sender, opt_out.ACK_OPTOUT_TEXT)
-                db.add_message(sender, "us", "text", opt_out.ACK_OPTOUT_TEXT, name=name, language=language)
+                receipt = await send_text(sender, opt_out.ACK_OPTOUT_TEXT)
+                db.add_message(sender, "us", "text", opt_out.ACK_OPTOUT_TEXT, name=name, language=language, wa_id=receipt_id(receipt))
                 db.log_decision(sender, "opt_out_ack", "allowed", "opt-out ACK sent to allowlisted sender")
                 log.info("[whatsapp:trace] send result: opt-out confirmation sent to %s", db.mask_phone(sender))
             else:
@@ -335,12 +354,16 @@ async def handle(message: dict) -> None:
         # Check for resubscribe / START keywords (ISSUE-15)
         if opt_out.is_resubscribe_keyword(incoming):
             log.info("[whatsapp:trace] handle() decision: resubscribe request from %s: '%s'", db.mask_phone(sender), incoming)
-            db.add_message(sender, "them", "voice" if is_voice else "text", incoming, name=name, language=language, needs_reply=False, wa_id=wa_id)
+            mid = db.add_message(sender, "them", "voice" if is_voice else "text", incoming, name=name, language=language,
+                                 needs_reply=False, at=message.get("at"), wa_id=wa_id)
+            if wa_id and mid is None:
+                return
+            events.broadcast("message_update", {"phone": sender, "direction": "them"})
             db.opt_in(sender)
             resub_dec = db.may_auto_reply(phone=sender, is_group=is_group_or_broadcast)
             if resub_dec.allowed:
-                await send_text(sender, opt_out.ACK_RESUBSCRIBE_TEXT)
-                db.add_message(sender, "us", "text", opt_out.ACK_RESUBSCRIBE_TEXT, name=name, language=language)
+                receipt = await send_text(sender, opt_out.ACK_RESUBSCRIBE_TEXT)
+                db.add_message(sender, "us", "text", opt_out.ACK_RESUBSCRIBE_TEXT, name=name, language=language, wa_id=receipt_id(receipt))
                 db.log_decision(sender, "resubscribe_ack", "allowed", "resubscribe ACK sent to allowlisted sender")
                 log.info("[whatsapp:trace] send result: resubscribe confirmation sent to %s", db.mask_phone(sender))
             else:
@@ -356,7 +379,7 @@ async def handle(message: dict) -> None:
         message_id = db.add_message(
             sender, "them", "voice" if is_voice else "text", incoming,
             name=name, language=language, needs_reply=msg_needs_reply,
-            wa_id=wa_id, reply_status=reply_status,
+            wa_id=wa_id, reply_status=reply_status, at=message.get("at"),
         )
         db.log_decision(sender, "inbound", "allowed" if dec.allowed else "denied", dec.reason)
         log.info(
@@ -461,25 +484,39 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
 
     if is_voice:
         try:
-            audio_out = await voice.synthesize(answer, language)
-            await send_voice(sender, audio_out)
+            # First try voice-core microservice if active
+            from voice_core_client import voice_core_client
+            audio_out = None
+            try:
+                vc_res = await voice_core_client.synthesize(answer, voice_id=agent.get("voice_id") or "sarvam_default", language=language, audio_format="ogg_opus")
+                # If voice-core returns audio, fetch or read it
+                import httpx
+                async with httpx.AsyncClient(timeout=10) as http_c:
+                    r_aud = await http_c.get(f"{voice_core_client.base_url}{vc_res['audio_url']}", headers=voice_core_client.headers)
+                    if r_aud.status_code == 200:
+                        audio_out = r_aud.content
+            except Exception as vc_err:
+                log.info("voice-core synthesize unavailable (%s), falling back to voice module", vc_err)
+                audio_out = await voice.synthesize(answer, language)
+
+            receipt = await send_voice(sender, audio_out)
             # Store the words, not the bytes — the dashboard shows the text
             # under the voice-note bubble.
             db.add_message(sender, "us", "voice", answer,
-                           seconds=_estimate_seconds(answer), name=name, language=language, reply_status="sent")
+                           seconds=_estimate_seconds(answer), name=name, language=language, reply_status="sent", wa_id=receipt_id(receipt))
         except Exception as e:  # noqa: BLE001 - if TTS fails offline, fall back to text so customer receives reply
             log.warning("TTS failed for %s (%s); falling back to text reply", db.mask_phone(sender), e)
             try:
-                await send_text(sender, answer)
-                db.add_message(sender, "us", "text", answer, name=name, language=language, reply_status="sent")
+                receipt = await send_text(sender, answer)
+                db.add_message(sender, "us", "text", answer, name=name, language=language, reply_status="sent", wa_id=receipt_id(receipt))
             except Exception as send_err:
                 log.warning("Send text failed for %s: %s", db.mask_phone(sender), send_err)
                 db.add_message(sender, "us", "text", answer, name=name, language=language, failed=True, reply_status="failed")
                 raise
     else:
         try:
-            await send_text(sender, answer)
-            db.add_message(sender, "us", "text", answer, name=name, language=language, reply_status="sent")
+            receipt = await send_text(sender, answer)
+            db.add_message(sender, "us", "text", answer, name=name, language=language, reply_status="sent", wa_id=receipt_id(receipt))
         except Exception as send_err:
             log.warning("Send text failed for %s: %s", db.mask_phone(sender), send_err)
             db.add_message(sender, "us", "text", answer, name=name, language=language, failed=True, reply_status="failed")

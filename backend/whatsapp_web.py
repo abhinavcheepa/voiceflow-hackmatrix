@@ -81,13 +81,20 @@ async def send_voice(to: str, audio: bytes, mime: str = "audio/mpeg") -> dict:
 
 
 async def sync(chats: int = 20, messages: int = 10) -> list[dict]:
-    """Recent one-to-one chats with their latest messages, newest chats first."""
+    """A bounded snapshot of the most recently active WhatsApp chats."""
     async with httpx.AsyncClient(timeout=120) as client:
         r = await client.post(
             f"{get_bridge_url()}/sync", headers=_headers(), json={"chats": chats, "messages": messages}
         )
         r.raise_for_status()
         return r.json().get("threads", [])
+
+
+async def start_sync() -> dict:
+    async with httpx.AsyncClient(timeout=10) as client:
+        r = await client.post(f"{get_bridge_url()}/sync", headers=_headers(), json={"full": True})
+        r.raise_for_status()
+        return r.json()
 
 
 async def logout() -> None:
@@ -104,6 +111,7 @@ def parse(payload: dict) -> dict:
     audio_b64 = payload.get("audio_base64")
     return {
         "id": payload.get("id"),
+        "at": payload.get("at"),
         "from": payload.get("from", ""),
         "name": payload.get("name"),
         "type": payload.get("type", "text"),

@@ -70,7 +70,9 @@ CALLER_FILLER_LINES = {
 def clear_rag_cache() -> None:
     """Clear in-memory RAG query cache."""
     global _RAG_CACHE
-    _RAG_CACHE.clear()
+    # An answer still being generated may finish after documents change.
+    # Its result belongs to the old cache.
+    _RAG_CACHE = {}
 
 
 
@@ -354,7 +356,7 @@ def search_kb_with_confidence(agent_id: int, query: str) -> tuple[list[dict[str,
 
     # Normalized score estimation based on actual semantic similarity
     sem = kb._semantic_scored(agent_id, expanded_q, 1)
-    if sem:
+    if sem and sem[0][0] == raw_chunks[0]:
         conf = float(sem[0][1])
     else:
         q_words = set(normalize_query(query).split())
@@ -421,8 +423,10 @@ def answer_query(
     # -----------------------------------------------------------------------
     cache_key = (agent_id, clean_q, language)
     now = time.time()
-    if cache_key in _RAG_CACHE:
-        cached_entry, cached_at = _RAG_CACHE[cache_key]
+    cache = _RAG_CACHE
+    cached = cache.get(cache_key)
+    if cached is not None:
+        cached_entry, cached_at = cached
         if now - cached_at < RAG_CACHE_TTL:
             entry = dict(cached_entry)
             entry["cached"] = True
@@ -469,9 +473,9 @@ def answer_query(
             "web_searched": False,
         }
         # Populate T0 Cache
-        if len(_RAG_CACHE) >= RAG_MAX_CACHE_SIZE:
-            _RAG_CACHE.pop(next(iter(_RAG_CACHE)))
-        _RAG_CACHE[cache_key] = (result, now)
+        if len(cache) >= RAG_MAX_CACHE_SIZE:
+            cache.pop(next(iter(cache)), None)
+        cache[cache_key] = (result, now)
         return result
 
     # -----------------------------------------------------------------------
@@ -551,9 +555,9 @@ def answer_query(
         "web_searched": web_searched,
     }
 
-    if len(_RAG_CACHE) >= RAG_MAX_CACHE_SIZE:
-        _RAG_CACHE.pop(next(iter(_RAG_CACHE)))
-    _RAG_CACHE[cache_key] = (result, now)
+    if len(cache) >= RAG_MAX_CACHE_SIZE:
+        cache.pop(next(iter(cache)), None)
+    cache[cache_key] = (result, now)
     return result
 
 
