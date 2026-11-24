@@ -1,6 +1,6 @@
 import uuid
 from typing import Optional
-from fastapi import APIRouter, HTTPException, Header, status
+from fastapi import APIRouter, HTTPException, Header, Request, status
 from pydantic import BaseModel
 from app.providers.tts_base import TTSConfig
 from app.core.exceptions import AllProvidersUnavailable, ProviderUnavailable
@@ -8,6 +8,7 @@ from app.providers.tts_router import TTSRouter
 from app.storage.blob import save_audio_file
 from app.storage.database import async_session
 from app.storage.models import Voice, VoiceConsent
+from app.core.auth import get_current_tenant_id
 from sqlalchemy import select
 
 router = APIRouter(tags=["TTS"])
@@ -33,8 +34,9 @@ class TTSResponsePayload(BaseModel):
 @router.post("/tts", response_model=TTSResponsePayload)
 async def synthesize(
     payload: TTSRequestPayload,
-    x_tenant_id: Optional[str] = Header("default", alias="X-Tenant-ID"),
+    request: Request,
 ):
+    tenant_id = get_current_tenant_id(request)
     if not payload.text or len(payload.text.strip()) == 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -45,7 +47,7 @@ async def synthesize(
     voice_map = None
     # Enforce consent gate via DB columns (voices.consent_id, status) rather than id string prefix
     async with async_session() as session:
-        q = select(Voice).where(Voice.id == payload.voice_id)
+        q = select(Voice).where(Voice.id == payload.voice_id, Voice.tenant_id == tenant_id)
         res = await session.execute(q)
         voice_record = res.scalars().first()
 
@@ -107,7 +109,7 @@ async def synthesize(
     try:
         tts_result = await tts_router.route_synthesis(
             config,
-            tenant_id=x_tenant_id or "default",
+            tenant_id=tenant_id,
             allowed_providers=allowed_providers,
             voice_map=voice_map
         )
@@ -132,7 +134,7 @@ async def synthesize(
     async with async_session() as session:
         asset = AudioAsset(
             id=f"ast_{uuid.uuid4().hex[:8]}",
-            tenant_id=x_tenant_id or "default",
+            tenant_id=tenant_id,
             voice_id=payload.voice_id,
             path=file_path,
             kind="cache_tts"

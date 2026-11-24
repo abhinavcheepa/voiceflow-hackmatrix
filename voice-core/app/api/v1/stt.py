@@ -1,7 +1,7 @@
 import httpx
 import uuid
 from typing import Optional
-from fastapi import APIRouter, File, UploadFile, Form, Header, HTTPException, status
+from fastapi import APIRouter, File, UploadFile, Form, Header, Request, HTTPException, status
 from pydantic import BaseModel
 from app.core.audio import convert_to_wav_16k_mono
 from app.core.exceptions import ProviderUnavailable
@@ -9,6 +9,7 @@ from app.providers.stt_whisper import FasterWhisperSTTProvider
 from app.storage.database import async_session
 from app.storage.models import ProviderCall
 from app.config import settings
+from app.core.auth import get_current_tenant_id
 
 router = APIRouter(tags=["STT"])
 stt_provider = FasterWhisperSTTProvider()
@@ -22,12 +23,13 @@ class STTURLRequest(BaseModel):
 
 @router.post("/stt")
 async def transcribe(
+    request: Request,
     file: Optional[UploadFile] = File(None),
     audio_url: Optional[str] = Form(None),
     language: Optional[str] = Form("auto"),
     prompt: Optional[str] = Form(None),
-    x_tenant_id: Optional[str] = Header("default", alias="X-Tenant-ID"),
 ):
+    tenant_id = get_current_tenant_id(request)
     audio_bytes: bytes = b""
 
     if file:
@@ -89,7 +91,7 @@ async def transcribe(
         async with async_session() as session:
             call_rec = ProviderCall(
                 id=f"call_{uuid.uuid4().hex[:12]}",
-                tenant_id=x_tenant_id or "default",
+                tenant_id=tenant_id,
                 call_type="stt",
                 provider_name="mock" if result.is_mock else result.provider,
                 latency_ms=result.latency_ms,

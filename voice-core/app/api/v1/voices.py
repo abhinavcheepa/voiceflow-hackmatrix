@@ -4,7 +4,7 @@ import json
 import uuid
 import datetime
 from typing import Optional, List
-from fastapi import APIRouter, File, UploadFile, Form, HTTPException, Header, status
+from fastapi import APIRouter, File, UploadFile, Form, HTTPException, Header, Request, status
 from pydantic import BaseModel
 from sqlalchemy import select, update
 from app.storage.database import async_session
@@ -12,6 +12,7 @@ from app.storage.models import Voice, VoiceConsent, DeletionRecord, ProviderCall
 from app.storage.blob import save_audio_file, delete_audio_file
 from app.config import settings
 from app.core.audio import convert_to_wav_16k_mono
+from app.core.auth import get_current_tenant_id
 
 router = APIRouter(tags=["Voices"])
 
@@ -23,13 +24,14 @@ class ConsentPayload(BaseModel):
 
 @router.post("/voices")
 async def create_voice(
+    request: Request,
     owner_id: str = Form(...),
     name: Optional[str] = Form("Owner Voice"),
     sample_audio: UploadFile = File(...),
     consent_audio: UploadFile = File(...),
     consent_json: str = Form(...),  # JSON containing text and accepted_at
-    x_tenant_id: Optional[str] = Header("default", alias="X-Tenant-ID"),
 ):
+    tenant_id = get_current_tenant_id(request)
     # Production feature flag gate
     if not settings.is_test and not settings.ENABLE_VOICE_CLONING_PROD:
         raise HTTPException(
@@ -87,7 +89,7 @@ async def create_voice(
     async with async_session() as session:
         voice = Voice(
             id=voice_id,
-            tenant_id=x_tenant_id or "default",
+            tenant_id=tenant_id,
             owner_id=owner_id,
             name=name or "Owner Voice",
             voice_type="cloned",
@@ -99,7 +101,7 @@ async def create_voice(
         consent = VoiceConsent(
             id=consent_id,
             voice_id=voice_id,
-            tenant_id=x_tenant_id or "default",
+            tenant_id=tenant_id,
             owner_id=owner_id,
             phrase_text=phrase_text,
             phrase_audio_path=consent_path,
@@ -109,7 +111,7 @@ async def create_voice(
         )
         provider_call = ProviderCall(
             id=f"call_{uuid.uuid4().hex[:12]}",
-            tenant_id=x_tenant_id or "default",
+            tenant_id=tenant_id,
             call_type="clone",
             provider_name="mock" if settings.is_test else "chatterbox",
             latency_ms=120,
@@ -125,14 +127,14 @@ async def create_voice(
         # Index initial audio assets
         ast_sample = AudioAsset(
             id=f"ast_{uuid.uuid4().hex[:8]}",
-            tenant_id=x_tenant_id or "default",
+            tenant_id=tenant_id,
             voice_id=voice_id,
             path=sample_path,
             kind="sample"
         )
         ast_consent = AudioAsset(
             id=f"ast_{uuid.uuid4().hex[:8]}",
-            tenant_id=x_tenant_id or "default",
+            tenant_id=tenant_id,
             voice_id=voice_id,
             path=consent_path,
             kind="consent"
@@ -152,11 +154,12 @@ async def create_voice(
 
 @router.get("/voices")
 async def list_voices(
-    x_tenant_id: Optional[str] = Header("default", alias="X-Tenant-ID"),
+    request: Request,
 ):
+    tenant_id = get_current_tenant_id(request)
     async with async_session() as session:
         q = select(Voice).where(
-            Voice.tenant_id == (x_tenant_id or "default"),
+            Voice.tenant_id == tenant_id,
             Voice.status != "revoked"
         )
         res = await session.execute(q)
@@ -180,10 +183,11 @@ async def list_voices(
 @router.delete("/voices/{voice_id}")
 async def delete_voice(
     voice_id: str,
-    x_tenant_id: Optional[str] = Header("default", alias="X-Tenant-ID"),
+    request: Request,
 ):
+    tenant_id = get_current_tenant_id(request)
     async with async_session() as session:
-        q = select(Voice).where(Voice.id == voice_id)
+        q = select(Voice).where(Voice.id == voice_id, Voice.tenant_id == tenant_id)
         res = await session.execute(q)
         voice = res.scalars().first()
 
@@ -197,7 +201,7 @@ async def delete_voice(
         voice.status = "revoked"
 
         # Mark consent revoked
-        q_cst = select(VoiceConsent).where(VoiceConsent.voice_id == voice_id)
+        q_cst = select(VoiceConsent).where(VoiceConsent.voice_id == voice_id, VoiceConsent.tenant_id == tenant_id)
         res_cst = await session.execute(q_cst)
         consent = res_cst.scalars().first()
         if consent:
@@ -209,7 +213,7 @@ async def delete_voice(
         await chatterbox.delete_cloned_voice(voice_id)
 
         # Index-based asset purge: query audio_assets table for all files belonging to this voice
-        q_assets = select(AudioAsset).where(AudioAsset.voice_id == voice_id)
+        q_assets = select(AudioAsset).where(AudioAsset.voice_id == voice_id, AudioAsset.tenant_id == tenant_id)
         res_assets = await session.execute(q_assets)
         assets = res_assets.scalars().all()
 

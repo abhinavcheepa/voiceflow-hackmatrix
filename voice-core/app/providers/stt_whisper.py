@@ -1,4 +1,5 @@
 import io
+import os
 import time
 from typing import Optional
 from app.providers.stt_base import STTProvider, STTResult, STTSegment
@@ -18,12 +19,16 @@ class FasterWhisperSTTProvider(STTProvider):
 
     def _get_model(self):
         if self._model is None:
+            if settings.is_test and (self._model_size == "mock" or not os.path.exists(self._model_size)):
+                self._model = "MOCK_FALLBACK"
+                return self._model
             try:
                 from faster_whisper import WhisperModel
                 self._model = WhisperModel(
                     self._model_size,
                     device=self._device,
-                    compute_type="default"
+                    compute_type="default",
+                    local_files_only=settings.is_test
                 )
             except Exception as e:
                 if settings.is_test:
