@@ -77,5 +77,24 @@ async def init_db():
             session.add(m1)
             session.add(m2)
             await session.commit()
+
+    # Seed default test API key for test environment
+    if settings.VOICE_CORE_API_KEY:
+        from app.storage.models import TenantApiKey
+        from app.core.auth import hash_api_key
+        async with async_session() as session:
+            key_h = hash_api_key(settings.VOICE_CORE_API_KEY)
+            q_k = select(TenantApiKey).where(TenantApiKey.key_hash == key_h)
+            res_k = await session.execute(q_k)
+            if not res_k.scalars().first():
+                k1 = TenantApiKey(
+                    id="key_test_default",
+                    tenant_id="test_tenant_01",
+                    key_hash=key_h,
+                    name="Test Default Key",
+                    is_active=True
+                )
+                session.add(k1)
+                await session.commit()
     await validate_stock_mappings()
 

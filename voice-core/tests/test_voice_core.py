@@ -39,7 +39,7 @@ async def ensure_db():
         # On Postgres, schema is created and managed by Alembic migrations
         async with async_session() as session:
             try:
-                await session.execute(text("TRUNCATE TABLE provider_calls, deletion_records, stock_voice_mappings, audio_assets, voices, voice_consents CASCADE;"))
+                await session.execute(text("TRUNCATE TABLE provider_calls, deletion_records, stock_voice_mappings, audio_assets, tenant_api_keys, voices, voice_consents CASCADE;"))
                 await session.commit()
             except Exception:
                 await session.rollback()
@@ -66,6 +66,23 @@ async def ensure_db():
                 )
                 session.add(m1)
                 session.add(m2)
+                await session.commit()
+        # Ensure default test tenant API key is active
+        from app.storage.models import TenantApiKey
+        from app.core.auth import hash_api_key
+        async with async_session() as session:
+            key_h = hash_api_key(settings.VOICE_CORE_API_KEY)
+            q_k = select(TenantApiKey).where(TenantApiKey.key_hash == key_h)
+            res_k = await session.execute(q_k)
+            if not res_k.scalars().first():
+                k1 = TenantApiKey(
+                    id="key_test_default",
+                    tenant_id="test_tenant_01",
+                    key_hash=key_h,
+                    name="Test Default Key",
+                    is_active=True
+                )
+                session.add(k1)
                 await session.commit()
     yield
     settings.APP_ENV = orig_app_env
@@ -1219,12 +1236,198 @@ async def test_voice_purge_failure_returns_purge_pending():
             assert del_data["status"] == "purge_pending"
 
 
-def test_alembic_upgrade_and_check_no_drift():
+def test_alembic_upgrade_and_check_no_drift(tmp_path):
     from alembic.config import Config
     from alembic import command
+    test_db = tmp_path / "alembic_drift_test.db"
+    test_url = f"sqlite+aiosqlite:///{test_db}"
     alembic_cfg = Config("alembic.ini")
+    alembic_cfg.set_main_option("custom_db_url", test_url)
+    alembic_cfg.set_main_option("sqlalchemy.url", test_url)
     command.upgrade(alembic_cfg, "head")
     command.check(alembic_cfg)
+
+
+@pytest.mark.asyncio
+async def test_two_tenant_isolation_and_cross_tenant_rejection():
+    """W2 Proof: Two-tenant isolation test.
+    Tenant A creates voice & audio; Tenant B attempts cross-tenant list, synth, audio fetch,
+    and delete, all returning 404 or 403. Client-supplied X-Tenant-ID header is ignored.
+    """
+    from app.main import app
+    from app.storage.database import async_session
+    from app.storage.models import TenantApiKey
+    from app.core.auth import hash_api_key
+
+    token_a = "secret_api_key_tenant_alpha_12345"
+    token_b = "secret_api_key_tenant_beta_67890"
+
+    # Seed hashed API keys for Tenant A and Tenant B
+    async with async_session() as session:
+        key_a = TenantApiKey(
+            id="key_tenant_a",
+            tenant_id="tenant_alpha",
+            key_hash=hash_api_key(token_a),
+            name="Tenant Alpha Key",
+            is_active=True
+        )
+        key_b = TenantApiKey(
+            id="key_tenant_b",
+            tenant_id="tenant_beta",
+            key_hash=hash_api_key(token_b),
+            name="Tenant Beta Key",
+            is_active=True
+        )
+        session.add(key_a)
+        session.add(key_b)
+        await session.commit()
+
+    headers_a = {"Authorization": f"Bearer {token_a}"}
+    headers_b = {"Authorization": f"Bearer {token_b}"}
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Tenant A creates a cloned voice
+        consent_payload = {"text": "Consent phrase for Tenant A voice clone"}
+        form_data = {
+            "owner_id": "owner_alpha",
+            "name": "Alpha Voice",
+            "consent_json": json.dumps(consent_payload),
+        }
+        files = {
+            "sample_audio": ("sample_a.wav", _dummy_wav_bytes(6.0), "audio/wav"),
+            "consent_audio": ("consent_a.wav", _dummy_wav_bytes(6.0), "audio/wav"),
+        }
+        res_create = await client.post("/v1/voices", headers=headers_a, data=form_data, files=files)
+        assert res_create.status_code == 200, res_create.text
+        voice_a_id = res_create.json()["voice_id"]
+
+        # 2. List voices scoping:
+        # Tenant A sees voice_a_id
+        res_list_a = await client.get("/v1/voices", headers=headers_a)
+        assert res_list_a.status_code == 200
+        assert any(v["voice_id"] == voice_a_id for v in res_list_a.json()["voices"])
+
+        # Tenant B does NOT see voice_a_id
+        res_list_b = await client.get("/v1/voices", headers=headers_b)
+        assert res_list_b.status_code == 200
+        assert not any(v["voice_id"] == voice_a_id for v in res_list_b.json()["voices"])
+
+        # Spoofing X-Tenant-ID as tenant_alpha while using token_b is strictly IGNORED
+        res_list_b_spoof = await client.get("/v1/voices", headers={**headers_b, "X-Tenant-ID": "tenant_alpha"})
+        assert res_list_b_spoof.status_code == 200
+        assert not any(v["voice_id"] == voice_a_id for v in res_list_b_spoof.json()["voices"])
+
+        # 3. Cross-tenant synthesis rejection: Tenant B tries to synthesize using Tenant A's cloned voice
+        res_synth_b = await client.post(
+            "/v1/tts",
+            headers=headers_b,
+            json={"voice_id": voice_a_id, "text": "Namaste cross tenant test"}
+        )
+        assert res_synth_b.status_code == 404
+        assert "not found" in res_synth_b.json()["detail"].lower()
+
+        # 4. Audio fetch isolation:
+        # Tenant A generates TTS with stock voice
+        res_synth_a = await client.post(
+            "/v1/tts",
+            headers=headers_a,
+            json={"voice_id": "sarvam_default", "text": "Namaste tenant alpha audio asset test"}
+        )
+        assert res_synth_a.status_code == 200
+        audio_url_a = res_synth_a.json()["audio_url"]
+        assert audio_url_a.startswith("/v1/audio/")
+
+        # Tenant A fetches own audio: returns 200 OK
+        res_audio_a = await client.get(audio_url_a, headers=headers_a)
+        assert res_audio_a.status_code == 200
+        assert len(res_audio_a.content) > 0
+
+        # Tenant B tries to fetch Tenant A's audio asset: returns 404 Not Found (tenant scoped)
+        res_audio_b = await client.get(audio_url_a, headers=headers_b)
+        assert res_audio_b.status_code == 404
+
+        # Path traversal rejection on /v1/audio/
+        res_traversal1 = await client.get("/v1/audio/.._secret.wav", headers=headers_a)
+        assert res_traversal1.status_code == 400
+        assert "path traversal" in res_traversal1.json()["detail"].lower()
+
+        res_traversal2 = await client.get("/v1/audio/subdir/secret.wav", headers=headers_a)
+        assert res_traversal2.status_code == 400
+        assert "path traversal" in res_traversal2.json()["detail"].lower()
+
+        # 5. Cross-tenant deletion rejection:
+        # Tenant B attempts to delete Tenant A's voice -> 404
+        res_del_b = await client.delete(f"/v1/voices/{voice_a_id}", headers=headers_b)
+        assert res_del_b.status_code == 404
+
+        # Tenant A deletes own voice -> 200 OK
+        res_del_a = await client.delete(f"/v1/voices/{voice_a_id}", headers=headers_a)
+        assert res_del_a.status_code == 200
+        assert res_del_a.json()["status"] in ("purged", "purge_pending")
+
+
+@pytest.mark.asyncio
+async def test_tenant_key_rotation_and_revocation():
+    """W2 Proof: Tenant key rotation, listing, and revocation lifecycle.
+    Revoked keys return 401 Unauthorized immediately.
+    """
+    from app.main import app
+    from app.storage.database import async_session
+    from app.storage.models import TenantApiKey
+    from app.core.auth import hash_api_key
+
+    root_token = "root_token_tenant_gamma_11111"
+    async with async_session() as session:
+        key_root = TenantApiKey(
+            id="key_root_gamma",
+            tenant_id="tenant_gamma",
+            key_hash=hash_api_key(root_token),
+            name="Gamma Primary Key",
+            is_active=True
+        )
+        session.add(key_root)
+        await session.commit()
+
+    headers_gamma = {"Authorization": f"Bearer {root_token}"}
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Rotate / create new key for tenant_gamma
+        res_new_key = await client.post(
+            "/v1/tenants/keys",
+            headers=headers_gamma,
+            json={"name": "Gamma Secondary Key"}
+        )
+        assert res_new_key.status_code == 200
+        key_data = res_new_key.json()
+        assert key_data["tenant_id"] == "tenant_gamma"
+        new_key_id = key_data["id"]
+        new_token = key_data["api_key"]
+        assert new_token.startswith("vk_")
+
+        # 2. Authenticate using new token
+        headers_new = {"Authorization": f"Bearer {new_token}"}
+        res_list = await client.get("/v1/voices", headers=headers_new)
+        assert res_list.status_code == 200
+
+        # 3. List keys for tenant
+        res_keys = await client.get("/v1/tenants/keys", headers=headers_new)
+        assert res_keys.status_code == 200
+        key_ids = [k["id"] for k in res_keys.json()["keys"]]
+        assert new_key_id in key_ids
+
+        # 4. Revoke new key
+        res_revoke = await client.post(f"/v1/tenants/keys/{new_key_id}/revoke", headers=headers_gamma)
+        assert res_revoke.status_code == 200
+        assert res_revoke.json()["status"] == "revoked"
+
+        # 5. Authenticate with revoked key -> 401 UNAUTHORIZED
+        res_revoked_call = await client.get("/v1/voices", headers=headers_new)
+        assert res_revoked_call.status_code == 401
+
+        # 6. Forged key -> 401 UNAUTHORIZED
+        res_forged = await client.get("/v1/voices", headers={"Authorization": "Bearer forged_token_invalid"})
+        assert res_forged.status_code == 401
 
 
 

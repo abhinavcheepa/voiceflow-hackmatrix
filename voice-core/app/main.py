@@ -1,7 +1,8 @@
 import logging
 import sys
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends
+from fastapi import FastAPI, Depends, Request, HTTPException, status
+from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings, validate_environment_safety
@@ -30,6 +31,32 @@ async def lifespan(app: FastAPI):
         from app.storage.database import init_db
         await init_db()
     else:
+        # Check that the running DB's alembic revision matches the repository head revision
+        from alembic.config import Config
+        from alembic.script import ScriptDirectory
+        from alembic.migration import MigrationContext
+        from app.storage.database import engine
+        import os
+
+        def _check_revision(connection):
+            context = MigrationContext.configure(connection)
+            current_rev = context.get_current_revision()
+            base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            alembic_ini_path = os.path.join(base_dir, "alembic.ini")
+            if not os.path.exists(alembic_ini_path):
+                alembic_ini_path = "alembic.ini"
+            alembic_cfg = Config(alembic_ini_path)
+            script = ScriptDirectory.from_config(alembic_cfg)
+            head_rev = script.get_current_head()
+            if current_rev != head_rev:
+                raise RuntimeError(
+                    f"Database schema revision mismatch: DB is at {current_rev}, repo head is at {head_rev}. "
+                    f"Run 'alembic upgrade head' before starting the service."
+                )
+
+        async with engine.connect() as conn:
+            await conn.run_sync(_check_revision)
+
         # Validate stock mappings against registered provider set in production
         from app.storage.database import validate_stock_mappings
         await validate_stock_mappings()
@@ -92,6 +119,7 @@ def create_app() -> FastAPI:
     from app.api.v1.tts import router as tts_router
     from app.api.v1.voices import router as voices_router
     from app.api.v1.providers import router as providers_router
+    from app.api.v1.tenants import router as tenants_router
 
     app.include_router(
         stt_router,
@@ -113,6 +141,57 @@ def create_app() -> FastAPI:
         prefix="/v1",
         dependencies=[Depends(verify_api_key)],
     )
+    app.include_router(
+        tenants_router,
+        prefix="/v1",
+        dependencies=[Depends(verify_api_key)],
+    )
+
+    # Secure Audio Asset Endpoint with Tenant Isolation and Path Traversal Protection
+    @app.get("/v1/audio/{filename:path}", tags=["Audio"])
+    async def get_audio_file(
+        filename: str,
+        request: Request,
+        _token: str = Depends(verify_api_key),
+    ):
+        import os
+        # Reject directory traversal attempts and dangerous characters
+        if ".." in filename or "/" in filename or "\\" in filename or "\x00" in filename:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid audio filename: path traversal characters detected."
+            )
+
+        from app.core.auth import get_current_tenant_id
+        from app.storage.database import async_session
+        from app.storage.models import AudioAsset
+        from sqlalchemy import select
+
+        tenant_id = get_current_tenant_id(request)
+
+        async with async_session() as session:
+            # Match filename in path, strictly scoped by tenant_id
+            q = select(AudioAsset).where(
+                AudioAsset.tenant_id == tenant_id,
+                AudioAsset.path.like(f"%{filename}")
+            )
+            res = await session.execute(q)
+            asset = res.scalars().first()
+
+        if not asset or not os.path.exists(asset.path):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Audio file not found or unauthorized."
+            )
+
+        # Content-Type mapping
+        media_type = "audio/ogg"
+        if filename.endswith(".wav"):
+            media_type = "audio/wav"
+        elif filename.endswith(".mp3"):
+            media_type = "audio/mpeg"
+
+        return FileResponse(asset.path, media_type=media_type)
 
     return app
 

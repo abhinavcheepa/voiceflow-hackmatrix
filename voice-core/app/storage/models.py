@@ -90,4 +90,17 @@ class AudioAsset(Base):
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
+class TenantApiKey(Base):
+    __tablename__ = "tenant_api_keys"
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(64), nullable=False, index=True)
+    key_hash = Column(String(64), nullable=False, unique=True, index=True)
+    name = Column(String(128), nullable=False, default="Default Key")
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    revoked_at = Column(DateTime, nullable=True)
+
+
+
 
