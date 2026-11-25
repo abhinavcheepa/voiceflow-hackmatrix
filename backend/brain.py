@@ -46,6 +46,9 @@ CHAT_API_KEY = os.getenv("CHAT_API_KEY") or GROQ_KEY
 CHAT_MODEL = os.getenv("CHAT_MODEL") or "openai/gpt-oss-20b"
 MAX_REPLY_TOKENS = int(os.getenv("MAX_REPLY_TOKENS") or 400)
 
+ALLOW_EXTERNAL_STT = os.getenv("ALLOW_EXTERNAL_STT", "false").lower() in ("true", "1", "yes")
+ALLOW_EXTERNAL_LLM = os.getenv("ALLOW_EXTERNAL_LLM", "false").lower() in ("true", "1", "yes")
+
 
 def _is_reasoning(model: str) -> bool:
     """Reasoning models spend part of max_tokens thinking before writing."""
@@ -513,6 +516,8 @@ def _rate_limit_reason(r: httpx.Response) -> str:
 
 async def _post(client: httpx.AsyncClient, url: str, **kwargs) -> httpx.Response:
     """POST and wait out rate limits. Any other error raises as usual."""
+    if not ALLOW_EXTERNAL_LLM and ("api.groq.com" in url or "api.openai.com" in url):
+        raise RuntimeError("External LLM disabled by policy (ALLOW_EXTERNAL_LLM=false).")
     for attempt in range(RATE_LIMIT_TRIES):
         r = await client.post(url, **kwargs)
         if r.status_code == 404 and url.endswith("/chat/completions"):
@@ -678,6 +683,24 @@ async def transcribe_detailed(
         last_stt_reason = "ok"
         return cleaned, "valid", "ok"
 
+    if not ALLOW_EXTERNAL_STT:
+        # Route inbound WhatsApp voice-note STT through voice-core local faster-whisper
+        try:
+            from voice_core_client import voice_core_client
+            vc_res = await voice_core_client.transcribe(audio, language=language or "auto")
+            raw_text = vc_res.get("text", "")
+            cleaned = _clean(raw_text)
+            last_stt_status = "valid" if cleaned else "silence"
+            last_stt_reason = "voice_core_ok" if cleaned else "voice_core_empty"
+            return cleaned, last_stt_status, last_stt_reason
+        except Exception as vc_err:
+            log.info("voice-core transcription attempted, falling back to local faster-whisper (%s)", vc_err)
+            if _local_stt_available():
+                raw_text = await asyncio.to_thread(_transcribe_local, audio, vocab, language, fallback_language)
+                cleaned = _clean(raw_text)
+                return cleaned, "valid" if cleaned else "silence", "local_ok" if cleaned else "local_empty"
+            raise RuntimeError(f"Local voice-core STT unavailable and ALLOW_EXTERNAL_STT=false: {vc_err}")
+
     try:
         raw_text, status, reason = await _transcribe_groq_detailed(audio, filename, vocab, language, fallback_language)
         if vocab and _echoes_vocab(raw_text, vocab):
@@ -751,6 +774,8 @@ async def _transcribe_groq_detailed(
     language: str | None = None,
     fallback_language: str | None = None,
 ) -> tuple[str, str, str]:
+    if not ALLOW_EXTERNAL_STT:
+        raise RuntimeError("External STT disabled by policy (ALLOW_EXTERNAL_STT=false).")
     effective_fb = _effective_fallback_lang(fallback_language)
     prompt_hint = f"Hindi, English, Hinglish conversation: Namaste, Hello. {vocab}".strip()[:VOCAB_CHARS]
 
