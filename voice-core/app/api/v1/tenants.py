@@ -30,8 +30,13 @@ class KeyResponsePayload(BaseModel):
 @router.post("/tenants/keys")
 async def create_tenant_key(payload: CreateKeyPayload, request: Request):
     caller_tenant_id = get_current_tenant_id(request)
-    # If caller specifies a tenant_id, only allowed if caller is admin/default or matching
-    target_tenant = payload.tenant_id if (payload.tenant_id and caller_tenant_id == "default") else caller_tenant_id
+    # Tenant keys must NOT create tenants or create keys for other tenants
+    if payload.tenant_id and payload.tenant_id != caller_tenant_id and caller_tenant_id != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant API keys cannot provision keys for other tenants or create tenants."
+        )
+    target_tenant = caller_tenant_id
 
     raw_key = f"vk_{secrets.token_urlsafe(32)}"
     key_h = hash_api_key(raw_key)

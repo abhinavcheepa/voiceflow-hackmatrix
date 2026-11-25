@@ -90,6 +90,14 @@ class AudioAsset(Base):
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
+class Tenant(Base):
+    __tablename__ = "tenants"
+
+    id = Column(String(64), primary_key=True)
+    name = Column(String(128), nullable=False)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
 class TenantApiKey(Base):
     __tablename__ = "tenant_api_keys"
 
