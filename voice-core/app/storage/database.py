@@ -29,11 +29,19 @@ async def get_db():
         yield session
 
 
+def get_registered_tts_providers() -> set[str]:
+    """Dynamically derives all registered TTS provider names from TTSRouter."""
+    from app.providers.tts_router import TTSRouter
+    router = TTSRouter()
+    return {router.chatterbox.name, router.sarvam.name, router.elevenlabs.name}
+
+
 REGISTERED_TTS_PROVIDERS = {"sarvam_bulbul", "elevenlabs", "chatterbox_gpu"}
 
 
 async def validate_stock_mappings():
     """Validates that all active stock voice mappings correspond strictly to registered providers."""
+    registered = get_registered_tts_providers()
     from app.storage.models import StockVoiceMapping
     from sqlalchemy import select
     async with async_session() as session:
@@ -41,9 +49,9 @@ async def validate_stock_mappings():
         res = await session.execute(q)
         mappings = res.scalars().all()
         for m in mappings:
-            if m.provider_name not in REGISTERED_TTS_PROVIDERS:
+            if m.provider_name not in registered:
                 raise ValueError(
-                    f"Invalid stock voice mapping '{m.id}': provider '{m.provider_name}' is not in registered providers {REGISTERED_TTS_PROVIDERS}."
+                    f"Invalid stock voice mapping '{m.id}': provider '{m.provider_name}' is not in registered providers {registered}."
                 )
 
 

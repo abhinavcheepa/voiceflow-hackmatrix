@@ -516,8 +516,25 @@ def _rate_limit_reason(r: httpx.Response) -> str:
 
 async def _post(client: httpx.AsyncClient, url: str, **kwargs) -> httpx.Response:
     """POST and wait out rate limits. Any other error raises as usual."""
-    if not ALLOW_EXTERNAL_LLM and ("api.groq.com" in url or "api.openai.com" in url):
-        raise RuntimeError("External LLM disabled by policy (ALLOW_EXTERNAL_LLM=false).")
+    if not ALLOW_EXTERNAL_LLM:
+        import urllib.parse
+        parsed = urllib.parse.urlparse(url)
+        host = (parsed.hostname or "").lower()
+        allowed_hosts = {
+            "localhost",
+            "127.0.0.1",
+            "::1",
+            "voice-core-api",
+            "voice-core-worker",
+            "ollama",
+            "vllm",
+            "host.docker.internal",
+        }
+        if host not in allowed_hosts:
+            raise RuntimeError(
+                f"External LLM host '{host}' disabled by policy (ALLOW_EXTERNAL_LLM=false). "
+                f"Only local/compose services ({sorted(allowed_hosts)}) are permitted."
+            )
     for attempt in range(RATE_LIMIT_TRIES):
         r = await client.post(url, **kwargs)
         if r.status_code == 404 and url.endswith("/chat/completions"):
