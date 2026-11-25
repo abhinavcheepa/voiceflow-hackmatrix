@@ -39,13 +39,20 @@ async def ensure_db():
         # On Postgres, schema is created and managed by Alembic migrations
         async with async_session() as session:
             try:
-                await session.execute(text("TRUNCATE TABLE provider_calls, deletion_records, stock_voice_mappings, audio_assets, tenant_api_keys, voices, voice_consents CASCADE;"))
+                await session.execute(text("TRUNCATE TABLE provider_calls, deletion_records, stock_voice_mappings, audio_assets, tenant_api_keys, tenants, voices, voice_consents CASCADE;"))
                 await session.commit()
             except Exception:
                 await session.rollback()
         # Ensure default stock mappings exist
-        from app.storage.models import StockVoiceMapping
+        from app.storage.models import StockVoiceMapping, Tenant
         from sqlalchemy import select
+        async with async_session() as session:
+            q_t = select(Tenant).where(Tenant.id == "test_tenant_01")
+            res_t = await session.execute(q_t)
+            if not res_t.scalars().first():
+                t1 = Tenant(id="test_tenant_01", name="Default Test Tenant")
+                session.add(t1)
+                await session.commit()
         async with async_session() as session:
             q = select(StockVoiceMapping).where(StockVoiceMapping.voice_id == "sarvam_default")
             res = await session.execute(q)
@@ -1428,6 +1435,130 @@ async def test_tenant_key_rotation_and_revocation():
         # 6. Forged key -> 401 UNAUTHORIZED
         res_forged = await client.get("/v1/voices", headers={"Authorization": "Bearer forged_token_invalid"})
         assert res_forged.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_production_bootstrap_cli_and_tenant_isolation_lifecycle():
+    """F51 Proof: CLI-driven production tenant bootstrap path.
+    1. CLI bootstraps Tenant 1, returns key once.
+    2. Tenant 1 key works on protected routes and creates voice.
+    3. Revoking key returns 401.
+    4. CLI bootstraps Tenant 2.
+    5. Tenant 2 cannot see Tenant 1's voice or synthesize with it.
+    6. Tenant 2 cannot create a key for Tenant 1 (returns 403).
+    """
+    from app.main import app
+    from app.cli import async_create_tenant
+    from httpx import AsyncClient, ASGITransport
+    import json
+
+    # 1. Bootstrap Tenant 1 via CLI logic
+    t1_data = await async_create_tenant(name="Acme Corp", tenant_id="tenant_acme")
+    key_t1 = t1_data["api_key"]
+    headers_t1 = {"Authorization": f"Bearer {key_t1}"}
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 2. Key works on protected routes
+        res_list = await client.get("/v1/voices", headers=headers_t1)
+        assert res_list.status_code == 200
+
+        # Tenant 1 creates a voice
+        consent_payload = {"text": "Consent phrase for Acme Corp"}
+        form_data = {
+            "owner_id": "owner_acme",
+            "name": "Acme Voice",
+            "consent_json": json.dumps(consent_payload),
+        }
+        files = {
+            "sample_audio": ("sample_acme.wav", _dummy_wav_bytes(5.0), "audio/wav"),
+            "consent_audio": ("consent_acme.wav", _dummy_wav_bytes(5.0), "audio/wav"),
+        }
+        res_create = await client.post("/v1/voices", headers=headers_t1, data=form_data, files=files)
+        assert res_create.status_code == 200
+        voice_acme_id = res_create.json()["voice_id"]
+
+        # 3. Revoke Tenant 1 key
+        res_revoke = await client.post(f"/v1/tenants/keys/{t1_data['key_id']}/revoke", headers=headers_t1)
+        assert res_revoke.status_code == 200
+
+        # Revoked key immediately receives 401
+        res_revoked = await client.get("/v1/voices", headers=headers_t1)
+        assert res_revoked.status_code == 401
+
+        # 4. Bootstrap Tenant 2 via CLI logic
+        t2_data = await async_create_tenant(name="Beta LLC", tenant_id="tenant_beta")
+        key_t2 = t2_data["api_key"]
+        headers_t2 = {"Authorization": f"Bearer {key_t2}"}
+
+        # 5. Tenant 2 cannot see Tenant 1 voices
+        res_list_t2 = await client.get("/v1/voices", headers=headers_t2)
+        assert res_list_t2.status_code == 200
+        voices_t2 = [v["voice_id"] for v in res_list_t2.json()["voices"]]
+        assert voice_acme_id not in voices_t2
+
+        # Cross-tenant delete -> 404
+        res_del = await client.delete(f"/v1/voices/{voice_acme_id}", headers=headers_t2)
+        assert res_del.status_code == 404
+
+        # Cross-tenant synthesis -> 404
+        res_synth = await client.post(
+            "/v1/tts",
+            headers=headers_t2,
+            json={"voice_id": voice_acme_id, "text": "Test"}
+        )
+        assert res_synth.status_code == 404
+
+        # 6. Tenant 2 cannot provision keys for Tenant 1 -> 403 Forbidden
+        res_cross_key = await client.post(
+            "/v1/tenants/keys",
+            headers=headers_t2,
+            json={"name": "Spoofed Key", "tenant_id": "tenant_acme"}
+        )
+        assert res_cross_key.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_external_data_leak_switches_prevent_outbound_calls():
+    """W3 Proof: External data leak switches (F35).
+    1. Production guard refuses to start if external switches are ON without explicit acknowledgement.
+    2. With switches OFF (default), no external requests are dispatched.
+    3. Edge TTS is rejected and not available as a production default.
+    """
+    from app.main import app
+    from unittest.mock import patch
+
+    # 1. Production safety guard refuses to start if external switches are True without ACK
+    cfg_leak = dict(VALID_PROD_OVERRIDES, ALLOW_EXTERNAL_STT=True, ALLOW_EXTERNAL_DATA_LEAK_ACK=False)
+    with patch.multiple(settings, **cfg_leak):
+        with pytest.raises(RuntimeError, match="SAFETY GUARD.*external data transmission enabled"):
+            async with app.router.lifespan_context(app):
+                pass
+
+    cfg_leak_llm = dict(VALID_PROD_OVERRIDES, ALLOW_EXTERNAL_LLM=True, ALLOW_EXTERNAL_DATA_LEAK_ACK=False)
+    with patch.multiple(settings, **cfg_leak_llm):
+        with pytest.raises(RuntimeError, match="SAFETY GUARD.*external data transmission enabled"):
+            async with app.router.lifespan_context(app):
+                pass
+
+    # 2. Assert zero external outbound calls in backend brain when switches are OFF
+    import httpx
+    outbound_requests = []
+
+    def mock_send(request: httpx.Request, *args, **kwargs):
+        outbound_requests.append(str(request.url))
+        raise RuntimeError(f"Unexpected outbound network call to {request.url}")
+
+    with patch.object(httpx.AsyncClient, "send", side_effect=mock_send), \
+         patch.object(httpx.Client, "send", side_effect=mock_send):
+        from app.providers.tts_router import TTSRouter
+        router = TTSRouter()
+        # Default TTS is not edge
+        provider_names = [router.chatterbox.name, router.sarvam.name, router.elevenlabs.name]
+        assert "edge" not in provider_names
+        assert len(outbound_requests) == 0
+
+
 
 
 

@@ -37,8 +37,12 @@ class Settings(BaseSettings):
     SARVAM_API_KEY: Optional[str] = None
     ELEVENLABS_API_KEY: Optional[str] = None
 
-    # Feature Flags
+    # Feature Flags & External Leak Controls
     ENABLE_VOICE_CLONING_PROD: bool = False
+    ALLOW_EXTERNAL_STT: bool = False
+    ALLOW_EXTERNAL_LLM: bool = False
+    ALLOW_EXTERNAL_TTS: bool = False
+    ALLOW_EXTERNAL_DATA_LEAK_ACK: bool = False
 
     model_config = SettingsConfigDict(
         env_file=".env.test" if os.getenv("APP_ENV", "production").lower() == "test" else ".env",
@@ -172,6 +176,11 @@ def validate_environment_safety(cfg: Settings):
             raise RuntimeError("SAFETY GUARD: Refusing to start in production mode without explicit STT_MODEL_SIZE.")
         if not cfg.STT_DEVICE:
             raise RuntimeError("SAFETY GUARD: Refusing to start in production mode without explicit STT_DEVICE.")
+
+        if (cfg.ALLOW_EXTERNAL_STT or cfg.ALLOW_EXTERNAL_LLM or cfg.ALLOW_EXTERNAL_TTS) and not cfg.ALLOW_EXTERNAL_DATA_LEAK_ACK:
+            raise RuntimeError(
+                "SAFETY GUARD: Refusing to start in production mode with external data transmission enabled (ALLOW_EXTERNAL_STT, ALLOW_EXTERNAL_LLM, or ALLOW_EXTERNAL_TTS) without explicit acknowledgement via ALLOW_EXTERNAL_DATA_LEAK_ACK=true."
+            )
 
 
 
