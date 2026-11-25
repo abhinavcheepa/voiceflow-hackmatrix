@@ -46,6 +46,21 @@ class SarvamTTSProvider(TTSProvider):
 
     async def synthesize(self, config: TTSConfig) -> TTSResult:
         start_t = time.perf_counter()
+        if not settings.ALLOW_EXTERNAL_TTS:
+            if settings.is_test:
+                wav_bytes = _generate_synthetic_tone(duration_sec=1.8)
+                output_audio = convert_wav_to_ogg_opus(wav_bytes) if config.format == "ogg_opus" else wav_bytes
+                latency = int((time.perf_counter() - start_t) * 1000)
+                return TTSResult(
+                    audio_bytes=output_audio,
+                    format=config.format,
+                    duration_seconds=1.8,
+                    provider="mock",
+                    is_mock=True,
+                    latency_ms=latency
+                )
+            raise ProviderUnavailable("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false).")
+
         if not settings.SARVAM_API_KEY:
             if settings.is_test:
                 wav_bytes = _generate_synthetic_tone(duration_sec=1.8)
@@ -133,6 +148,21 @@ class ElevenLabsTTSProvider(TTSProvider):
 
     async def synthesize(self, config: TTSConfig) -> TTSResult:
         start_t = time.perf_counter()
+        if not settings.ALLOW_EXTERNAL_TTS:
+            if settings.is_test:
+                wav_bytes = _generate_synthetic_tone(duration_sec=2.0)
+                output_audio = convert_wav_to_ogg_opus(wav_bytes) if config.format == "ogg_opus" else wav_bytes
+                latency = int((time.perf_counter() - start_t) * 1000)
+                return TTSResult(
+                    audio_bytes=output_audio,
+                    format=config.format,
+                    duration_seconds=2.0,
+                    provider="mock",
+                    is_mock=True,
+                    latency_ms=latency
+                )
+            raise ProviderUnavailable("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false).")
+
         if not settings.ELEVENLABS_API_KEY:
             if settings.is_test:
                 wav_bytes = _generate_synthetic_tone(duration_sec=2.0)

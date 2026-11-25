@@ -8,3 +8,4 @@ services:
   voice-core-worker:
     volumes:
       - .:/app
+

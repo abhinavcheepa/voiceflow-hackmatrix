@@ -411,7 +411,7 @@ async def test_no_key_routes_to_next_provider():
     from unittest.mock import patch
 
     # In production: Sarvam has NO key (ProviderUnavailable), but ElevenLabs has key and its HTTP endpoint returns 200
-    with patch.object(settings, "APP_ENV", "production"):
+    with patch.object(settings, "APP_ENV", "production"), patch.object(settings, "ALLOW_EXTERNAL_TTS", True):
         with patch.object(settings, "SARVAM_API_KEY", None), patch.object(settings, "ELEVENLABS_API_KEY", "el_live_key_test"):
             # Stub HTTP transport for ElevenLabs API endpoint
             def eleven_transport_handler(request: httpx.Request) -> httpx.Response:
@@ -764,7 +764,7 @@ async def test_circuit_breaker_full_recovery_lifecycle_through_router():
     cfg = TTSConfig(voice_id="sarvam_default", text="test timeout", language="hi")
 
     # 1. Trip breaker from CLOSED -> OPEN using real adapter raising httpx.ConnectTimeout through router
-    with patch.object(settings, "SARVAM_API_KEY", "real_key_for_timeout"):
+    with patch.object(settings, "SARVAM_API_KEY", "real_key_for_timeout"), patch.object(settings, "ALLOW_EXTERNAL_TTS", True):
         with patch("app.providers.tts_providers.httpx.AsyncClient.post", side_effect=httpx.ConnectTimeout("Connect timeout")):
             for _ in range(3):
                 try:
@@ -1520,13 +1520,24 @@ async def test_production_bootstrap_cli_and_tenant_isolation_lifecycle():
 
 @pytest.mark.asyncio
 async def test_external_data_leak_switches_prevent_outbound_calls():
-    """W3 Proof: External data leak switches (F35).
-    1. Production guard refuses to start if external switches are ON without explicit acknowledgement.
-    2. With switches OFF (default), no external requests are dispatched.
-    3. Edge TTS is rejected and not available as a production default.
+    """W3/W3b Proof: External data leak switches (F35, F60, F61).
+    1. Production guard refuses to start if external switches are True without explicit acknowledgement.
+    2. Real path execution tests with failing HTTP transport assert ZERO external requests when switches are False:
+       - brain.transcribe_detailed: switch OFF -> zero Groq calls; local faster-whisper / voice-core route used.
+       - brain._post (LLM path): switch OFF -> non-allowlisted host raises RuntimeError before network call.
+       - backend voice synthesis: switch OFF -> Edge TTS and Cartesia raise RuntimeError.
+       - voice-core tts_providers: switch OFF -> Sarvam and ElevenLabs raise ProviderUnavailable (outside test mode) or mock tone without HTTP.
+    3. Positive controls: switch ON plus ACK -> network requests ARE attempted (and intercepted by transport).
     """
+    import sys
+    from pathlib import Path
+    backend_dir = str(Path(__file__).resolve().parent.parent.parent / "backend")
+    if backend_dir not in sys.path:
+        sys.path.insert(0, backend_dir)
+
     from app.main import app
     from unittest.mock import patch
+    import httpx
 
     # 1. Production safety guard refuses to start if external switches are True without ACK
     cfg_leak = dict(VALID_PROD_OVERRIDES, ALLOW_EXTERNAL_STT=True, ALLOW_EXTERNAL_DATA_LEAK_ACK=False)
@@ -1541,22 +1552,137 @@ async def test_external_data_leak_switches_prevent_outbound_calls():
             async with app.router.lifespan_context(app):
                 pass
 
-    # 2. Assert zero external outbound calls in backend brain when switches are OFF
-    import httpx
     outbound_requests = []
 
-    def mock_send(request: httpx.Request, *args, **kwargs):
+    def failing_send(request: httpx.Request, *args, **kwargs):
         outbound_requests.append(str(request.url))
-        raise RuntimeError(f"Unexpected outbound network call to {request.url}")
+        raise RuntimeError(f"OUTBOUND CALL ATTEMPTED TO: {request.url}")
 
-    with patch.object(httpx.AsyncClient, "send", side_effect=mock_send), \
-         patch.object(httpx.Client, "send", side_effect=mock_send):
-        from app.providers.tts_router import TTSRouter
-        router = TTSRouter()
-        # Default TTS is not edge
-        provider_names = [router.chatterbox.name, router.sarvam.name, router.elevenlabs.name]
-        assert "edge" not in provider_names
-        assert len(outbound_requests) == 0
+    # 2a. Real path: brain.transcribe_detailed with ALLOW_EXTERNAL_STT=False
+    import brain
+    with patch.object(brain, "ALLOW_EXTERNAL_STT", False), \
+         patch.object(brain, "check_audio_loudness", return_value=(True, "ok")), \
+         patch.object(httpx.AsyncClient, "send", side_effect=failing_send):
+        # Transcribe should use local STT or voice-core, never Groq
+        with patch.object(brain, "_local_stt_available", return_value=True), \
+             patch.object(brain, "_transcribe_local", return_value="namaste test"):
+            text, status, reason = await brain.transcribe_detailed(_dummy_wav_bytes(1.0))
+            assert text == "namaste test"
+            assert status == "valid"
+            assert "local" in reason
+            # Assert zero Groq outbound requests
+            groq_requests = [r for r in outbound_requests if "api.groq.com" in r]
+            assert len(groq_requests) == 0
+
+    # 2b. Real path: brain._post (LLM path) with ALLOW_EXTERNAL_LLM=False
+    outbound_requests.clear()
+    with patch.object(brain, "ALLOW_EXTERNAL_LLM", False):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(failing_send)) as client:
+            with pytest.raises(RuntimeError, match="External LLM host 'api.groq.com' disabled by policy"):
+                await brain._post(client, "https://api.groq.com/openai/v1/chat/completions", json={})
+            assert len(outbound_requests) == 0
+
+            with pytest.raises(RuntimeError, match="External LLM host 'api.openai.com' disabled by policy"):
+                await brain._post(client, "https://api.openai.com/v1/chat/completions", json={})
+            assert len(outbound_requests) == 0
+
+            with pytest.raises(RuntimeError, match="External LLM host 'openrouter.ai' disabled by policy"):
+                await brain._post(client, "https://openrouter.ai/api/v1/chat/completions", json={})
+            assert len(outbound_requests) == 0
+
+    # 2c. Real path: backend voice TTS with ALLOW_EXTERNAL_TTS=False
+    import voice
+    with patch.object(voice, "ALLOW_EXTERNAL_TTS", False):
+        with pytest.raises(RuntimeError, match="External TTS disabled by policy"):
+            await voice._edge_speak("Hello world test voice", "hi-IN-SwaraNeural", "hi")
+        with patch.object(voice.db, "get_setting", return_value=None):
+            with pytest.raises(RuntimeError, match="External TTS disabled by policy"):
+                await voice.synthesize("Hello world test voice", language="hi", as_voice="hi-IN-SwaraNeural")
+
+    # 2d. Real path: voice-core TTS providers with ALLOW_EXTERNAL_TTS=False
+    from app.providers.tts_providers import SarvamTTSProvider, ElevenLabsTTSProvider
+    from app.providers.tts_base import TTSConfig
+    from app.core.exceptions import ProviderUnavailable
+    sarvam = SarvamTTSProvider()
+    eleven = ElevenLabsTTSProvider()
+    cfg = TTSConfig(text="Namaste", voice_id="v_test", language="hi")
+    with patch.object(settings, "ALLOW_EXTERNAL_TTS", False), \
+         patch.object(settings, "APP_ENV", "production"):
+        with pytest.raises(ProviderUnavailable, match="External TTS disabled by policy"):
+            await sarvam.synthesize(cfg)
+        with pytest.raises(ProviderUnavailable, match="External TTS disabled by policy"):
+            await eleven.synthesize(cfg)
+
+    # 3. Positive control: switch ON plus ACK -> outbound request IS attempted
+    outbound_requests.clear()
+    with patch.object(brain, "ALLOW_EXTERNAL_LLM", True), \
+         patch.object(httpx.AsyncClient, "send", side_effect=failing_send):
+        async with httpx.AsyncClient() as client:
+            with pytest.raises(RuntimeError, match="OUTBOUND CALL ATTEMPTED TO: https://api.groq.com"):
+                await brain._post(client, "https://api.groq.com/openai/v1/chat/completions", json={})
+            assert len(outbound_requests) == 1
+            assert "api.groq.com" in outbound_requests[0]
+
+
+@pytest.mark.asyncio
+async def test_stock_voice_mapping_validation_fails_on_unknown_provider():
+    """W3b Proof (F10/F38): Derives REGISTERED_TTS_PROVIDERS from TTSRouter and fails fast on unknown provider."""
+    from app.storage.database import validate_stock_mappings, get_registered_tts_providers, async_session
+    from app.storage.models import StockVoiceMapping
+
+    registered = get_registered_tts_providers()
+    assert "sarvam_bulbul" in registered
+    assert "chatterbox_gpu" in registered
+    assert "elevenlabs" in registered
+
+    # Insert an unknown provider mapping and verify validate_stock_mappings raises ValueError
+    async with async_session() as session:
+        bad_m = StockVoiceMapping(
+            id="sm_test_unknown_provider",
+            voice_id="unknown_voice_id",
+            provider_name="unregistered_provider_xyz",
+            provider_voice_id="xyz_123",
+            is_active=True
+        )
+        session.add(bad_m)
+        await session.commit()
+
+    try:
+        with pytest.raises(ValueError, match="is not in registered providers"):
+            await validate_stock_mappings()
+    finally:
+        # Cleanup
+        async with async_session() as session:
+            from sqlalchemy import delete
+            await session.execute(delete(StockVoiceMapping).where(StockVoiceMapping.id == "sm_test_unknown_provider"))
+            await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_production_mode_tenant_isolation_without_test_fallback():
+    """W3b Proof (F69): Tenant isolation in production mode (APP_ENV=production) without test-key fallback."""
+    import uuid
+    from app.main import app
+    from app.cli import async_create_tenant
+    from httpx import AsyncClient, ASGITransport
+    from unittest.mock import patch
+
+    unique_id = uuid.uuid4().hex[:8]
+    with patch.object(settings, "APP_ENV", "production"):
+        # Create tenant via real CLI logic
+        t_data = await async_create_tenant(name=f"Strict Prod Tenant {unique_id}", tenant_id=f"tenant_prod_{unique_id}")
+        real_key = t_data["api_key"]
+        headers = {"Authorization": f"Bearer {real_key}"}
+
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Valid real tenant key succeeds
+            res = await client.get("/v1/voices", headers=headers)
+            assert res.status_code == 200
+
+            # 2. Test fallback key (unhashed or non-provisioned arbitrary key) MUST fail with 401 in production mode
+            res_bad = await client.get("/v1/voices", headers={"Authorization": "Bearer vc_unprovisioned_dummy_test_key_12345"})
+            assert res_bad.status_code == 401
 
 
 

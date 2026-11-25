@@ -1,3 +1,4 @@
+import os
 import logging
 from typing import Optional, Dict, Any
 import httpx
@@ -6,9 +7,15 @@ logger = logging.getLogger("voiceflow.voice_core_client")
 
 
 class VoiceCoreClient:
-    def __init__(self, base_url: str = "http://127.0.0.1:8200", api_key: str = "vc_test_secret_key_12345678901234567890"):
-        self.base_url = base_url.rstrip("/")
-        self.api_key = api_key
+    def __init__(
+        self,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+    ):
+        self.base_url = (base_url or os.getenv("VOICE_CORE_URL") or "http://127.0.0.1:8200").rstrip("/")
+        # In production, VOICE_CORE_API_KEY must be a valid tenant key (vk_...) provisioned via CLI:
+        # python -m app.cli create-tenant --name "Backend Tenant"
+        self.api_key = api_key or os.getenv("VOICE_CORE_API_KEY") or "vc_test_secret_key_12345678901234567890"
         self.headers = {
             "Authorization": f"Bearer {self.api_key}",
             "X-Tenant-ID": "default",

@@ -85,6 +85,8 @@ class TTSCircuitBreaker:
 
 circuit_breaker = TTSCircuitBreaker()
 
+ALLOW_EXTERNAL_TTS = os.getenv("ALLOW_EXTERNAL_TTS", "false").lower() in ("true", "1", "yes")
+
 PROVIDER = (os.getenv("VOICE_PROVIDER") or "edge").lower()
 
 VOICE_ID_KEY = "voice_id"
@@ -590,6 +592,8 @@ async def synthesize(text: str, language: str | None = None,
             log.info("Reply voice requested: clone %s (locale: %s)", vid, locale)
             audio = await _clone_speak(text, vid, locale, prosody=effective_prosody)
         elif PROVIDER == "magpie" or vid.startswith("Magpie"):
+            if not ALLOW_EXTERNAL_TTS:
+                raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). NVIDIA Magpie TTS connects to external cloud endpoints.")
             log.info("Reply synthesized using Magpie voice: %s (locale: %s)", vid, locale)
             audio = await _magpie_speak(text, vid, locale)
         elif PROVIDER == EDGE_MODEL:
@@ -601,12 +605,21 @@ async def synthesize(text: str, language: str | None = None,
             except Exception as edge_err:
                 nv_enabled = os.getenv("NVIDIA_ENABLED", "0").lower() in ("1", "true", "yes")
                 if nv_enabled and os.getenv("NVIDIA_KEY_TTS"):
+                    if not ALLOW_EXTERNAL_TTS:
+                        raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false).") from edge_err
                     log.warning("Edge TTS failed (%s), attempting Magpie TTS fallback", edge_err)
                     audio = await _magpie_speak(text, vid, locale)
                 else:
                     raise
+        elif PROVIDER == "cartesia":
+            if not ALLOW_EXTERNAL_TTS:
+                raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Cartesia TTS connects to external cloud endpoints.")
+            log.info("Reply synthesized using Cartesia voice: %s (locale: %s)", vid, locale)
+            audio = await _cartesia_speak(text, vid, locale)
         else:
             log.info("Reply synthesized using Cartesia voice: %s (locale: %s)", vid, locale)
+            if not ALLOW_EXTERNAL_TTS:
+                raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false).")
             audio = await _cartesia_speak(text, vid, locale)
         circuit_breaker.record_success()
         return audio
@@ -690,6 +703,8 @@ def phrase_cache_size() -> int:
 
 
 async def _edge_speak(text: str, vid: str, locale: str, prosody: dict | None = None) -> bytes:
+    if not ALLOW_EXTERNAL_TTS:
+        raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Edge TTS connects to external cloud endpoints.")
     import edge_tts
 
     # An Edge voice only speaks its own language. If the caller switched, swap
