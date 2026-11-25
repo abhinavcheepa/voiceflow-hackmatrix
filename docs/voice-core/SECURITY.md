@@ -9,62 +9,53 @@
   - Validation: Constant-time comparison via `hmac.compare_digest` to prevent timing attacks.
 
 ### 1.2 Tenant Segregation & Access Control
-- Every API invocation must supply `X-Tenant-ID: <UUID>`.
-- Row-Level Security (RLS) is enforced in PostgreSQL:
-  ```sql
-  ALTER TABLE voices ENABLE ROW LEVEL SECURITY;
-  CREATE POLICY tenant_isolation_policy ON voices
-      USING (tenant_id = current_setting('app.current_tenant_id')::UUID);
-  ```
+- Every API invocation requires an authenticated per-tenant API key.
+- Tenant Isolation is enforced at the application and query layer:
+  - All database queries for voices, audio assets, and telemetry are strictly scoped by `tenant_id` resolved from the validated API key.
+  - Client-supplied `X-Tenant-ID` headers are ignored to prevent tenant spoofing.
 - Storage Segregation: Assets are compartmentalized by tenant prefixes:
-  `s3://voiceflow-assets/tenants/{tenant_id}/voices/{voice_id}/embedding.safetensors`
-- Service boundary blocks cross-tenant reads; attempting to synthesize audio using another tenant's `voice_id` returns `HTTP 403 Forbidden`.
+  `s3://voiceflow-assets/tenants/{tenant_id}/voices/{voice_id}/`
+- Service boundary blocks cross-tenant access; attempting to synthesize audio or retrieve assets belonging to another tenant returns `HTTP 404 Not Found`.
 
 ---
 
-## 2. Personal Data Protection (India DPDP Act 2023) & Legal Flags
+## 2. Personal Data Protection & Consent Workflows (Legal Review Pending)
 
 > [!CAUTION]
-> **FLAG FOR LEGAL COUNSEL REVIEW**: Voice biometric data constitutes sensitive personal identifiable information (PII) under India's Digital Personal Data Protection Act (DPDP Act 2023) and IT Act 2000. All consent workflows and data retention rules must undergo formal legal audit prior to production launch.
+> **FLAG FOR LEGAL COUNSEL REVIEW**: Voice biometric data constitutes sensitive personal identifiable information (PII). All consent workflows and data retention rules must undergo formal legal audit prior to production launch. No statutory compliance under DPDP Act 2023 or IT Act 2000 is claimed or verified at this stage.
 
-### 2.1 Statutory Acoustic Consent Declaration
-Before any voice clone model can be generated or utilized, the business owner must record the following mandatory declaration verbatim (in Hindi or English):
+### 2.1 Acoustic Consent Declaration (Draft - Subject to Legal Review)
+Before any voice clone model can be generated or utilized, the business owner must record the following declaration:
 
-> *"Main [Owner Name], [Business Name] ka maalik, VoiceFlow AI ko apni aawaaz clone karne aur grahakon ko automated WhatsApp voice notes va call par jawab dene ki poori anumati deta hoon. Main ise kabhi bhi dashboard se revoke kar sakta hoon."*
+> *"Main [Owner Name], [Business Name] ka maalik, VoiceFlow AI ko apni aawaaz clone karne aur grahakon ko automated WhatsApp voice notes va call par jawab dene ki anumati deta hoon. Main ise kabhi bhi dashboard se revoke kar sakta hoon."*
 >
-> *(English: "I [Owner Name], owner of [Business Name], hereby grant full consent to VoiceFlow AI to clone my voice for automated WhatsApp voice notes and phone calls to my customers. I retain the right to revoke this consent at any time.")*
+> *(English: "I [Owner Name], owner of [Business Name], hereby grant consent to VoiceFlow AI to clone my voice for automated WhatsApp voice notes and phone calls to my customers. I retain the right to revoke this consent at any time.")*
 
-### 2.2 Consent Verification Gate
-1. **Verbatim Transcript Match**: The recorded consent audio is transcribed via `faster-whisper`. Word Error Rate (WER) against the statutory declaration must be **< 0.15**.
-2. **Acoustic Speaker Similarity**: A cosine similarity score between the reference audio sample and the consent declaration audio must be **> 0.82**.
-3. **Immutable Consent Evidence**: The consent audio, timestamp, IP address, user-agent, and transcript are sealed into the `voice_consents` table with a cryptographic SHA-256 hash.
+### 2.2 Consent Verification Gate (Roadmap Implementation)
+1. **Consent Record**: Current core implementation persists `consent_text`, `sample_audio_sha256`, `consent_audio_sha256`, client IP, user agent, and timestamp into `voice_consents`.
+2. **Planned Verification Gates**:
+   - Verbatim transcript matching via STT against the recorded declaration.
+   - Acoustic speaker similarity verification against the reference sample.
+   - Cloning is blocked if consent record is missing or revoked.
 
 ### 2.3 Right to Erasure & Immediate Revocation
-- When an owner clicks "Revoke Consent" in the dashboard:
-  - Status is updated to `revoked` within **< 200ms**.
-  - All downstream TTS requests referencing the `voice_id` immediately fail with `HTTP 403 VOICE_CONSENT_INVALID`.
-  - Background worker deletes the `.safetensors` embedding and training WAVs from S3.
-  - Audit trail event `voice.consent.revoked` is permanently preserved.
+- When an owner revokes consent in the dashboard:
+  - Status is updated to `revoked`.
+  - All downstream TTS requests referencing the `voice_id` immediately fail with `HTTP 403 Forbidden` / `404 Not Found`.
+  - Background worker deletes associated audio files and database records.
 
 ---
 
-## 3. Synthetic Audio Watermarking & Provenance
+## 3. Synthetic Audio Watermarking & Provenance (Planned Architecture)
 
-To safeguard against deepfake abuse, misrepresentation, or fraudulent voice-note dissemination, `voice-core` injects synthetic watermarking on all generated speech:
+> [!NOTE]
+> Synthetic audio watermarking is a planned capability on the roadmap. It is not currently implemented in voice-core.
 
-1. **Inaudible Acoustic Watermark**:
-   - Injects high-frequency psychoacoustically masked spread-spectrum signals (e.g., AudioSeal / WavMark algorithm).
-   - Inaudible to human listeners on phone calls or WhatsApp speakers.
-   - Robust to lossy compression (MP3, OGG Opus, AAC) and downsampling to 8kHz/16kHz.
-2. **Embedded Cryptographic Metadata**:
-   - Audio metadata tags include:
-     - `X-VoiceFlow-Synthetic: true`
-     - `X-VoiceFlow-Tenant: {tenant_id}`
-     - `X-VoiceFlow-Timestamp: {ISO_8601}`
-     - `X-VoiceFlow-Signature: {HMAC_SHA256}`
-3. **Watermark Extraction API**:
-   - Endpoint: `POST /v1/watermark/verify`
-   - Accepts audio file and returns provenance confirmation: whether the audio was generated by VoiceFlow, the tenant identity, and exact creation timestamp.
+1. **Planned Acoustic Watermarking**:
+   - Psychoacoustically masked spread-spectrum signals (e.g., AudioSeal / WavMark algorithm).
+   - Robustness across lossy codecs (Opus, MP3).
+2. **Provenance Metadata**:
+   - Audio metadata tags indicating synthetic generation timestamp and tenant identifier.
 
 ---
 

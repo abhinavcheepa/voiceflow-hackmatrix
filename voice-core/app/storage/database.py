@@ -80,9 +80,15 @@ async def init_db():
 
     # Seed default test API key for test environment
     if settings.VOICE_CORE_API_KEY:
-        from app.storage.models import TenantApiKey
+        from app.storage.models import TenantApiKey, Tenant
         from app.core.auth import hash_api_key
         async with async_session() as session:
+            q_t = select(Tenant).where(Tenant.id == "test_tenant_01")
+            res_t = await session.execute(q_t)
+            if not res_t.scalars().first():
+                t1 = Tenant(id="test_tenant_01", name="Default Test Tenant")
+                session.add(t1)
+                await session.commit()
             key_h = hash_api_key(settings.VOICE_CORE_API_KEY)
             q_k = select(TenantApiKey).where(TenantApiKey.key_hash == key_h)
             res_k = await session.execute(q_k)

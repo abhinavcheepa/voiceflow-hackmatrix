@@ -1,5 +1,8 @@
 # voice-core Phased Implementation Roadmap (M0 - M6)
 
+> [!NOTE]
+> **ROADMAP STATUS NOTICE**: The milestones (M0 through M6) below represent the target engineering plan and architectural roadmap. They do not constitute completed, deployed, or certified capabilities unless explicitly backed by verified test executions in the codebase.
+
 ## Milestone Overview
 
 ```

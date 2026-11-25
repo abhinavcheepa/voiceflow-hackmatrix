@@ -1,0 +1,10 @@
+# Development Compose Override (Mounts local repository into containers)
+# Usage: docker compose -f docker-compose.yml -f docker-compose.dev.yml up
+services:
+  voice-core-api:
+    volumes:
+      - .:/app
+
+  voice-core-worker:
+    volumes:
+      - .:/app
