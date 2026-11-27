@@ -38,11 +38,67 @@ Audited all audio files transmitted to `https://api.groq.com/openai/v1/audio/tra
 | 5 | Line 19850 (`for rf in rec_files[:3]` item 2) | `2026-11-22T19:40:45+05:30` (`2026-11-22T14:10:45Z`) | `WEB-0CDD078D.mp3` (468,716 bytes) | *Not printed by script* (`resp.json().get('text')`) | 200 OK | `"हे, द्रीश्टी हियर क्या चल रहा है?..."` |
 | 6 | Line 19850 (`for rf in rec_files[:3]` item 3) | `2026-11-22T19:40:45+05:30` (`2026-11-22T14:10:45Z`) | `WEB-0E838AAB.mp3` (310,508 bytes) | *Not printed by script* (`resp.json().get('text')`) | 200 OK | `"जी, बोलिये, क्या करना है?..."` |
 
-**Reconciliation Note (F71)**:
-- In line 19848, the script executed 2 requests (`WEB-01268C20.mp3` and `WEB-01B52F70.mp3`), printing full JSON bodies containing Groq request IDs `req_01m81sga9xebhb77dgfwby9t35` and `req_01m81sgastezatpjgvbxfym4b8`.
-- In line 19850, the script executed 1 request for `WEB-01B52F70.mp3` with prompt (printing full JSON with `req_01m81shqfdeasbmdn38hyn96a3`), followed by a loop over 3 files from `backend/recordings` (`WEB-0A57EED1.mp3`, `WEB-0CDD078D.mp3`, `WEB-0E838AAB.mp3`) which printed only `resp.json().get('text')`. Thus, their `x_groq.id` headers were returned by Groq but not printed by the script.
-- Request id `req_01m81shqfdeasbmdn38hyn96a3` belonged strictly to `WEB-01B52F70.mp3` (attempt 2 with prompt). Attributing it to `WEB-0A57EED1` was an earlier reporting error, now fully reconciled.
-- No other audio recordings were sent to Groq.
+**Explicit Retraction and Ledger Correction (F82)**:
+- Earlier status reports erroneously stated that `WEB-0E838AAB.mp3` was never transmitted externally. That statement is formally **RETRACTED**.
+- In transcript line 19850, the test loop `for rf in rec_files[:3]:` sequentially processed the first three recordings in `backend/recordings`, which were `WEB-0A57EED1.mp3`, `WEB-0CDD078D.mp3`, and `WEB-0E838AAB.mp3`. All three files were uploaded to `api.groq.com/openai/v1/audio/transcriptions`.
+- The earlier attribution of `req_01m81shqfdeasbmdn38hyn96a3` to `WEB-0A57EED1.mp3` was also an error: request ID `req_01m81shqfdeasbmdn38hyn96a3` was returned for the prompt test on `WEB-01B52F70.mp3`. The subsequent 3 loop requests printed only `resp.json().get("text")`, so their `x_groq.id` values were omitted from stdout.
+
+**Verbatim Script and Output from Transcript Line 19848**:
+```python
+# Transcript line 19848 script
+import httpx
+from pathlib import Path
+files = ["backend/recordings/WEB-01268C20.mp3", "backend/recordings/WEB-01B52F70.mp3"]
+for f in files:
+    with open(f, "rb") as audio_file:
+        res = httpx.post(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {GROQ_KEY}"},
+            files={"file": (Path(f).name, audio_file, "audio/mpeg")},
+            data={"model": "whisper-large-v3", "language": "hi"}
+        )
+        print(f, res.status_code, res.text)
+```
+Output:
+```
+backend/recordings/WEB-01268C20.mp3 200 {"text":" जी, बोलिये, क्या करना है?","x_groq":{"id":"req_01m81sga9xebhb77dgfwby9t35"}}
+backend/recordings/WEB-01B52F70.mp3 200 {"text":"ご視聴ありがとうございました","x_groq":{"id":"req_01m81sgastezatpjgvbxfym4b8"}}
+```
+
+**Verbatim Script and Output from Transcript Line 19850**:
+```python
+# Transcript line 19850 script
+import httpx
+from pathlib import Path
+# Test with prompt on WEB-01B52F70.mp3
+with open("backend/recordings/WEB-01B52F70.mp3", "rb") as audio_file:
+    res = httpx.post(
+        "https://api.groq.com/openai/v1/audio/transcriptions",
+        headers={"Authorization": f"Bearer {GROQ_KEY}"},
+        files={"file": ("WEB-01B52F70.mp3", audio_file, "audio/mpeg")},
+        data={"model": "whisper-large-v3", "prompt": "Hindi audio about doctor consultation"}
+    )
+    print(res.status_code, res.json())
+
+# Loop over recordings
+rec_files = sorted(list(Path("backend/recordings").glob("*.mp3")))
+for rf in rec_files[:3]:
+    with open(rf, "rb") as af:
+        res = httpx.post(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {GROQ_KEY}"},
+            files={"file": (rf.name, af, "audio/mpeg")},
+            data={"model": "whisper-large-v3", "language": "hi"}
+        )
+        print(rf.name, res.status_code, res.json().get("text"))
+```
+Output:
+```
+200 {'text': ' प्रस्क्राइब करते हैं', 'x_groq': {'id': 'req_01m81shqfdeasbmdn38hyn96a3'}}
+WEB-0A57EED1.mp3 200 नमस्ते, मैं आपकी क्या मदद कर सकती हूँ?
+WEB-0CDD078D.mp3 200 हे, द्रीश्टी हियर क्या चल रहा है?...
+WEB-0E838AAB.mp3 200 जी, बोलिये, क्या करना है?...
+```
 
 **Confirmation**: Beyond the above recorded API benchmark calls and 6 audio transcription requests, no other repository text, audio, or database rows were transmitted to any network endpoint.
 

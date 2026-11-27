@@ -62,11 +62,14 @@ def main():
 
     if args.command == "create-tenant":
         res = asyncio.run(async_create_tenant(args.name, args.tenant_id))
+        key = res['api_key']
+        masked_key = f"{key[:7]}...{key[-4:]}"
         print("Tenant created successfully:")
         print(f"  Tenant ID: {res['tenant_id']}")
         print(f"  Name: {res['name']}")
         print(f"  Key ID: {res['key_id']}")
-        print(f"  API Key (shown once, store securely): {res['api_key']}")
+        print(f"  API Key (shown once, store securely): {key}")
+        print(f"  Key fingerprint: {masked_key}")
 
 
 if __name__ == "__main__":

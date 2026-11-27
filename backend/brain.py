@@ -38,16 +38,19 @@ if not GROQ_KEY and not os.getenv("CHAT_API_KEY"):
 # Defaults to Groq so one key covers both jobs.
 # `or` not a getenv default: a key present in .env but left blank returns "",
 # and getenv's default never fires. Blank must mean "use ours".
-CHAT_BASE_URL = os.getenv("CHAT_BASE_URL") or GROQ_URL
-CHAT_API_KEY = os.getenv("CHAT_API_KEY") or GROQ_KEY
+ALLOW_EXTERNAL_STT = os.getenv("ALLOW_EXTERNAL_STT", "false").lower() in ("true", "1", "yes")
+ALLOW_EXTERNAL_LLM = os.getenv("ALLOW_EXTERNAL_LLM", "false").lower() in ("true", "1", "yes")
+
+# Defaults to local OpenAI-compatible endpoint when external LLM is disabled.
+# Local endpoint options: Ollama (http://127.0.0.1:11434/v1), vLLM (http://127.0.0.1:8000/v1)
+DEFAULT_LOCAL_LLM_URL = "http://127.0.0.1:11434/v1"
+CHAT_BASE_URL = os.getenv("CHAT_BASE_URL") or (GROQ_URL if ALLOW_EXTERNAL_LLM else DEFAULT_LOCAL_LLM_URL)
+CHAT_API_KEY = os.getenv("CHAT_API_KEY") or (GROQ_KEY if ALLOW_EXTERNAL_LLM else "local-key")
 # Hosted models get retired with little warning — llama-3.3-70b-versatile was
 # the default here until Groq dropped it, and every reply started 404ing. If
 # replies stop, check this first: GET /v1/models lists what is actually served.
-CHAT_MODEL = os.getenv("CHAT_MODEL") or "openai/gpt-oss-20b"
+CHAT_MODEL = os.getenv("CHAT_MODEL") or ("openai/gpt-oss-20b" if ALLOW_EXTERNAL_LLM else "mistral")
 MAX_REPLY_TOKENS = int(os.getenv("MAX_REPLY_TOKENS") or 400)
-
-ALLOW_EXTERNAL_STT = os.getenv("ALLOW_EXTERNAL_STT", "false").lower() in ("true", "1", "yes")
-ALLOW_EXTERNAL_LLM = os.getenv("ALLOW_EXTERNAL_LLM", "false").lower() in ("true", "1", "yes")
 
 
 def _is_reasoning(model: str) -> bool:
@@ -492,7 +495,48 @@ async def close_http() -> None:
 _RETRY_IN = re.compile(r"try again in ([\d.]+)\s*s", re.I)
 
 
-def _rate_limit_wait(r: httpx.Response) -> float:
+async def check_llm_health() -> dict:
+    """Checks the health and availability of configured LLM endpoint."""
+    providers = chat_providers()
+    if not providers:
+        return {"status": "fail", "reason": "No LLM providers configured"}
+    primary = providers[0]
+    base = primary["base"]
+    key = primary["key"]
+    model = primary["model"]
+    try:
+        from outbound_http import get_policy_client
+        async with get_policy_client(purpose="llm", timeout=5.0) as client:
+            headers = {"Authorization": f"Bearer {key}"} if key else {}
+            r = await client.get(f"{base}/models", headers=headers)
+            if r.status_code == 200:
+                return {"status": "ok", "provider": base, "model": model}
+            return {"status": "degraded", "code": r.status_code, "detail": r.text[:100]}
+    except Exception as e:
+        return {"status": "degraded", "reason": str(e), "provider": base}
+
+
+def get_degraded_llm_reply(phone: str, message: str) -> str:
+    """Safe fallback reply when LLM is unavailable or offline."""
+    import datetime
+    owner_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or "Abhinav"
+    biz_name = db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or "VoiceFlow"
+    log.warning("LLM unavailable. Triggering safe degraded response and notifying owner for %s", db.mask_phone(phone))
+    try:
+        import events
+        # Trigger owner notification
+        events.broadcast("owner_notification", {
+            "type": "llm_degraded_handoff",
+            "phone": phone,
+            "message": message,
+            "timestamp": str(datetime.datetime.now(datetime.timezone.utc))
+        })
+    except Exception as notify_err:
+        log.warning("Failed to broadcast owner handoff notification: %s", notify_err)
+    return (
+        f"Namaste! Hamara automated assistant abhi maintenance mein hai. "
+        f"Aapka sandesh store owner ({owner_name}, {biz_name}) ko forward kar diya gaya hai, wo jald hi aapse sampark karenge."
+    )
     """How long the API says to wait. Falls back to a few seconds."""
     header = r.headers.get("retry-after")
     if header:
@@ -1283,7 +1327,7 @@ async def _chat_once(messages: list[dict], with_tools: bool | list[dict], is_own
         headers = {"Authorization": f"Bearer {p['key']}", "Content-Type": "application/json"}
         body = _chat_body(p, messages, with_tools, is_owner=is_owner)
         try:
-            r = await http().post(url, headers=headers, json=body, timeout=60)
+            r = await _post(http(), url, headers=headers, json=body, timeout=60)
             if r.status_code == 429:
                 ra = r.headers.get("retry-after") or r.headers.get("Retry-After")
                 wait = float(ra) if (ra and ra.replace(".", "", 1).isdigit()) else _rate_limit_wait(r)
@@ -1401,55 +1445,58 @@ async def reply(phone: str, message: str, history: list[dict] | None = None,
     # and that single message is returned. Texts are never concatenated across iterations.
     rounds = 4
     last_tool_sigs = None
-    for _round in range(rounds):
-        msg = await _chat_once(messages, with_tools=use_tools, is_owner=is_owner)
-        calls = msg.get("tool_calls")
-        if calls and tools_ctx is None:
-            log.warning("Structural injection defense: tools disabled for this turn, rejecting tool calls")
-            content = (msg.get("content") or "").strip()
-            if content:
-                return sanitize_output(fix_gender(content, gender), is_owner=is_owner)
-            return "Maaf kijiye, main yeh action perform nahi kar sakta."
-        if not calls:
-            answer = (msg.get("content") or "").strip()
-            if answer:
-                return sanitize_output(fix_gender(answer, gender), is_owner=is_owner)
-            # An empty reply with nothing to run means the budget was spent on
-            # reasoning — fail loudly so the caller hears the fallback, not silence.
-            raise RuntimeError(
-                f"{CHAT_MODEL} returned an empty reply — most likely max_tokens "
-                f"({MAX_REPLY_TOKENS}) was consumed by reasoning. Raise "
-                f"MAX_REPLY_TOKENS or lower REASONING_EFFORT in backend/.env."
-            )
+    try:
+        for _round in range(rounds):
+            msg = await _chat_once(messages, with_tools=use_tools, is_owner=is_owner)
+            calls = msg.get("tool_calls")
+            if calls and tools_ctx is None:
+                log.warning("Structural injection defense: tools disabled for this turn, rejecting tool calls")
+                content = (msg.get("content") or "").strip()
+                if content:
+                    return sanitize_output(fix_gender(content, gender), is_owner=is_owner)
+                return "Maaf kijiye, main yeh action perform nahi kar sakta."
+            if not calls:
+                answer = (msg.get("content") or "").strip()
+                if answer:
+                    return sanitize_output(fix_gender(answer, gender), is_owner=is_owner)
+                # An empty reply with nothing to run means the budget was spent on
+                # reasoning — fail loudly so the caller hears the fallback, not silence.
+                raise RuntimeError(
+                    f"{CHAT_MODEL} returned an empty reply — most likely max_tokens "
+                    f"({MAX_REPLY_TOKENS}) was consumed by reasoning. Raise "
+                    f"MAX_REPLY_TOKENS or lower REASONING_EFFORT in backend/.env."
+                )
 
-        # Loop breaker: if identical tool call is repeated consecutively in the loop, break!
-        current_sigs = [(tc.get("function", {}).get("name"), tc.get("function", {}).get("arguments")) for tc in calls]
-        if last_tool_sigs is not None and current_sigs == last_tool_sigs:
-            log.warning("Loop breaker triggered: identical tool call repeated consecutively %r", current_sigs)
-            content = (msg.get("content") or "").strip()
-            if content:
-                return sanitize_output(fix_gender(content, gender), is_owner=is_owner)
-            raise RuntimeError("model kept calling tools without answering: duplicate tool call loop detected")
-        last_tool_sigs = current_sigs
+            # Loop breaker: if identical tool call is repeated consecutively in the loop, break!
+            current_sigs = [(tc.get("function", {}).get("name"), tc.get("function", {}).get("arguments")) for tc in calls]
+            if last_tool_sigs is not None and current_sigs == last_tool_sigs:
+                log.warning("Loop breaker triggered: identical tool call repeated consecutively %r", current_sigs)
+                content = (msg.get("content") or "").strip()
+                if content:
+                    return sanitize_output(fix_gender(content, gender), is_owner=is_owner)
+                raise RuntimeError("model kept calling tools without answering: duplicate tool call loop detected")
+            last_tool_sigs = current_sigs
 
-        # Run each requested tool and hand the results back for a spoken reply.
-        messages.append(msg)  # the assistant message must precede its tool results
-        for tc in calls:
-            fn = tc.get("function", {})
-            try:
-                args = json.loads(fn.get("arguments") or "{}")
-            except (ValueError, TypeError):
-                args = {}
-            result = tools_mod.run(fn.get("name", ""), args, tools_ctx if tools_ctx is not None else {})
-            if inspect.isawaitable(result):
-                result = await result
-            messages.append({"role": "tool", "tool_call_id": tc.get("id"), "content": result})
-        # Leave the last round for a natural-language answer.
-        if _round >= rounds - 2:
-            use_tools = False
+            # Run each requested tool and hand the results back for a spoken reply.
+            messages.append(msg)  # the assistant message must precede its tool results
+            for tc in calls:
+                fn = tc.get("function", {})
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                except (ValueError, TypeError):
+                    args = {}
+                result = tools_mod.run(fn.get("name", ""), args, tools_ctx if tools_ctx is not None else {})
+                if inspect.isawaitable(result):
+                    result = await result
+                messages.append({"role": "tool", "tool_call_id": tc.get("id"), "content": result})
+            # Leave the last round for a natural-language answer.
+            if _round >= rounds - 2:
+                use_tools = False
 
-    # Both rounds asked for tools without ever composing a reply — very rare.
-    raise RuntimeError("model kept calling tools without answering")
+        raise RuntimeError("model kept calling tools without answering")
+    except Exception as e:
+        log.error("LLM turn failed: %s; invoking safe degraded reply", e)
+        return get_degraded_llm_reply(phone, message)
 
 
 _DEFAULT_REPLY_FN = reply
