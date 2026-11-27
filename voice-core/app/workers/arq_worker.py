@@ -2,6 +2,8 @@ import logging
 import asyncio
 import time
 from arq.connections import RedisSettings
+from arq import cron
+from app.workers.calling_retention import purge_call_artifacts, schedule_call_purges
 from app.config import settings
 
 logger = logging.getLogger("voice_core.worker")
@@ -41,7 +43,8 @@ async def process_voice_clone_job(ctx, job_id: str, voice_id: str, sample_path: 
 
 
 class WorkerSettings:
-    functions = [process_voice_clone_job]
+    functions = [process_voice_clone_job, purge_call_artifacts]
+    cron_jobs = [cron(schedule_call_purges, minute={0, 15, 30, 45})]
     redis_settings = RedisSettings.from_dsn(settings.REDIS_URL)
     on_startup = on_startup
     on_shutdown = on_shutdown
