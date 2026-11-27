@@ -1,0 +1,73 @@
+sha256:bafbb20fb8431f14787628074807b8fe1d0e5f7a6418a03002873b26c0d89fb0
+/usr/local/lib/python3.12/site-packages/pytest_asyncio/plugin.py:208: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture caching scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to function scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session"
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+tests/test_calling_migrations.py::test_calling_postgres_upgrade_and_drift[empty]
+tests/test_calling_migrations.py::test_calling_postgres_upgrade_and_drift[existing]
+tests/test_calling_retention.py::test_calling_retention_retries_objects_and_preserves_other_shop
+tests/test_calling_retention.py::test_calling_storage_uses_private_bucket
+tests/test_calling_secrets.py::test_tenant_bound_encryption_and_minimised_caller
+
+5 tests collected in 1.57s
+/usr/local/lib/python3.12/site-packages/pytest_asyncio/plugin.py:208: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture caching scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to function scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session"
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running upgrade  -> 0001_initial_schema, 0001_initial_schema
+INFO  [alembic.runtime.migration] Running upgrade 0001_initial_schema -> 0002_add_consent_id_and_is_mock, 0002_add_consent_id_and_is_mock
+INFO  [alembic.runtime.migration] Running upgrade 0002_add_consent_id_and_is_mock -> 0003_stock_and_assets, 0003_add_stock_voice_mappings_and_audio_assets
+INFO  [alembic.runtime.migration] Running upgrade 0003_stock_and_assets -> 0004_tenant_api_keys, 0004_tenant_api_keys
+INFO  [alembic.runtime.migration] Running upgrade 0004_tenant_api_keys -> 0005_tenants_table, 0005_tenants_table
+INFO  [alembic.runtime.migration] Running upgrade 0005_tenants_table -> 0006_inbound_calling, Add inbound calling storage. Frozen migration definitions.
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running downgrade 0006_inbound_calling -> 0005_tenants_table, Add inbound calling storage. Frozen migration definitions.
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running upgrade 0005_tenants_table -> 0006_inbound_calling, Add inbound calling storage. Frozen migration definitions.
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+No new upgrade operations detected.
+No new upgrade operations detected.
+.INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running upgrade  -> 0001_initial_schema, 0001_initial_schema
+INFO  [alembic.runtime.migration] Running upgrade 0001_initial_schema -> 0002_add_consent_id_and_is_mock, 0002_add_consent_id_and_is_mock
+INFO  [alembic.runtime.migration] Running upgrade 0002_add_consent_id_and_is_mock -> 0003_stock_and_assets, 0003_add_stock_voice_mappings_and_audio_assets
+INFO  [alembic.runtime.migration] Running upgrade 0003_stock_and_assets -> 0004_tenant_api_keys, 0004_tenant_api_keys
+INFO  [alembic.runtime.migration] Running upgrade 0004_tenant_api_keys -> 0005_tenants_table, 0005_tenants_table
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running upgrade 0005_tenants_table -> 0006_inbound_calling, Add inbound calling storage. Frozen migration definitions.
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+No new upgrade operations detected.
+....
+=============================== warnings summary ===============================
+../usr/local/lib/python3.12/site-packages/coverage/inorout.py:515
+  /usr/local/lib/python3.12/site-packages/coverage/inorout.py:515: CoverageWarning: --include is ignored because --source is set (include-ignored); see https://coverage.readthedocs.io/en/7.17.5/messages.html#warning-include-ignored
+    self.warn("--include is ignored because --source is set", slug="include-ignored")
+
+tests/test_calling_retention.py::test_calling_retention_retries_objects_and_preserves_other_shop
+tests/test_calling_retention.py::test_calling_retention_retries_objects_and_preserves_other_shop
+  /usr/local/lib/python3.12/site-packages/sqlalchemy/sql/schema.py:3596: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    return util.wrap_callable(lambda ctx: fn(), fn)  # type: ignore
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+
+---------- coverage: platform linux, python 3.12.16-final-0 ----------
+Name                                       Stmts   Miss  Cover   Missing
+------------------------------------------------------------------------
+alembic/versions/0006_inbound_calling.py      40      0   100%
+app/core/calling_secrets.py                   30      0   100%
+app/storage/calling.py                        25      0   100%
+app/workers/calling_retention.py              36      0   100%
+------------------------------------------------------------------------
+TOTAL                                        131      0   100%
+
+5 passed, 3 warnings in 5.85s

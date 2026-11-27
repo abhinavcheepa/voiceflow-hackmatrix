@@ -9,6 +9,7 @@ from sqlalchemy import (
     Text,
 )
 from app.storage.database import Base
+from app.storage import calling  # register inbound calling tables for Alembic
 
 
 class Voice(Base):
