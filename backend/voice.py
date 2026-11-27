@@ -87,7 +87,9 @@ circuit_breaker = TTSCircuitBreaker()
 
 ALLOW_EXTERNAL_TTS = os.getenv("ALLOW_EXTERNAL_TTS", "false").lower() in ("true", "1", "yes")
 
-PROVIDER = (os.getenv("VOICE_PROVIDER") or "edge").lower()
+# Production default provider chain: "chatterbox" (local GPU) -> "sarvam" (if acknowledged) -> "none"
+# Edge TTS is strictly barred as a default.
+PROVIDER = (os.getenv("VOICE_PROVIDER") or "chatterbox").lower()
 
 VOICE_ID_KEY = "voice_id"
 VOICE_NAME_KEY = "voice_name"
@@ -621,11 +623,6 @@ async def synthesize(text: str, language: str | None = None,
             if not ALLOW_EXTERNAL_TTS:
                 raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false).")
             audio = await _cartesia_speak(text, vid, locale)
-        circuit_breaker.record_success()
-        return audio
-    except Exception:
-        circuit_breaker.record_failure()
-        raise
         circuit_breaker.record_success()
         return audio
     except Exception:

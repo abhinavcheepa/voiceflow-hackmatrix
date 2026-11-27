@@ -60,6 +60,15 @@ async def lifespan(app: FastAPI):
         # Validate stock mappings against registered provider set in production
         from app.storage.database import validate_stock_mappings
         await validate_stock_mappings()
+
+        # Warm and preload local FasterWhisper STT model
+        try:
+            from app.api.v1.stt import whisper_provider
+            logger.info("Preloading and warming STT model: %s on %s", settings.STT_MODEL_SIZE, settings.STT_DEVICE)
+            whisper_provider._get_model()
+            logger.info("STT model warmed successfully.")
+        except Exception as stt_err:
+            logger.warning("STT model warm-up warning (will load on first call): %s", stt_err)
     logger.info("voice-core service initialization complete.")
     yield
     logger.info("Shutting down voice-core service...")

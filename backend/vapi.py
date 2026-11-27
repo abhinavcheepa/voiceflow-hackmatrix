@@ -13,6 +13,7 @@ import db
 import voice
 
 BASE_URL = os.getenv("VAPI_BASE_URL", "https://api.vapi.ai")
+ALLOW_EXTERNAL_TELEPHONY = os.getenv("ALLOW_EXTERNAL_TELEPHONY", "false").lower() in ("true", "1", "yes")
 PRIVATE_KEY = os.getenv("VAPI_PRIVATE_KEY", "")
 ASSISTANT_ID = os.getenv("VAPI_ASSISTANT_ID", "")
 WEBHOOK_SECRET = os.getenv("VAPI_WEBHOOK_SECRET", "")
@@ -167,6 +168,8 @@ def configured() -> bool:
 
 
 async def _post(path: str, payload: dict) -> dict:
+    if not ALLOW_EXTERNAL_TELEPHONY:
+        raise RuntimeError("External telephony disabled by policy (ALLOW_EXTERNAL_TELEPHONY=false). Outbound Vapi SIP dispatch barred.")
     if not configured():
         raise RuntimeError("VAPI_PRIVATE_KEY is not set — copy .env.example to .env and fill it in")
     async with httpx.AsyncClient(timeout=30) as client:
