@@ -117,14 +117,12 @@ services:
   postgres-test:
     image: postgres:16-alpine
     container_name: voice-core-postgres-test
-    environment:
-      - POSTGRES_USER=voiceflow
-      - POSTGRES_PASSWORD=voiceflow
-      - POSTGRES_DB=voice_core_test
+    env_file:
+      - .env.test
     ports:
       - "127.0.0.1:5433:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U voiceflow -d voice_core_test"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 3s
       retries: 5
@@ -133,9 +131,8 @@ services:
     image: minio/minio:RELEASE.2024-11-07T00-52-20Z
     container_name: voice-core-minio-test
     command: server /data --console-address ":9003"
-    environment:
-      - MINIO_ROOT_USER=minioadmin
-      - MINIO_ROOT_PASSWORD=minioadmin
+    env_file:
+      - .env.test
     ports:
       - "127.0.0.1:9002:9000"
       - "127.0.0.1:9003:9003"
