@@ -1,0 +1,19 @@
+# Optional local non-commercial preview overlay for docker-compose.yml.
+services:
+  voice-core-api:
+    image: voiceflow-omnivoice-preview:dev
+    build:
+      dockerfile: Dockerfile.omnivoice
+    environment:
+      APP_ENV: development
+      ENABLE_OMNIVOICE_PREVIEW: "true"
+      VOICE_CORE_API_KEY: ${VOICE_CORE_API_KEY:?Configure a strong voice-core key}
+      OMNIVOICE_DEVICE: cpu
+      HF_HOME: /var/cache/voice-models
+      LOCAL_STORAGE_DIR: /var/lib/voice-core/audio
+    volumes:
+      - preview_audio:/var/lib/voice-core/audio
+      - preview_models:/var/cache/voice-models
+volumes:
+  preview_audio:
+  preview_models:

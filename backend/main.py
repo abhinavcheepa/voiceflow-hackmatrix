@@ -73,6 +73,7 @@ import recording  # noqa: E402
 import vapi  # noqa: E402
 import voice  # noqa: E402
 import studio  # noqa: E402
+import omnivoice_preview  # noqa: E402
 import webcall
 import webcall_gate  # noqa: E402
 import upload_security  # noqa: E402
@@ -88,6 +89,7 @@ import worker  # noqa: E402
 
 app = FastAPI(title="VoiceFlow AI", version="0.1.0")
 app.include_router(studio.router)
+app.include_router(omnivoice_preview.router)
 
 log = logging.getLogger("voiceflow")
 
