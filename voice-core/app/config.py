@@ -39,6 +39,9 @@ class Settings(BaseSettings):
 
     # Feature Flags & External Leak Controls
     ENABLE_VOICE_CLONING_PROD: bool = False
+    ENABLE_OMNIVOICE_PREVIEW: bool = False
+    OMNIVOICE_MODEL: str = "k2-fsa/OmniVoice"
+    OMNIVOICE_DEVICE: str = "cpu"
     ALLOW_EXTERNAL_STT: bool = False
     ALLOW_EXTERNAL_LLM: bool = False
     ALLOW_EXTERNAL_TTS: bool = False

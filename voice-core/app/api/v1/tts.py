@@ -53,6 +53,8 @@ async def synthesize(
 
         # If it's a registered cloned voice, require valid consent_id and non-revoked status
         if voice_record:
+            if voice_record.provider == "omnivoice":
+                raise HTTPException(403, "This voice is available only through the non-commercial preview.")
             if voice_record.voice_type == "cloned":
                 if not voice_record.consent_id:
                     raise HTTPException(

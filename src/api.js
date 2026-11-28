@@ -18,7 +18,7 @@ export function setApiToken(token) {
   window.dispatchEvent(new CustomEvent("voiceflow:token-change"));
 }
 
-export async function request(path, options = {}) {
+export async function requestResponse(path, options = {}) {
   const token = getApiToken();
   const headers = { ...options.headers };
   if (token) {
@@ -33,6 +33,11 @@ export async function request(path, options = {}) {
     const detail = await r.json().catch(() => null);
     throw new Error(detail?.detail ?? `${r.status} ${r.statusText}`);
   }
+  return r;
+}
+
+export async function request(path, options = {}) {
+  const r = await requestResponse(path, options);
   return r.status === 204 ? null : r.json();
 }
 
