@@ -87,9 +87,13 @@ circuit_breaker = TTSCircuitBreaker()
 
 ALLOW_EXTERNAL_TTS = os.getenv("ALLOW_EXTERNAL_TTS", "false").lower() in ("true", "1", "yes")
 
-# Production default provider chain: "chatterbox" (local GPU) -> "sarvam" (if acknowledged) -> "none"
-# Edge TTS is strictly barred as a default.
-PROVIDER = (os.getenv("VOICE_PROVIDER") or "chatterbox").lower()
+# VOICE_PROVIDER must be explicitly configured; no silent default is permitted.
+# When unset in production (or set to "none"), VoiceFlow operates in text-only mode.
+VOICE_PROVIDER = os.getenv("VOICE_PROVIDER", "").strip().lower()
+PROVIDER = VOICE_PROVIDER
+if not PROVIDER:
+    log.info("[voice:init] VOICE_PROVIDER is unset; operating in strict text-only mode (zero audio synthesis).")
+
 
 VOICE_ID_KEY = "voice_id"
 VOICE_NAME_KEY = "voice_name"
@@ -586,6 +590,9 @@ async def synthesize(text: str, language: str | None = None,
     locale = LANGUAGE_CODES.get(language or "", DEFAULT_LANGUAGE)
 
     log.info("TTS SPEECH: text=%r vid=%s prosody=%s (emotion=%s)", text[:60], vid, effective_prosody, emotion)
+
+    if not PROVIDER or PROVIDER in ("none", "disabled", "text-only"):
+        raise RuntimeError("TTS is disabled by configuration (VOICE_PROVIDER is unset or set to none/text-only). Operating in text-only mode.")
 
     try:
         if PROVIDER == studio.TTS:
