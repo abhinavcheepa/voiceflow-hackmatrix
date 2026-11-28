@@ -1,0 +1,8 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allowlist strictly for voice-core/.env.test test-only fixture credentials (F135)"
+paths = [
+    '''voice-core/\.env\.test$''',
+]
