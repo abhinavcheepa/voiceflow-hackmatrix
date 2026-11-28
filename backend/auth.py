@@ -12,11 +12,15 @@ The token is intentionally a static secret, not a session: there is one owner,
 one dashboard, and no user accounts. JWT would add complexity for no gain.
 """
 
+import hashlib
 import hmac
 import logging
 import os
+import secrets
+import time
+from urllib.parse import quote
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
@@ -65,17 +69,85 @@ def _extract_token(request: Request) -> str | None:
     return None
 
 
+def _configured_api_token() -> str:
+    return os.getenv("API_TOKEN", "").strip() or API_TOKEN
+
+
+_EPHEMERAL_MEDIA_KEY = secrets.token_bytes(32)
+
+
+def _media_signing_key() -> bytes:
+    tok = _configured_api_token()
+    return tok.encode("utf-8") if tok else _EPHEMERAL_MEDIA_KEY
+
+
+def get_tenant_id(request: Request) -> str:
+    return (request.headers.get("x-tenant-id") or "default").strip() or "default"
+
+
+def sign_media_url(path: str, tenant_id: str = "default", ttl_seconds: int = 300) -> str:
+    """Create a short-lived HMAC-signed URL for <audio> and download elements."""
+    exp = int(time.time()) + ttl_seconds
+    msg = f"{path}|{tenant_id}|{exp}".encode("utf-8")
+    sig = hmac.new(_media_signing_key(), msg, hashlib.sha256).hexdigest()
+    sep = "&" if "?" in path else "?"
+    return f"{path}{sep}tenant={quote(tenant_id)}&exp={exp}&sig={sig}"
+
+
+def verify_media_signature(request: Request, path: str) -> str | None:
+    sig = request.query_params.get("sig", "")
+    exp_raw = request.query_params.get("exp", "")
+    tenant = (request.query_params.get("tenant") or "default").strip() or "default"
+    if not sig or not exp_raw:
+        return None
+    try:
+        exp = int(exp_raw)
+    except ValueError:
+        return None
+    if exp < int(time.time()):
+        return None
+    msg = f"{path}|{tenant}|{exp}".encode("utf-8")
+    expected = hmac.new(_media_signing_key(), msg, hashlib.sha256).hexdigest()
+    if hmac.compare_digest(sig, expected):
+        return tenant
+    return None
+
+
 def check_auth(request: Request) -> bool:
-    if not API_TOKEN:
+    configured = _configured_api_token()
+    if not configured:
         return True
     token = _extract_token(request)
-    return bool(token and hmac.compare_digest(token, API_TOKEN))
+    return bool(token and hmac.compare_digest(token, configured))
 
 
 def require_auth(request: Request) -> None:
-    from fastapi import HTTPException
     if not check_auth(request):
         raise HTTPException(status_code=401, detail="Missing or invalid API token")
+
+
+def require_principal(request: Request) -> str:
+    """Require an authenticated principal (Bearer token) and return its tenant_id."""
+    configured = _configured_api_token()
+    if not configured:
+        if ENV in ("production", "prod"):
+            raise HTTPException(status_code=401, detail="Production server requires API_TOKEN")
+        return get_tenant_id(request)
+    token = _extract_token(request)
+    if not token or not hmac.compare_digest(token, configured):
+        raise HTTPException(status_code=401, detail="Missing or invalid API token")
+    return get_tenant_id(request)
+
+
+def require_media_access(request: Request) -> str:
+    """Authenticate recording/audio access via Bearer token OR valid short-lived HMAC signature."""
+    signed_tenant = verify_media_signature(request, request.url.path)
+    if signed_tenant is not None:
+        return signed_tenant
+    # If signature query params were supplied but invalid/expired, always reject 401
+    if "sig" in request.query_params or "exp" in request.query_params:
+        raise HTTPException(status_code=401, detail="Invalid or expired signed URL")
+    return require_principal(request)
 
 
 class TokenAuthMiddleware(BaseHTTPMiddleware):
@@ -99,8 +171,10 @@ class TokenAuthMiddleware(BaseHTTPMiddleware):
         if not API_TOKEN:
             return await call_next(request)
 
-        # Everything under /api/* requires the valid Bearer token
+        # Everything under /api/* requires the valid Bearer token (or valid signed media URL on media paths)
         if path.startswith("/api"):
+            if (path.startswith("/api/calls/") or path.startswith("/api/voice/cloned-audios/play/")) and verify_media_signature(request, request.url.path) is not None:
+                return await call_next(request)
             token = _extract_token(request)
             if not token or not hmac.compare_digest(token, API_TOKEN):
                 return JSONResponse(

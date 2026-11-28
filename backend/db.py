@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS calls (
     status         TEXT NOT NULL DEFAULT 'ended',
     transcript     TEXT,
     recording_url  TEXT,
+    tenant_id      TEXT NOT NULL DEFAULT 'default',
     started_at     TEXT NOT NULL
 );
 
@@ -523,6 +524,10 @@ def _migrate(conn) -> None:
             conn.execute("ALTER TABLE conversations ADD COLUMN language TEXT NOT NULL DEFAULT 'Hindi'")
         if "imported" not in existing_cols:
             conn.execute("ALTER TABLE messages ADD COLUMN imported INTEGER NOT NULL DEFAULT 0")
+        if "tenant_id" not in {r[1] for r in conn.execute("PRAGMA table_info(calls)")}:
+            conn.execute("ALTER TABLE calls ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
+        if "tenant_id" not in {r[1] for r in conn.execute("PRAGMA table_info(cloned_audios)")}:
+            conn.execute("ALTER TABLE cloned_audios ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
 
         # Widen CHECK constraint on messages table to permit 'owner'
         ddl_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'").fetchone()
@@ -666,11 +671,18 @@ def get_languages() -> list[dict]:
     ]
 
 
-def get_calls(limit: int = 50) -> list[dict]:
+def get_calls(limit: int = 50, tenant_id: str = "default") -> list[dict]:
     with connect() as conn:
-        rows = conn.execute(
-            """SELECT * FROM calls ORDER BY started_at DESC LIMIT ?""", (limit,)
-        ).fetchall()
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(calls)")}
+        if "tenant_id" in cols:
+            rows = conn.execute(
+                """SELECT * FROM calls WHERE tenant_id = ? ORDER BY started_at DESC LIMIT ?""",
+                (tenant_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT * FROM calls ORDER BY started_at DESC LIMIT ?""", (limit,)
+            ).fetchall()
     return [
         {
             "id": r["id"],
@@ -688,6 +700,43 @@ def get_calls(limit: int = 50) -> list[dict]:
         }
         for r in rows
     ]
+
+
+def get_call_by_id(call_id: str, tenant_id: str = "default") -> dict | None:
+    with connect() as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(calls)")}
+        if "tenant_id" in cols:
+            row = conn.execute(
+                """SELECT * FROM calls WHERE id = ? AND tenant_id = ?""",
+                (call_id, tenant_id),
+            ).fetchone()
+        else:
+            row = conn.execute("""SELECT * FROM calls WHERE id = ?""", (call_id,)).fetchone()
+    if not row:
+        return None
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "phone": row["phone"],
+        "language": row["language"],
+        "intent": row["intent"],
+        "duration": fmt_duration(row["duration_sec"]),
+        "outcome": row["outcome"],
+        "summary": (row["summary"] if "summary" in row.keys() else None) or "",
+        "success": (row["success"] if "success" in row.keys() else None),
+        "recordingUrl": row["recording_url"],
+        "recordUrl": row["record_url"],
+        "time": _ago(row["started_at"]),
+    }
+
+
+def get_call_owner(call_id: str) -> str | None:
+    with connect() as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(calls)")}
+        if "tenant_id" not in cols:
+            return None
+        row = conn.execute("""SELECT tenant_id FROM calls WHERE id = ?""", (call_id,)).fetchone()
+        return row["tenant_id"] if row else None
 
 
 def past_calls_for(caller_key: str, limit: int = 3) -> list[dict]:
@@ -2526,32 +2575,71 @@ def get_recent_jobs(limit: int = 20) -> list[dict]:
 
 # ── Cloned Audios ────────────────────────────────────────────────────────
 
-def save_cloned_audio(clone_id: str, text: str, filename: str, filepath: str, size_bytes: int = 0) -> int:
+def save_cloned_audio(
+    clone_id: str,
+    text: str,
+    filename: str,
+    filepath: str,
+    size_bytes: int = 0,
+    tenant_id: str = "default",
+) -> int:
     with connect() as db:
+        cols = {r[1] for r in db.execute("PRAGMA table_info(cloned_audios)")}
+        if "tenant_id" not in cols:
+            db.execute("ALTER TABLE cloned_audios ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
         cur = db.execute(
-            """INSERT INTO cloned_audios (clone_id, text, filename, filepath, size_bytes, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (clone_id, text, filename, filepath, size_bytes, datetime.now(timezone.utc).isoformat()),
+            """INSERT INTO cloned_audios (clone_id, text, filename, filepath, size_bytes, tenant_id, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (clone_id, text, filename, filepath, size_bytes, tenant_id, datetime.now(timezone.utc).isoformat()),
         )
         return cur.lastrowid
 
 
-def list_cloned_audios(limit: int = 50) -> list[dict]:
+def list_cloned_audios(limit: int = 50, tenant_id: str = "default") -> list[dict]:
     with connect() as db:
-        rows = db.execute(
-            """SELECT id, clone_id, text, filename, filepath, size_bytes, created_at
-               FROM cloned_audios ORDER BY id DESC LIMIT ?""",
-            (limit,),
-        ).fetchall()
+        cols = {r[1] for r in db.execute("PRAGMA table_info(cloned_audios)")}
+        if "tenant_id" in cols:
+            rows = db.execute(
+                """SELECT id, clone_id, text, filename, filepath, size_bytes, created_at
+                   FROM cloned_audios WHERE tenant_id = ? ORDER BY id DESC LIMIT ?""",
+                (tenant_id, limit),
+            ).fetchall()
+        else:
+            rows = db.execute(
+                """SELECT id, clone_id, text, filename, filepath, size_bytes, created_at
+                   FROM cloned_audios ORDER BY id DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
         return [dict(r) for r in rows]
 
 
-def delete_cloned_audio(audio_id: int) -> str | None:
+def get_cloned_audio_owner(filename: str) -> str | None:
     with connect() as db:
-        row = db.execute("""SELECT filepath FROM cloned_audios WHERE id = ?""", (audio_id,)).fetchone()
-        if not row:
+        cols = {r[1] for r in db.execute("PRAGMA table_info(cloned_audios)")}
+        if "tenant_id" not in cols:
             return None
-        db.execute("""DELETE FROM cloned_audios WHERE id = ?""", (audio_id,))
+        row = db.execute(
+            """SELECT tenant_id FROM cloned_audios WHERE filename = ?""", (filename,)
+        ).fetchone()
+        return row["tenant_id"] if row else None
+
+
+def delete_cloned_audio(audio_id: int, tenant_id: str = "default") -> str | None:
+    with connect() as db:
+        cols = {r[1] for r in db.execute("PRAGMA table_info(cloned_audios)")}
+        if "tenant_id" in cols:
+            row = db.execute(
+                """SELECT filepath FROM cloned_audios WHERE id = ? AND tenant_id = ?""",
+                (audio_id, tenant_id),
+            ).fetchone()
+            if not row:
+                return None
+            db.execute("""DELETE FROM cloned_audios WHERE id = ? AND tenant_id = ?""", (audio_id, tenant_id))
+        else:
+            row = db.execute("""SELECT filepath FROM cloned_audios WHERE id = ?""", (audio_id,)).fetchone()
+            if not row:
+                return None
+            db.execute("""DELETE FROM cloned_audios WHERE id = ?""", (audio_id,))
         return row["filepath"]
 
 
