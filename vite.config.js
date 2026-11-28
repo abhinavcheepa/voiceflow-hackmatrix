@@ -19,7 +19,7 @@ export default defineConfig(({ mode }) => {
     plugins: [react(), tailwindcss(), ...(phone ? [basicSsl()] : [])],
     server: {
       port: 5174,
-      host: phone ? true : "localhost",
+      host: phone ? true : "127.0.0.1",
       proxy,
       watch: {
         ignored: [
