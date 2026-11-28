@@ -1174,16 +1174,19 @@ async def test_production_lifespan_against_postgres():
     import app.storage.database as db_mod
     from app.main import app
 
+    from urllib.parse import urlparse, urlunparse
+    parsed_db = urlparse(settings.DATABASE_URL or "")
+    base_sync_netloc = parsed_db.netloc
     fresh_db_name = f"voice_core_fresh_{uuid.uuid4().hex[:8]}"
-    admin_conn_str = "postgresql://voiceflow:voiceflow@postgres-test:5432/postgres"
+    admin_conn_str = urlunparse(("postgresql", base_sync_netloc, "/postgres", "", "", ""))
     conn = await asyncpg.connect(admin_conn_str)
     try:
         await conn.execute(f'CREATE DATABASE "{fresh_db_name}";')
     finally:
         await conn.close()
 
-    fresh_sync_url = f"postgresql://voiceflow:voiceflow@postgres-test:5432/{fresh_db_name}"
-    fresh_async_url = f"postgresql+asyncpg://voiceflow:voiceflow@postgres-test:5432/{fresh_db_name}"
+    fresh_sync_url = urlunparse(("postgresql", base_sync_netloc, f"/{fresh_db_name}", "", "", ""))
+    fresh_async_url = urlunparse(("postgresql+asyncpg", base_sync_netloc, f"/{fresh_db_name}", "", "", ""))
 
     # Run alembic upgrade head against fresh DB in a separate thread so asyncio.run in env.py works
     alembic_cfg = Config("alembic.ini")
