@@ -200,32 +200,34 @@ LIBRARY_LANGUAGES = os.getenv("VOICE_LIBRARY_LANGUAGES", "hi,ta,te,en").split(",
 
 def tts_status() -> dict:
     """Structured TTS status for startup self-check and /health."""
-    if PROVIDER == studio.TTS:
-        return {"provider": PROVIDER, "status": "configured", "voice": voice_id(),
+    provider = _current_provider()
+    if provider == studio.TTS:
+        return {"provider": provider, "status": "configured", "voice": voice_id(),
                 "detail": "VoiceStudio speech engine. Connection status is available in Voice Studio."}
-    if PROVIDER == EDGE_MODEL:
+    if provider == EDGE_MODEL:
         vid = voice_id()
         return {"provider": "edge", "status": "ok", "voice": vid, "detail": f"Edge TTS (voice: {vid})"}
-    if PROVIDER == "cartesia":
+    if provider == "cartesia":
         if not API_KEY:
             return {"provider": "cartesia", "status": "fail", "reason": "CARTESIA_API_KEY missing"}
         return {"provider": "cartesia", "status": "ok", "voice": voice_id(), "detail": f"Cartesia TTS (voice: {voice_id()})"}
-    return {"provider": PROVIDER, "status": "unknown", "detail": f"Provider {PROVIDER}"}
+    return {"provider": provider, "status": "unknown", "detail": f"Provider {provider}"}
 
 
 def configured() -> bool:
     # Edge needs nothing at all; Cartesia needs its key.
-    return True if PROVIDER in (EDGE_MODEL, studio.TTS) else bool(API_KEY)
+    return True if _current_provider() in (EDGE_MODEL, studio.TTS) else bool(API_KEY)
 
 
 def voice_id() -> str:
     """The chosen voice, or a sensible default so the agent is never mute."""
-    if PROVIDER == studio.TTS:
+    provider = _current_provider()
+    if provider == studio.TTS:
         return db.get_setting("studio_voice_id") or "default"
     chosen = db.get_setting(VOICE_ID_KEY) or os.getenv("VOICE_ID", "")
     if chosen:
         return chosen
-    return EDGE_BY_LANGUAGE[DEFAULT_LANGUAGE] if PROVIDER == EDGE_MODEL else ""
+    return EDGE_BY_LANGUAGE[DEFAULT_LANGUAGE] if provider == EDGE_MODEL else ""
 
 
 def profile() -> dict:

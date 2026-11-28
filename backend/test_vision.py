@@ -77,11 +77,18 @@ def test_whatsapp_handle_image_opt_out(monkeypatch):
         import whatsapp
         import db
 
+        def _mock_get_setting(key, default=None):
+            if key == "whatsapp_agent_id":
+                return None
+            if key == "automation_enabled":
+                return "on"
+            return default
+
         with patch.object(db, "add_message", return_value=123) as mock_add_msg, \
              patch.object(db, "auto_reply_block", return_value="blocked_for_test"), \
              patch.object(db, "is_opted_out", return_value=False), \
              patch.object(db, "auto_reply_global", return_value=True), \
-             patch.object(db, "get_setting", return_value="on"), \
+             patch.object(db, "get_setting", side_effect=_mock_get_setting), \
              patch("vision.describe_image") as mock_desc:
 
             message = {

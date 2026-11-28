@@ -70,12 +70,14 @@ def test_magpie_fallback_when_edge_fails(monkeypatch):
     """When Edge TTS fails, Magpie TTS acts as resilient cloud fallback."""
     async def _test():
         monkeypatch.setenv("VOICE_PROVIDER", "edge")
+        monkeypatch.setenv("ALLOW_EXTERNAL_TTS", "true")
+        monkeypatch.setenv("NVIDIA_ENABLED", "1")
         monkeypatch.setenv("NVIDIA_KEY_TTS", "nvapi-mock-tts-key")
         dummy_wav = b"RIFF_MAGPIE_FALLBACK_AUDIO"
 
         with patch("voice._edge_speak", side_effect=RuntimeError("Edge TTS connection dropped")), \
              patch("voice._magpie_speak", new_callable=AsyncMock, return_value=dummy_wav) as mock_magpie:
-            audio = await voice.synthesize("Namaste", language="Hindi")
+            audio = await voice.synthesize("Hello, testing Magpie fallback", language="Hindi")
             assert audio == dummy_wav
             mock_magpie.assert_called_once()
 
