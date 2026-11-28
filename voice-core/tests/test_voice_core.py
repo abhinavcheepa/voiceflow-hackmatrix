@@ -1122,6 +1122,8 @@ async def test_real_faster_whisper_tiny_code_path():
     # Provider's own loader _get_model() is tested: DO NOT inject _model by hand
     provider = FasterWhisperSTTProvider(model_size="tiny", device="cpu")
     clip_path = "tests/data/WEB-01268C20.mp3"
+    if not os.path.exists(clip_path):
+        pytest.skip("Customer test audio clip purged from repository")
     with open(clip_path, "rb") as f:
         clip_bytes = f.read()
     wav_bytes = convert_to_wav_16k_mono(clip_bytes)
