@@ -125,7 +125,7 @@ class CloneProvider(ABC):
 | Provider / Model | Pipeline Role | Hosting Strategy | License Status | Commercial Status | Review Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **faster-whisper** (CTranslate2) | Primary STT | Self-Hosted GPU Worker | **MIT** | Approved for Commercial SaaS | Runs on local NVIDIA L4/T4 GPU. Zero egress cost, full data privacy on premise. |
-| **Sarvam AI (Saaras STT)** | Secondary STT (Indic Fallback) | Managed Indian Cloud API | **Commercial SaaS Terms** | Approved (Subject to API billing) | Exceptional accuracy on Marathi, Tamil, Telugu dialects and code-switching. Hosted in India. |
+| **Sarvam AI (Saaras STT)** | Secondary STT (Indic Fallback) | Managed Indian Cloud API | **Commercial SaaS Terms** | Approved (Subject to API billing) | Exceptional accuracy on Marathi, Tamil, Telugu dialects and code-switching. Data residency commitment NOT VERIFIED. |
 | **Chatterbox Multilingual** | Primary TTS & Cloning | Self-Hosted GPU Worker | **Pending Review (Model card states MIT)** | **UNKNOWN UNTIL REVIEWED** | Verify weights license: Ensure non-commercial clauses do not exist on the underlying backbone (e.g. Llama-based speech). |
 | **Sarvam AI (Bulbul TTS)** | Secondary TTS & Instant Clone | Managed Indian Cloud API | **Commercial Terms (Beta)** | Approved for SaaS Beta | Natural Indian prosody, Hindi/Hinglish accent fidelity. |
 | **ElevenLabs** | Emergency Fallback TTS | Managed US Cloud API | **Commercial Enterprise** | Approved for Commercial SaaS | Highest quality fallback; higher latency (~800ms) and USD billing. |
