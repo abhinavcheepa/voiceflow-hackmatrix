@@ -1,0 +1,10 @@
+**
+!requirements.txt
+!requirements-omnivoice.txt
+!clear_stack.py
+!alembic.ini
+!alembic/
+!alembic/**
+!app/
+!app/**
+**/__pycache__/

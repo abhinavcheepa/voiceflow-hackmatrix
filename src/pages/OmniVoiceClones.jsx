@@ -1,0 +1,124 @@
+import { useEffect, useRef, useState } from "react";
+import { del, request, requestResponse, useApi } from "../api.js";
+import { Card } from "../ui.jsx";
+
+const path = "/api/voice/omnivoice";
+const field = "mt-1 w-full rounded-lg border border-line bg-panel-2 p-2.5 text-sm";
+const button = "rounded-lg border border-line px-3 py-2 text-sm disabled:opacity-50";
+
+export default function OmniVoiceClones({ recorder }) {
+  const { data, error, reload, loading } = useApi(path, null, 0);
+  const [name, setName] = useState("");
+  const [language, setLanguage] = useState("hi");
+  const [text, setText] = useState("नमस्ते, मैं आपकी कैसे मदद कर सकती हूँ?");
+  const [previewLanguage, setPreviewLanguage] = useState("hi");
+  const [file, setFile] = useState(null);
+  const [busy, setBusy] = useState("");
+  const [message, setMessage] = useState("");
+  const [playback, setPlayback] = useState(null);
+  const audioRef = useRef(null);
+  const [fileKey, setFileKey] = useState(0);
+  const clip = recorder.clips[0];
+  const disabled = !!busy || !data || !!data.unavailable;
+
+  useEffect(() => {
+    if (recorder.recording && recorder.seconds >= 11) recorder.stop();
+  }, [recorder.recording, recorder.seconds, recorder.stop]);
+  useEffect(() => {
+    if (!playback) return;
+    const url = URL.createObjectURL(playback.blob);
+    audioRef.current.src = url;
+    return () => URL.revokeObjectURL(url);
+  }, [playback]);
+
+  async function perform(action, work) {
+    setBusy(action);
+    setMessage("");
+    try { await work(); }
+    catch (err) { setMessage(err.message || "Request failed. Please try again."); }
+    finally { setBusy(""); }
+  }
+
+  function clearSample() {
+    setFile(null);
+    setFileKey(key => key + 1);
+    if (clip) recorder.remove(0);
+  }
+
+  async function enroll() {
+    const form = new FormData();
+    form.append("recording", file || clip.blob, "consent");
+    form.append("name", name.trim());
+    form.append("language", language);
+    await request(path, { method: "POST", body: form });
+    clearSample();
+    setName("");
+    setMessage("Voice created. You can preview it below.");
+    await reload();
+  }
+
+  return <div className="mt-5 space-y-4">
+    <Card>
+      <h2 className="font-semibold">Clone your voice with OmniVoice</h2>
+      <p className="mt-1 text-sm text-dim">Record the consent phrase in your own voice. This recording becomes the reference for private, non-commercial previews.</p>
+      {loading && <p role="status">Connecting to voice-core…</p>}
+      {(error || data?.unavailable) && <p role="status" className="mt-3 text-saffron">{error || data.unavailable} <button className={button} onClick={reload}>Retry</button></p>}
+      <fieldset disabled={disabled} className="mt-4 space-y-3 disabled:opacity-60">
+        <label className="block text-sm">Voice name
+          <input className={field} value={name} maxLength={80} onChange={e => setName(e.target.value)} />
+        </label>
+        <label className="block text-sm">Consent language
+          <select className={field} value={language} disabled={recorder.recording} onChange={e => { clearSample(); setLanguage(e.target.value); }}>
+            <option value="hi">Hindi</option><option value="en">English</option>
+          </select>
+        </label>
+        {data?.phrases && <blockquote className="rounded-lg bg-panel-2 p-3" lang={language}>{data.phrases[language]}</blockquote>}
+        {clip || file ? <div>
+          {clip ? <audio controls src={clip.url} /> : <p>{file.name}</p>}
+          <button className={button} onClick={clearSample}>Replace recording</button>
+        </div> : <div className="flex flex-wrap items-center gap-3">
+          <button className={button} onClick={() => recorder.recording ? recorder.stop() : perform("mic", recorder.start)}>
+            {recorder.recording ? `Stop recording (${recorder.seconds}s)` : "Record phrase"}
+          </button>
+          <label className="text-sm">Or upload a 3–12 second recording
+            <input key={fileKey} type="file" accept="audio/*" disabled={recorder.recording} className="block text-xs" onChange={e => {
+              const selected = e.target.files?.[0];
+              if (selected?.size > 4 * 1024 * 1024) { clearSample(); setMessage("Choose a recording under 4 MB."); }
+              else { setFile(selected || null); setMessage(""); }
+            }} />
+          </label>
+        </div>}
+        <button className="rounded-lg bg-violet px-4 py-2 text-white disabled:opacity-50" disabled={!name.trim() || !(clip || file) || recorder.recording} onClick={() => perform("enroll", enroll)}>
+          {busy === "enroll" ? "Verifying phrase and creating voice…" : "Create preview voice"}
+        </button>
+      </fieldset>
+    </Card>
+    {!!data?.voices.length && <Card>
+      <h2 className="font-semibold">Your preview voices</h2>
+      <label className="mt-3 block text-sm">Preview language
+        <select className={field} value={previewLanguage} onChange={e => setPreviewLanguage(e.target.value)}>
+          <option value="hi">Hindi</option><option value="en">English</option>
+        </select>
+      </label>
+      <label className="mt-3 block text-sm">Preview text <textarea className={field} maxLength={240} value={text} onChange={e => setText(e.target.value)} /></label>
+      {data.voices.map(voice => <div key={voice.id} className="mt-3 flex flex-wrap items-center gap-3">
+        <span className="mr-auto">{voice.name}</span>
+        <button className={button} disabled={disabled || !text.trim() || voice.status !== "ready"} onClick={() => perform(voice.id, async () => {
+          const result = await requestResponse(`${path}/${voice.id}/preview`, { method: "POST",
+            headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, language: previewLanguage }) });
+          setPlayback({ voice: voice.id, blob: await result.blob() });
+        })}>{busy === voice.id ? "Generating…" : "Preview"}</button>
+        <button className={button} disabled={!!busy} onClick={() => {
+          if (window.confirm(`Delete the recording and clone for ${voice.name}?`)) perform("delete", async () => {
+            const result = await del(`${path}/${voice.id}`);
+            if (playback?.voice === voice.id) setPlayback(null);
+            setMessage(result.status === "purged" ? "Voice deleted." : "Voice revoked. Retry deletion to remove remaining files.");
+            await reload();
+          });
+        }}>Delete</button>
+      </div>)}
+      {playback && <audio controls ref={audioRef} className="mt-3 w-full" aria-label="Generated OmniVoice preview" />}
+    </Card>}
+    {message && <p role="status" className="text-sm">{message}</p>}
+  </div>;
+}
