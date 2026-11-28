@@ -43,6 +43,12 @@ class FasterWhisperSTTProvider(STTProvider):
         language: Optional[str] = None,
         prompt: Optional[str] = None
     ) -> STTResult:
+        return self.transcribe_sync(audio_16k_mono_bytes, language, prompt)
+
+    def transcribe_sync(
+        self, audio_16k_mono_bytes: bytes, language: Optional[str] = None,
+        prompt: Optional[str] = None,
+    ) -> STTResult:
         start_t = time.perf_counter()
         model = self._get_model()
 

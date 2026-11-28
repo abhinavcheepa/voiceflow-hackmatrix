@@ -160,6 +160,7 @@ async def list_voices(
     async with async_session() as session:
         q = select(Voice).where(
             Voice.tenant_id == tenant_id,
+            Voice.provider != "omnivoice",
             Voice.status != "revoked"
         )
         res = await session.execute(q)
@@ -185,10 +186,15 @@ async def delete_voice(
     voice_id: str,
     request: Request,
 ):
-    tenant_id = get_current_tenant_id(request)
+    return await purge_voice(voice_id, get_current_tenant_id(request))
+
+
+async def purge_voice(voice_id: str, tenant_id: str, provider: str | None = None):
     async with async_session() as session:
         q = select(Voice).where(Voice.id == voice_id, Voice.tenant_id == tenant_id)
-        res = await session.execute(q)
+        if provider:
+            q = q.where(Voice.provider == provider)
+        res = await session.execute(q.with_for_update())
         voice = res.scalars().first()
 
         if not voice:
@@ -209,8 +215,8 @@ async def delete_voice(
 
         # Provider-side deletion hook (records that no remote provider artifact exists for local engine)
         from app.providers.tts_providers import ChatterboxTTSProvider
-        chatterbox = ChatterboxTTSProvider()
-        await chatterbox.delete_cloned_voice(voice_id)
+        if voice.provider in ("chatterbox", "chatterbox_gpu"):
+            await ChatterboxTTSProvider().delete_cloned_voice(voice_id)
 
         # Index-based asset purge: query audio_assets table for all files belonging to this voice
         q_assets = select(AudioAsset).where(AudioAsset.voice_id == voice_id, AudioAsset.tenant_id == tenant_id)

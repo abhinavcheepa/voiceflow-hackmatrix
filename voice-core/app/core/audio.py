@@ -4,7 +4,7 @@ import subprocess
 from typing import Tuple
 
 
-def convert_to_wav_16k_mono(audio_bytes: bytes) -> bytes:
+def convert_to_wav_16k_mono(audio_bytes: bytes, *, max_seconds: float | None = None) -> bytes:
     """Converts any input audio (ogg, mp3, webm, wav) to 16kHz mono 16-bit PCM WAV using ffmpeg."""
     if not audio_bytes or len(audio_bytes) == 0:
         raise ValueError("Audio input is empty (zero bytes).")
@@ -12,7 +12,9 @@ def convert_to_wav_16k_mono(audio_bytes: bytes) -> bytes:
     cmd = [
         "ffmpeg",
         "-y",
+        *(["-protocol_whitelist", "pipe"] if max_seconds is not None else []),
         "-i", "pipe:0",
+        *(["-t", str(max_seconds)] if max_seconds is not None else []),
         "-ac", "1",
         "-ar", "16000",
         "-f", "wav",
@@ -25,7 +27,12 @@ def convert_to_wav_16k_mono(audio_bytes: bytes) -> bytes:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE
         )
-        out, err = proc.communicate(input=audio_bytes, timeout=15)
+        try:
+            out, err = proc.communicate(input=audio_bytes, timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise
         if proc.returncode != 0:
             raise RuntimeError(f"ffmpeg conversion failed: {err.decode('utf-8', errors='ignore')[:200]}")
         return out

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import ProductionWorkspace from "./ProductionWorkspace.jsx";
+import OmniVoiceClones from "./OmniVoiceClones.jsx";
 import { Mic, Square, Check, Play, Trash2, Loader2, Lock, ChevronDown, Download, Volume2, RefreshCw } from "lucide-react";
 import { Card, Waveform } from "../ui.jsx";
 import { API, getApiToken, useApi, post, put } from "../api.js";
@@ -157,6 +158,20 @@ function useRecorder() {
   const recorder = useRef(null);
   const chunks = useRef([]);
   const startedAt = useRef(0);
+  const mounted = useRef(false);
+  const urls = useRef(new Set());
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      const active = recorder.current;
+      if (active?.state === "recording") active.stop();
+      active?.stream.getTracks().forEach((track) => track.stop());
+      for (const url of urls.current) URL.revokeObjectURL(url);
+      urls.current.clear();
+    };
+  }, []);
 
   useEffect(() => {
     if (!recording) return;
@@ -166,14 +181,21 @@ function useRecorder() {
 
   async function start() {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (!mounted.current) {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
     chunks.current = [];
     const mr = new MediaRecorder(stream);
     mr.ondataavailable = (e) => e.data.size && chunks.current.push(e.data);
     mr.onstop = () => {
+      stream.getTracks().forEach((t) => t.stop());
+      if (!mounted.current) return;
       const blob = new Blob(chunks.current, { type: mr.mimeType });
       const elapsed = Math.round((Date.now() - startedAt.current) / 1000);
-      setClips((c) => [...c, { blob, url: URL.createObjectURL(blob), seconds: elapsed }]);
-      stream.getTracks().forEach((t) => t.stop());
+      const url = URL.createObjectURL(blob);
+      urls.current.add(url);
+      setClips((c) => [...c, { blob, url, seconds: elapsed }]);
     };
     mr.start();
     recorder.current = mr;
@@ -193,7 +215,13 @@ function useRecorder() {
     clips,
     start,
     stop,
-    remove: (i) => setClips((c) => c.filter((_, j) => j !== i)),
+    remove: (i) => {
+      if (clips[i]) {
+        URL.revokeObjectURL(clips[i].url);
+        urls.current.delete(clips[i].url);
+      }
+      setClips((c) => c.filter((_, j) => j !== i));
+    },
     total: clips.reduce((a, c) => a + c.seconds, 0),
   };
 }
@@ -605,22 +633,28 @@ function SavedClonedAudios() {
 
 export default function VoiceStudio() {
   const [params, setParams] = useSearchParams();
-  const production = params.get("tab") === "production";
+  const tab = params.get("tab") || "agent";
+  const production = tab === "production";
   return (
     <div className={`mx-auto p-6 lg:p-8 ${production ? "max-w-screen-2xl" : "max-w-5xl"}`}>
       <h1 className="text-2xl font-semibold tracking-tight">Voice Studio</h1>
       <nav aria-label="Voice Studio views" className="mt-4 inline-flex flex-wrap gap-1 rounded-xl border border-line bg-panel p-1">
-        {[["Agent voice", false], ["Production workspace", true]].map(([label, value]) => (
-          <button key={label} aria-pressed={production === value}
-            onClick={() => setParams(value ? { tab: "production" } : {})}
-            className={`rounded-lg px-3.5 py-2 text-sm ${production === value ? "bg-violet text-white" : "text-dim hover:text-white"}`}>
+        {[["Agent voice", "agent"], ["OmniVoice cloning", "omnivoice"], ["Production workspace", "production"]].map(([label, value]) => (
+          <button key={label} aria-pressed={tab === value}
+            onClick={() => setParams(value === "agent" ? {} : { tab: value })}
+            className={`rounded-lg px-3.5 py-2 text-sm ${tab === value ? "bg-violet text-white" : "text-dim hover:text-white"}`}>
             {label}
           </button>
         ))}
       </nav>
-      {production ? <ProductionWorkspace /> : <AgentVoice />}
+      {production ? <ProductionWorkspace /> : tab === "omnivoice" ? <OmniVoiceRecorder /> : <AgentVoice />}
     </div>
   );
+}
+
+function OmniVoiceRecorder() {
+  const recorder = useRecorder();
+  return <OmniVoiceClones recorder={recorder} />;
 }
 
 function AgentVoice() {

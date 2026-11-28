@@ -1,0 +1,2 @@
+# Non-commercial preview runtime. Install compatible torch and torchaudio first.
+omnivoice==0.2.1
