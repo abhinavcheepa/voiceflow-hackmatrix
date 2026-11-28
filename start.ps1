@@ -1,7 +1,9 @@
 param(
     [switch]$Stop,
+    [switch]$Force,
     [switch]$NoBridge,
-    [switch]$Hidden
+    [switch]$Hidden,
+    [switch]$VerboseLog
 )
 
 # ==============================================================================
@@ -21,29 +23,69 @@ function Get-EnvValue($key) {
     return ''
 }
 
+function Kill-ProcessTree($procId) {
+    if (-not $procId -or $procId -eq 0 -or $procId -eq $PID) { return }
+    # 1. Native Windows process tree kill via taskkill /F /T
+    try {
+        & taskkill.exe /F /T /PID $procId 2>$null | Out-Null
+    } catch {}
+
+    # 2. Bottom-up traversal of CIM child processes
+    try {
+        $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = $procId" -ErrorAction SilentlyContinue
+        if ($children) {
+            foreach ($child in $children) {
+                Kill-ProcessTree $child.ProcessId
+            }
+        }
+    } catch {}
+
+    # 3. Direct PowerShell process termination fallback
+    try {
+        Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+    } catch {}
+}
+
 function Stop-Ours {
     Write-Host 'Stopping all VoiceFlow AI processes & ports (8000, 5174, 8100)...' -ForegroundColor Yellow
-    
-    # 1. Kill by listening ports
-    $ports = @(8000, 5174, 8100)
+
+    # 1. Kill by listening ports & resolve orphaned spawn children
+    $ports = @(8000, 8001, 5174, 8100)
     foreach ($p in $ports) {
         $conns = Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue
         if ($conns) {
             foreach ($c in $conns) {
-                if ($c.OwningProcess -and $c.OwningProcess -ne $PID) {
-                    Stop-Process -Id $c.OwningProcess -Force -ErrorAction SilentlyContinue
+                $owner = $c.OwningProcess
+                if ($owner -and $owner -ne $PID) {
+                    $liveProc = Get-Process -Id $owner -ErrorAction SilentlyContinue
+                    if ($liveProc) {
+                        Kill-ProcessTree $owner
+                    } else {
+                        # Owner is already a dead parent (e.g. uvicorn reloader supervisor);
+                        # hunt down orphaned multiprocessing spawn children linked to this parent PID
+                        try {
+                            $orphans = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='node.exe' OR Name='cmd.exe'" -ErrorAction SilentlyContinue |
+                                Where-Object { $_.ParentProcessId -eq $owner -or $_.CommandLine -like "*parent_pid=$owner*" }
+                            if ($orphans) {
+                                foreach ($orp in $orphans) {
+                                    Kill-ProcessTree $orp.ProcessId
+                                }
+                            }
+                        } catch {}
+                    }
                 }
             }
         }
     }
-    
-    # 2. Kill by process command lines
+
+    # 2. Kill by process command lines (including multiprocessing spawn children)
     try {
         $procs = Get-CimInstance Win32_Process -Filter "Name='node.exe' OR Name='python.exe' OR Name='cmd.exe'" -ErrorAction SilentlyContinue
         if ($procs) {
             foreach ($proc in $procs) {
                 $cmd = $proc.CommandLine
                 if ($cmd -like '*uvicorn*main:app*' -or 
+                    $cmd -like '*multiprocessing.spawn*' -or
                     $cmd -like '*vite*' -or 
                     $cmd -like '*wa-bridge*index.js*' -or 
                     $cmd -like '*monitor_engine.py*' -or
@@ -52,7 +94,7 @@ function Stop-Ours {
                     $cmd -like '*run_bridge.bat*' -or
                     $cmd -like '*run_monitor.bat*') {
                     if ($proc.ProcessId -ne $PID) {
-                        Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+                        Kill-ProcessTree $proc.ProcessId
                     }
                 }
             }
@@ -63,14 +105,43 @@ function Stop-Ours {
             $_.MainWindowTitle -like '*VoiceFlow*'
         } | Stop-Process -Force -ErrorAction SilentlyContinue
     }
-    Start-Sleep -Milliseconds 800
+
+    # 3. Socket release polling loop (verify ports actually free before declaring success)
+    $deadline = (Get-Date).AddSeconds(10)
+    $portsStillOccupied = @()
+    while ((Get-Date) -lt $deadline) {
+        $portsStillOccupied = @()
+        foreach ($p in @(8000, 5174, 8100)) {
+            $active = Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue
+            if ($active) {
+                $portsStillOccupied += $p
+            }
+        }
+        if ($portsStillOccupied.Count -eq 0) {
+            break
+        }
+        Start-Sleep -Milliseconds 250
+    }
+
+    if ($portsStillOccupied.Count -gt 0) {
+        Write-Host "`n[ERROR] Timeout waiting for ports ($($portsStillOccupied -join ', ')) to release!" -ForegroundColor Red
+        foreach ($p in $portsStillOccupied) {
+            $conns = Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue
+            foreach ($c in $conns) {
+                Write-Host "  * Port $p held by OwningProcess PID $($c.OwningProcess)" -ForegroundColor Yellow
+            }
+        }
+        return $false
+    }
+
     Write-Host 'All VoiceFlow services stopped cleanly.' -ForegroundColor Green
+    return $true
 }
 
 # -- Handle -Stop flag ---------------------------------------------------------
 if ($Stop) {
-    Stop-Ours
-    exit 0
+    $ok = Stop-Ours
+    if ($ok) { exit 0 } else { exit 3 }
 }
 
 # -- Preflight Checks ----------------------------------------------------------
@@ -91,8 +162,11 @@ if (-not (Test-Path $python)) {
 }
 
 # Clean existing ports
-Stop-Ours
-Start-Sleep -Milliseconds 500
+$stopped = Stop-Ours
+if (-not $stopped) {
+    Write-Host "`n[FATAL] Unable to stop existing services on VoiceFlow ports. Exiting." -ForegroundColor Red
+    exit 3
+}
 
 # Verify ports 8000, 8001, 8100, 5174 are completely clean; refuse to start if occupied
 $portsToCheck = @(8000, 8001, 8100, 5174)
@@ -100,7 +174,14 @@ $collisions = @()
 foreach ($p in $portsToCheck) {
     $occupied = Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue
     if ($occupied) {
-        $collisions += "Port $p is already in use by process PID $($occupied.OwningProcess[0])"
+        foreach ($conn in $occupied) {
+            $procDesc = "PID $($conn.OwningProcess)"
+            try {
+                $pObj = Get-Process -Id $conn.OwningProcess -ErrorAction SilentlyContinue
+                if ($pObj) { $procDesc = "PID $($pObj.Id) ($($pObj.ProcessName))" }
+            } catch {}
+            $collisions += "Port $p is already in use by $procDesc"
+        }
     }
 }
 if ($collisions.Count -gt 0) {
@@ -109,8 +190,8 @@ if ($collisions.Count -gt 0) {
         Write-Host "  * $c" -ForegroundColor Red
     }
     Write-Host "Refusing to start to prevent split-brain backend/database conflict." -ForegroundColor Red
-    Write-Host "Run '.\start.ps1 -Stop' or terminate the conflicting processes." -ForegroundColor Yellow
-    exit 1
+    Write-Host "Run '.\start.ps1 -Stop -Force' or terminate the conflicting processes." -ForegroundColor Yellow
+    exit 2
 }
 
 # Check if Docker stack is active
