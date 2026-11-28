@@ -535,7 +535,7 @@ function SavedClonedAudios() {
       return;
     }
     audioRef.current?.pause();
-    const url = `${API}/api/voice/cloned-audios/play/${encodeURIComponent(item.filename)}`;
+    const url = `${API}${item.playUrl || `/api/voice/cloned-audios/play/${encodeURIComponent(item.filename)}`}`;
     audioRef.current = new Audio(url);
     audioRef.current.onended = () => setPlayingId(null);
     audioRef.current.play();
@@ -608,7 +608,7 @@ function SavedClonedAudios() {
                   {playingId === item.id ? "Pause" : "Play"}
                 </button>
                 <a
-                  href={`${API}/api/voice/cloned-audios/play/${encodeURIComponent(item.filename)}`}
+                  href={`${API}${item.playUrl || `/api/voice/cloned-audios/play/${encodeURIComponent(item.filename)}`}`}
                   download={item.filename}
                   className="flex items-center gap-1.5 rounded-lg border border-line bg-panel-1 px-3 py-1.5 text-xs text-dim hover:text-white transition"
                   title="Download MP3"

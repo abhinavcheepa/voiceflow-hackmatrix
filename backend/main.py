@@ -52,6 +52,7 @@ from fastapi import (  # noqa: E402
     File,
     Form,
     Header,
+    Depends,
     HTTPException,
     Query,
     Request,
@@ -123,7 +124,7 @@ async def surface_errors(request: Request, call_next):
 app.add_middleware(TokenAuthMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:5174,http://localhost:5173").split(",") if o.strip()],
+    allow_origins=[o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:5174,http://127.0.0.1:5174").split(",") if o.strip()],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -535,11 +536,32 @@ def stats() -> dict:
 
 
 @app.get("/api/calls")
-def calls(limit: int = 50) -> list[dict]:
-    return db.get_calls(limit)
+def calls(limit: int = 50, tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    items = db.get_calls(limit, tenant_id=tenant_id)
+    for item in items:
+        if item.get("recordingUrl") and item["recordingUrl"].startswith("/api/"):
+            item["recordingUrl"] = auth.sign_media_url(item["recordingUrl"], tenant_id=tenant_id)
+        if item.get("recordUrl") and item["recordUrl"].startswith("/api/"):
+            item["recordUrl"] = auth.sign_media_url(item["recordUrl"], tenant_id=tenant_id)
+    return items
 
 
-def _call_file(call_id: str, ext: str) -> str:
+@app.get("/api/calls/{call_id}")
+def call_detail(call_id: str, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    item = db.get_call_by_id(call_id, tenant_id=tenant_id)
+    if not item:
+        raise HTTPException(404, "Call not found")
+    if item.get("recordingUrl") and item["recordingUrl"].startswith("/api/"):
+        item["recordingUrl"] = auth.sign_media_url(item["recordingUrl"], tenant_id=tenant_id)
+    if item.get("recordUrl") and item["recordUrl"].startswith("/api/"):
+        item["recordUrl"] = auth.sign_media_url(item["recordUrl"], tenant_id=tenant_id)
+    return item
+
+
+def _call_file(call_id: str, ext: str, tenant_id: str) -> str:
+    owner = db.get_call_owner(call_id)
+    if owner is not None and owner != tenant_id:
+        raise HTTPException(404, "No such recording")
     try:
         p = recording.path(call_id, ext)
     except ValueError:
@@ -550,21 +572,21 @@ def _call_file(call_id: str, ext: str) -> str:
 
 
 @app.get("/api/calls/{call_id}/recording")
-def call_recording(call_id: str) -> FileResponse:
+def call_recording(call_id: str, tenant_id: str = Depends(auth.require_media_access)) -> FileResponse:
     """The whole call as one mp3 — caller and agent, in order."""
-    return FileResponse(_call_file(call_id, "mp3"), media_type="audio/mpeg",
+    return FileResponse(_call_file(call_id, "mp3", tenant_id), media_type="audio/mpeg",
                         filename=f"{call_id}.mp3", content_disposition_type="inline")
 
 
 @app.get("/api/calls/{call_id}/record.txt")
-def call_record(call_id: str) -> FileResponse:
+def call_record(call_id: str, tenant_id: str = Depends(auth.require_media_access)) -> FileResponse:
     """Plain-text record: details, summary, timestamped transcript."""
-    return FileResponse(_call_file(call_id, "txt"), media_type="text/plain; charset=utf-8",
+    return FileResponse(_call_file(call_id, "txt", tenant_id), media_type="text/plain; charset=utf-8",
                         filename=f"{call_id}.txt")
 
 
 @app.get("/api/calls-by-hour")
-def calls_by_hour() -> list[dict]:
+def calls_by_hour(tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
     return db.get_calls_by_hour()
 
 
@@ -1138,27 +1160,40 @@ def voice_style(style: str = Body(..., embed=True)) -> dict:
 
 
 @app.get("/api/voice/cloned-audios")
-def list_cloned_audios(limit: int = 50) -> list[dict]:
+def list_cloned_audios(limit: int = 50, tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
     """List all saved cloned audio files."""
-    return db.list_cloned_audios(limit=limit)
+    items = db.list_cloned_audios(limit=limit, tenant_id=tenant_id)
+    for item in items:
+        fname = item.get("filename")
+        if fname:
+            item["playUrl"] = auth.sign_media_url(f"/api/voice/cloned-audios/play/{fname}", tenant_id=tenant_id)
+    return items
 
 
-@app.get("/api/voice/cloned-audios/play/{filename}")
-def play_cloned_audio(filename: str):
-    """Serve saved cloned audio file."""
+@app.get("/api/voice/cloned-audios/play/{filename:path}")
+def play_cloned_audio(filename: str, tenant_id: str = Depends(auth.require_media_access)):
+    """Serve saved cloned audio file with strict traversal and tenant checks."""
     import cloning
+    from pathlib import Path
     from fastapi.responses import FileResponse
-    safe_name = os.path.basename(filename)
-    path = cloning.CLONED_AUDIO_DIR / safe_name
+    if not filename or "/" in filename or "\\" in filename or ".." in filename or Path(filename).name != filename:
+        raise HTTPException(400, "Invalid filename")
+    owner = db.get_cloned_audio_owner(filename)
+    if owner is not None and owner != tenant_id:
+        raise HTTPException(404, "Audio file not found")
+    base_dir = cloning.CLONED_AUDIO_DIR.resolve()
+    path = (base_dir / filename).resolve()
+    if path.parent != base_dir:
+        raise HTTPException(400, "Invalid filename")
     if not path.exists():
         raise HTTPException(404, "Audio file not found")
     return FileResponse(str(path), media_type="audio/mpeg")
 
 
 @app.delete("/api/voice/cloned-audios/{audio_id}")
-def delete_cloned_audio(audio_id: str):
+def delete_cloned_audio(audio_id: int, tenant_id: str = Depends(auth.require_principal)):
     """Delete a saved cloned audio entry and file."""
-    deleted = db.delete_cloned_audio(audio_id)
+    deleted = db.delete_cloned_audio(audio_id, tenant_id=tenant_id)
     if not deleted:
         raise HTTPException(404, "Cloned audio not found")
     return {"ok": True, "id": audio_id}

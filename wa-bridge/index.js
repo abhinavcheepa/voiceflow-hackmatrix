@@ -811,8 +811,8 @@ async function resolveChatId(number) {
   return info._serialized;
 }
 
-const server = app.listen(PORT, () =>
-  console.log(`Bridge listening on http://localhost:${PORT}`)
+const server = app.listen(PORT, "127.0.0.1", () =>
+  console.log(`Bridge listening on http://127.0.0.1:${PORT}`)
 );
 
 /**
