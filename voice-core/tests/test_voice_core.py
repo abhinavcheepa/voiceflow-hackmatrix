@@ -670,6 +670,31 @@ async def test_prod_lifespan_refuses_missing_stt_device():
                 pass
 
 
+@pytest.mark.asyncio
+async def test_prod_lifespan_refuses_omnivoice_preview():
+    from app.main import app
+    from unittest.mock import patch
+    cfg = dict(VALID_PROD_OVERRIDES, ENABLE_OMNIVOICE_PREVIEW=True)
+    with patch.multiple(settings, **cfg):
+        with pytest.raises(RuntimeError, match="SAFETY GUARD.*ENABLE_OMNIVOICE_PREVIEW"):
+            async with app.router.lifespan_context(app):
+                pass
+
+
+@pytest.mark.asyncio
+async def test_prod_app_omits_omnivoice_routes():
+    from app.main import create_app
+    from unittest.mock import patch
+    with patch.object(settings, "APP_ENV", "production"):
+        prod_app = create_app()
+        paths = {route.path for route in prod_app.routes}
+        assert "/v1/omnivoice" not in paths
+        assert "/v1/omnivoice/{voice_id}/preview" not in paths
+        async with AsyncClient(transport=ASGITransport(app=prod_app), base_url="http://test") as client:
+            resp = await client.get("/v1/omnivoice", headers=AUTH_HEADERS)
+            assert resp.status_code == 404
+
+
 @pytest_asyncio.fixture
 async def cloned_voice_fixture():
     from app.storage.database import async_session

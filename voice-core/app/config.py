@@ -185,5 +185,10 @@ def validate_environment_safety(cfg: Settings):
                 "SAFETY GUARD: Refusing to start in production mode with external data transmission enabled (ALLOW_EXTERNAL_STT, ALLOW_EXTERNAL_LLM, or ALLOW_EXTERNAL_TTS) without explicit acknowledgement via ALLOW_EXTERNAL_DATA_LEAK_ACK=true."
             )
 
+        if cfg.ENABLE_OMNIVOICE_PREVIEW:
+            raise RuntimeError(
+                "SAFETY GUARD: Refusing to start in production mode with ENABLE_OMNIVOICE_PREVIEW=true (OmniVoice pretrained weights are CC-BY-NC non-commercial)."
+            )
+
 
 

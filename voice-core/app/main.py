@@ -127,13 +127,15 @@ def create_app() -> FastAPI:
     from app.api.v1.stt import router as stt_router
     from app.api.v1.tts import router as tts_router
     from app.api.v1.voices import router as voices_router
-    from app.api.v1.omnivoice import router as omnivoice_router
     from app.api.v1.providers import router as providers_router
     from app.api.v1.tenants import router as tenants_router
 
-    app.include_router(
-        omnivoice_router, prefix="/v1", dependencies=[Depends(verify_api_key)],
-    )
+    if settings.APP_ENV.lower() in {"development", "test"}:
+        from app.api.v1.omnivoice import router as omnivoice_router
+
+        app.include_router(
+            omnivoice_router, prefix="/v1", dependencies=[Depends(verify_api_key)],
+        )
     app.include_router(
         stt_router,
         prefix="/v1",
