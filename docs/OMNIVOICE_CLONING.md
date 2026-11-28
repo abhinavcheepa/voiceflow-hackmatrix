@@ -2,6 +2,8 @@
 
 Open **Voice Studio → OmniVoice cloning** in the owner dashboard. Choose Hindi or English, read the displayed phrase aloud for 3–12 seconds, or upload your own recording of it. Give the voice a name and select **Create preview voice**. Choose a preview language, enter up to 240 characters, and select **Preview**. **Delete** revokes consent and removes the reference and encoded prompt from the service.
 
+The same saved voice can preview any of the 646 language IDs in OmniVoice 0.2.1. Search by language name or code and enter the text in that language. Changing the selector controls speech generation and leaves your text intact. The API and dashboard use the same catalog, derived from the pinned SDK language map. [Upstream language table](https://github.com/k2-fsa/OmniVoice/blob/5ba967c4d5b0f08244ae856b033eea583d1e4517/docs/languages.md)
+
 ## Where the engine connects
 
 ```mermaid

@@ -19,7 +19,7 @@ from app.storage.models import ProviderCall, Voice, VoiceConsent
 
 router = APIRouter(prefix="/omnivoice", tags=["OmniVoice previews"])
 LIMIT = 4 * 1024 * 1024
-Language = Literal["hi", "en"]
+ConsentLanguage = Literal["hi", "en"]
 
 
 def unavailable_reason():
@@ -39,12 +39,13 @@ async def workspace(request: Request):
             Voice.status.in_(["ready", "purge_pending"]),
         ).order_by(Voice.created_at.desc()))).all()
     return {"unavailable": unavailable_reason(), "phrases": engine.PHRASES,
+            "preview_languages": engine.PREVIEW_LANGUAGES,
             "voices": [{"id": v.id, "name": v.name, "status": v.status} for v in voices]}
 
 
 @router.post("", status_code=201)
 async def enroll(request: Request, name: str = Form(..., min_length=1, max_length=80),
-                 language: Language = Form(...), recording: UploadFile = File(...)):
+                 language: ConsentLanguage = Form(...), recording: UploadFile = File(...)):
     tenant = get_current_tenant_id(request)
     if reason := unavailable_reason():
         raise HTTPException(403, reason)
@@ -82,12 +83,14 @@ async def enroll(request: Request, name: str = Form(..., min_length=1, max_lengt
 
 class Preview(BaseModel):
     text: str = Field(min_length=1, max_length=240)
-    language: Language = "hi"
+    language: str = Field(default="hi", min_length=2, max_length=3)
 
 
 @router.post("/{voice_id}/preview")
 async def preview(voice_id: UUID, payload: Preview, request: Request):
     tenant = get_current_tenant_id(request)
+    if payload.language not in engine.PREVIEW_LANGUAGES:
+        raise HTTPException(422, "Choose a supported OmniVoice preview language.")
     if reason := unavailable_reason():
         raise HTTPException(403, reason)
     if not payload.text.strip():

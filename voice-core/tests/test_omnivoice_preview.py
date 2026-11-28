@@ -43,7 +43,11 @@ async def test_preview_lifecycle(monkeypatch, tmp_path):
         prompt.write_bytes(b"test prompt")
         return wav, 4
     monkeypatch.setattr(engine, "enroll", fake_enroll)
-    monkeypatch.setattr(engine, "preview", lambda prompt, text, language: wav)
+    routed_languages = []
+    def test_preview(prompt, text, language):
+        routed_languages.append(language)
+        return wav
+    monkeypatch.setattr(engine, "preview", test_preview)
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         params = {"name": "Owner", "language": "en"}
@@ -59,6 +63,14 @@ async def test_preview_lifecycle(monkeypatch, tmp_path):
         assert (await client.get(f"/v1/audio/{voice_id}.pt")).status_code == 404
         response = await client.post(path + "/preview", json=payload)
         assert response.content == wav and response.headers["cache-control"] == "no-store"
+        catalog = (await client.get("/v1/omnivoice")).json()["preview_languages"]
+        assert len(catalog) == 646 and catalog["ta"] == "Tamil" and catalog["bho"] == "Bhojpuri"
+        for code in catalog:
+            response = await client.post(path + "/preview", json={**payload, "language": code})
+            assert response.status_code == 200, code
+        assert routed_languages[1:] == list(catalog)
+        assert (await client.post(path + "/preview", json={**payload, "language": "zzz"})).status_code == 422
+        assert (await client.post("/v1/omnivoice", data={**params, "language": "ta"}, files=files)).status_code == 422
         tenant = "other_tenant"
         assert voice_id not in (await client.get("/v1/omnivoice")).text
         assert (await client.post(path + "/preview", json=payload)).status_code == 404
@@ -150,12 +162,30 @@ async def test_real_enrollment_and_preview(monkeypatch, tmp_path):
         assert response.status_code == 201, response.text
         path = "/v1/omnivoice/" + response.json()["id"]
         try:
-            response = await client.post(path + "/preview", json={"language": "hi", "text": "नमस्ते, आपका स्वागत है।"})
-            assert response.status_code == 200, response.text[:300] if response.is_error else ""
-            with wave.open(io.BytesIO(response.content)) as reader:
-                assert reader.getframerate() == 24000 and reader.getnchannels() == 1
-                frames = reader.readframes(reader.getnframes())
-                assert len(frames) > 24000 and any(frames)
+            from omnivoice.utils.lang_map import LANG_IDS
+            assert set(engine.PREVIEW_LANGUAGES) == LANG_IDS
+            samples = {
+                "hi": "नमस्ते, आपका स्वागत है।",
+                "bn": "নমস্কার, আপনার নাম কী?",
+                "ta": "வணக்கம், உங்களுக்கு எப்படி உதவலாம்?",
+                "mr": "नमस्कार, आज दुकान उघडे आहे.",
+                "es": "Hola, la tienda abre a las nueve.",
+                "bho": "प्रणाम, रउआ के का चाहीं?",
+            }
+            seen = set()
+            for code, text in samples.items():
+                response = await client.post(path + "/preview", json={"language": code, "text": text})
+                assert response.status_code == 200, (code, response.text[:300] if response.is_error else "")
+                with wave.open(io.BytesIO(response.content)) as reader:
+                    assert reader.getframerate() == 24000 and reader.getnchannels() == 1
+                    frames = reader.readframes(reader.getnframes())
+                    assert len(frames) > 24000 and any(frames)
+                assert frames not in seen
+                seen.add(frames)
+                if output_dir := os.environ.get("OMNIVOICE_QA_OUTPUT_DIR"):
+                    target = Path(output_dir)
+                    target.mkdir(parents=True, exist_ok=True)
+                    (target / f"{code}.wav").write_bytes(response.content)
         finally:
             assert (await client.delete(path)).json()["status"] == "purged"
         assert not list((tmp_path / "omnivoice-private").iterdir())
