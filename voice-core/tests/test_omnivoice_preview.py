@@ -99,6 +99,40 @@ def test_consent_rejects_wrong_phrase_or_mock(monkeypatch, tmp_path, text, is_mo
     assert not list(tmp_path.iterdir())
 
 
+def test_adapter_encodes_and_reloads_prompt(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import sys
+
+    import numpy as np
+
+    phrase = engine.PHRASES["en"]
+    transcript = SimpleNamespace(text=phrase + ".", is_mock=False)
+    monkeypatch.setattr(engine.stt_provider, "transcribe_sync", lambda *_: transcript)
+    prompt = Mock()
+    prompt.save.side_effect = lambda name: Path(name).write_bytes(b"encoded")
+    sdk = Mock(sampling_rate=24000)
+    sdk.create_voice_clone_prompt.return_value = prompt
+    sdk.generate.return_value = [np.full(24000, 0.1, dtype=np.float32)]
+    monkeypatch.setattr(engine, "_engine", lambda: sdk)
+    loader = Mock()
+    loader.load.return_value = prompt
+    monkeypatch.setitem(sys.modules, "omnivoice", SimpleNamespace(VoiceClonePrompt=loader))
+
+    reference, saved = tmp_path / "ref.wav", tmp_path / "voice.pt"
+    normalized, duration = engine.enroll(silence(), "en", reference, saved)
+    assert duration == 4 and reference.read_bytes() == normalized
+    sdk.create_voice_clone_prompt.assert_called_once_with(ref_audio=str(reference), ref_text=phrase + ".")
+    assert saved.read_bytes() == b"encoded"
+    audio = engine.preview(str(saved), "Hello", "en")
+    loader.load.assert_called_once_with(str(saved))
+    sdk.generate.assert_called_once_with(text="Hello", language="en", voice_clone_prompt=prompt)
+    with wave.open(io.BytesIO(audio)) as reader:
+        assert reader.getnframes() == 24000
+        assert reader.getframerate() == 24000 and reader.getnchannels() == 1
+        assert any(reader.readframes(100))
+
+
 @pytest.mark.asyncio
 @pytest.mark.skipif(not os.environ.get("OMNIVOICE_QA_CONSENT_WAV"), reason="requires an opt-in local reference and actual model weights")
 async def test_real_enrollment_and_preview(monkeypatch, tmp_path):
