@@ -38,7 +38,7 @@ def print_banner():
 async def main():
     print_banner()
 
-    async with httpx.AsyncClient(timeout=5.0) as client:
+    async with httpx.AsyncClient(timeout=15.0) as client:
         # Initial health check wait
         print("[Engine Monitor] Waiting for backend to become ready...", flush=True)
         for _ in range(30):
