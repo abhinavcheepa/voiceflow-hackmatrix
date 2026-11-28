@@ -67,6 +67,9 @@ export default function OmniVoiceClones({ recorder }) {
       <h2 className="font-semibold">Clone your voice with OmniVoice</h2>
       <p className="mt-1 text-sm text-dim">Record the consent phrase in your own voice. This recording becomes the reference for private, non-commercial previews.</p>
       {loading && <p role="status">Connecting to voice-core…</p>}
+      <div role="note" className="mb-3 rounded-lg border border-saffron/40 bg-saffron/10 px-3 py-2 text-xs font-medium text-saffron">
+        DEV ONLY - non-commercial model (OmniVoice CC-BY-NC weights; disabled and unmounted in production)
+      </div>
       {(error || data?.unavailable) && <p role="status" className="mt-3 text-saffron">{error || data.unavailable} <button className={button} onClick={reload}>Retry</button></p>}
       <fieldset disabled={disabled} className="mt-4 space-y-3 disabled:opacity-60">
         <label className="block text-sm">Voice name
