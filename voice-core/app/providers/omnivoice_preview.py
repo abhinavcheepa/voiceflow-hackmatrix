@@ -1,5 +1,6 @@
 """Local, consented OmniVoice previews. The customer speech router never loads this engine."""
 import io
+import json
 import logging
 from pathlib import Path
 import threading
@@ -17,6 +18,8 @@ PHRASES = {
     "hi": "यह मेरी आवाज़ है और इस परीक्षण के लिए मेरी अनुमति है",
     "en": "This is my voice and I agree to use it for this preview",
 }
+# Shipped as data so the workspace can list languages before loading the optional model.
+PREVIEW_LANGUAGES = json.loads(Path(__file__).with_name("omnivoice_languages.json").read_text(encoding="utf-8"))
 log = logging.getLogger(__name__)
 _lock = threading.Lock()
 _model = None

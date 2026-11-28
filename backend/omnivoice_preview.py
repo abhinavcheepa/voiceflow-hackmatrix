@@ -51,7 +51,7 @@ async def enroll(name: str = Form(..., min_length=1, max_length=80),
 
 class Preview(BaseModel):
     text: str = Field(min_length=1, max_length=240)
-    language: Literal["hi", "en"] = "hi"
+    language: str = Field(default="hi", pattern=r"^[a-z]{2,3}$")
 
 
 @router.post("/{voice_id}/preview")

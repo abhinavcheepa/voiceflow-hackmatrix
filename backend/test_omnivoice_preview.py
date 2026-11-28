@@ -29,7 +29,8 @@ def test_dashboard_forwards_enrollment_preview_and_delete(monkeypatch):
         assert first.args == ("POST", bridge.voice_core_client.base_url + "/v1/omnivoice")
         assert first.kwargs["headers"] == bridge.voice_core_client.headers
         assert first.kwargs["files"]["recording"][1] == b"recorded declaration"
-        preview = dashboard.post(f"{base}/{voice_id}/preview", json={"text": "Hello", "language": "en"})
+        preview = dashboard.post(f"{base}/{voice_id}/preview", json={"text": "प्रणाम", "language": "bho"})
+        assert upstream.await_args.kwargs["json"]["language"] == "bho"
         assert preview.content == b"RIFF-wav" and preview.headers["content-type"] == "audio/wav"
         assert dashboard.delete(f"{base}/{voice_id}").json()["status"] == "purged"
         error = dashboard.post(base, data=data, files=files)

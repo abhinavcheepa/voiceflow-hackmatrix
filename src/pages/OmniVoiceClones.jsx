@@ -10,8 +10,9 @@ export default function OmniVoiceClones({ recorder }) {
   const { data, error, reload, loading } = useApi(path, null, 0);
   const [name, setName] = useState("");
   const [language, setLanguage] = useState("hi");
-  const [text, setText] = useState("नमस्ते, मैं आपकी कैसे मदद कर सकती हूँ?");
+  const [text, setText] = useState("");
   const [previewLanguage, setPreviewLanguage] = useState("hi");
+  const [languageSearch, setLanguageSearch] = useState("");
   const [file, setFile] = useState(null);
   const [busy, setBusy] = useState("");
   const [message, setMessage] = useState("");
@@ -20,6 +21,10 @@ export default function OmniVoiceClones({ recorder }) {
   const [fileKey, setFileKey] = useState(0);
   const clip = recorder.clips[0];
   const disabled = !!busy || !data || !!data.unavailable;
+  const languages = data?.preview_languages ?? { hi: "Hindi", en: "English" };
+  const query = languageSearch.trim().toLowerCase();
+  const matches = Object.entries(languages).filter(([id, label]) =>
+    id.includes(query) || label.toLowerCase().includes(query));
 
   useEffect(() => {
     if (recorder.recording && recorder.seconds >= 11) recorder.stop();
@@ -95,12 +100,20 @@ export default function OmniVoiceClones({ recorder }) {
     </Card>
     {!!data?.voices.length && <Card>
       <h2 className="font-semibold">Your preview voices</h2>
+      <label className="mt-3 block text-sm">Find a language
+        <input type="search" className={field} placeholder="Search by name or language code"
+          value={languageSearch} onChange={e => setLanguageSearch(e.target.value)} />
+      </label>
       <label className="mt-3 block text-sm">Preview language
         <select className={field} value={previewLanguage} onChange={e => setPreviewLanguage(e.target.value)}>
-          <option value="hi">Hindi</option><option value="en">English</option>
+          {!matches.some(([id]) => id === previewLanguage) &&
+            <option value={previewLanguage}>{languages[previewLanguage]} (selected)</option>}
+          {matches.map(([id, label]) => <option key={id} value={id}>{label} ({id})</option>)}
         </select>
       </label>
-      <label className="mt-3 block text-sm">Preview text <textarea className={field} maxLength={240} value={text} onChange={e => setText(e.target.value)} /></label>
+      {!matches.length && <p role="status" className="mt-1 text-sm text-dim">No languages match your search.</p>}
+      <label className="mt-3 block text-sm">Preview text <textarea className={field} maxLength={240}
+        placeholder={`Enter text in ${languages[previewLanguage]}`} value={text} onChange={e => setText(e.target.value)} /></label>
       {data.voices.map(voice => <div key={voice.id} className="mt-3 flex flex-wrap items-center gap-3">
         <span className="mr-auto">{voice.name}</span>
         <button className={button} disabled={disabled || !text.trim() || voice.status !== "ready"} onClick={() => perform(voice.id, async () => {
