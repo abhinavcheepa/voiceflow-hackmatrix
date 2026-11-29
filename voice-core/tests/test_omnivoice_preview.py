@@ -146,6 +146,7 @@ def test_adapter_encodes_and_reloads_prompt(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(3600)
 @pytest.mark.skipif(not os.environ.get("OMNIVOICE_QA_CONSENT_WAV"), reason="requires an opt-in local reference and actual model weights")
 async def test_real_enrollment_and_preview(monkeypatch, tmp_path):
     """Run with an isolated test DB, a real local Whisper model and a consent-phrase recording."""
@@ -163,6 +164,7 @@ async def test_real_enrollment_and_preview(monkeypatch, tmp_path):
         path = "/v1/omnivoice/" + response.json()["id"]
         try:
             from omnivoice.utils.lang_map import LANG_IDS
+            import numpy as np
             assert set(engine.PREVIEW_LANGUAGES) == LANG_IDS
             samples = {
                 "hi": "नमस्ते, आपका स्वागत है।",
@@ -177,9 +179,11 @@ async def test_real_enrollment_and_preview(monkeypatch, tmp_path):
                 response = await client.post(path + "/preview", json={"language": code, "text": text})
                 assert response.status_code == 200, (code, response.text[:300] if response.is_error else "")
                 with wave.open(io.BytesIO(response.content)) as reader:
-                    assert reader.getframerate() == 24000 and reader.getnchannels() == 1
+                    assert (reader.getframerate(), reader.getnchannels(), reader.getsampwidth()) == (24000, 1, 2)
                     frames = reader.readframes(reader.getnframes())
-                    assert len(frames) > 24000 and any(frames)
+                pcm = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768
+                assert pcm.size >= 12000 and pcm.std() > 0.001, f"{code}: silent or too short"
+                assert np.mean(np.abs(pcm) >= 0.9999) < 0.05, f"{code}: excessive clipping"
                 assert frames not in seen
                 seen.add(frames)
                 if output_dir := os.environ.get("OMNIVOICE_QA_OUTPUT_DIR"):
