@@ -51,6 +51,16 @@ Use a dedicated non-commercial voice-core development instance. The optional CPU
 
 For native development, use a separate Python environment, FFmpeg, CPU PyTorch and torchaudio 2.8.0, then install `requirements.txt` and `requirements-omnivoice.txt` together. Set `APP_ENV=development` and `ENABLE_OMNIVOICE_PREVIEW=true` on voice-core. `OMNIVOICE_MODEL` accepts a local checkpoint directory with its tokenizer. The default is `k2-fsa/OmniVoice`. `OMNIVOICE_DEVICE` defaults to `cpu`.
 
+## Reproduce the multilingual audio test
+
+From `voice-core/`, use the optional OmniVoice runtime, `APP_ENV=test`, an isolated test database and a test `VOICE_CORE_API_KEY`. Set `STT_MODEL_SIZE` to a real local multilingual Whisper model and `OMNIVOICE_MODEL` to the downloaded OmniVoice checkpoint directory. Set `OMNIVOICE_QA_CONSENT_WAV` to a 3–12 second WAV containing the displayed English declaration. To keep the generated WAVs, set `OMNIVOICE_QA_OUTPUT_DIR` to an empty output directory.
+
+```sh
+python -m pytest -q tests/test_omnivoice_preview.py::test_real_enrollment_and_preview
+```
+
+The test enrolls one voice, requests six previews through the API, checks the PCM format, duration, signal variation and clipping, then deletes the enrolled voice. The six prompts cover Hindi, Bengali, Tamil, Marathi, Spanish and Bhojpuri. A separate test exercises all 646 language IDs with a model stub. Pronunciation and speaker similarity require a listening assessment.
+
 ## License
 
 The upstream code uses Apache-2.0. The published pretrained checkpoint uses CC-BY-NC. Production requests to create or synthesize an OmniVoice clone are blocked even if the preview flag is set. An existing clone can still be deleted when the flag is off. [Official model card](https://huggingface.co/k2-fsa/OmniVoice#license) · [Upstream repository](https://github.com/k2-fsa/OmniVoice)
