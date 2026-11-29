@@ -22,8 +22,8 @@ RUN groupadd -g 10001 appuser && \
 WORKDIR /app
 
 # Install python dependencies
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements.txt requirements-test.txt ./
+RUN pip install --no-cache-dir -r requirements.txt -r requirements-test.txt
 
 # Directory for persistent SQLite storage and application recordings/clones
 RUN mkdir -p /data /data/recordings /data/clones && \
