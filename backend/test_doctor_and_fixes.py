@@ -69,11 +69,12 @@ async def test_voice_clone_failure_fallback_and_voice_logging(monkeypatch, caplo
 
 
 def test_no_vite_api_token_in_api_js():
-    """src/api.js must not contain any VITE_API_TOKEN fallback."""
-    api_js_path = os.path.join(os.path.dirname(__file__), "..", "src", "api.js")
-    with open(api_js_path, "r", encoding="utf-8") as f:
-        content = f.read()
-    assert "VITE_API_TOKEN" not in content
+    """Backend code and config must not reference VITE_API_TOKEN (browser check lives in src/test_no_vite_secret.mjs)."""
+    backend_dir = os.path.dirname(__file__)
+    for fname in os.listdir(backend_dir):
+        if fname.endswith(".py") and fname != os.path.basename(__file__):
+            with open(os.path.join(backend_dir, fname), "r", encoding="utf-8", errors="ignore") as f:
+                assert "VITE_API_TOKEN" not in f.read(), f"{fname} must not reference VITE_API_TOKEN"
 
 
 @pytest.mark.anyio
