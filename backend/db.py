@@ -524,10 +524,9 @@ def _migrate(conn) -> None:
             conn.execute("ALTER TABLE conversations ADD COLUMN language TEXT NOT NULL DEFAULT 'Hindi'")
         if "imported" not in existing_cols:
             conn.execute("ALTER TABLE messages ADD COLUMN imported INTEGER NOT NULL DEFAULT 0")
-        if "tenant_id" not in {r[1] for r in conn.execute("PRAGMA table_info(calls)")}:
-            conn.execute("ALTER TABLE calls ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
-        if "tenant_id" not in {r[1] for r in conn.execute("PRAGMA table_info(cloned_audios)")}:
-            conn.execute("ALTER TABLE cloned_audios ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
+        for tbl in ("calls", "cloned_audios", "conversations", "contacts", "bookings", "bills", "stock", "kb_docs", "campaigns", "agents"):
+            if "tenant_id" not in {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})")}:
+                conn.execute(f"ALTER TABLE {tbl} ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
 
         # Widen CHECK constraint on messages table to permit 'owner'
         ddl_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'").fetchone()
@@ -728,6 +727,40 @@ def get_call_by_id(call_id: str, tenant_id: str = "default") -> dict | None:
         "recordUrl": row["record_url"],
         "time": _ago(row["started_at"]),
     }
+
+
+_TENANT_TABLES = frozenset({
+    "calls", "cloned_audios", "conversations", "contacts",
+    "bookings", "bills", "stock", "kb_docs", "campaigns", "agents",
+})
+
+
+def check_tenant_row(table: str, row_id: int | str, tenant_id: str) -> bool:
+    """Return False if row_id exists in `table` under a different tenant_id."""
+    if table not in _TENANT_TABLES:
+        raise ValueError(f"Unsupported table: {table}")
+    with connect() as conn:
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if "tenant_id" not in cols:
+            return True
+        row = conn.execute(f"SELECT tenant_id FROM {table} WHERE id = ?", (row_id,)).fetchone()
+        if row and row["tenant_id"] != tenant_id:
+            return False
+    return True
+
+
+def filter_rows_by_tenant(table: str, items: list[dict], tenant_id: str) -> list[dict]:
+    """Filter a list of dicts by tenant_id ownership in `table`."""
+    if table not in _TENANT_TABLES or not items:
+        return items
+    with connect() as conn:
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if "tenant_id" not in cols:
+            return items
+        allowed = {
+            str(r[0]) for r in conn.execute(f"SELECT id FROM {table} WHERE tenant_id = ?", (tenant_id,)).fetchall()
+        }
+    return [it for it in items if str(it.get("id")) in allowed]
 
 
 def get_call_owner(call_id: str) -> str | None:

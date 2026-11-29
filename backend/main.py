@@ -125,9 +125,47 @@ app.add_middleware(TokenAuthMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:5174,http://127.0.0.1:5174").split(",") if o.strip()],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+class LoginRequest(BaseModel):
+    token: str
+    tenant_id: str = "default"
+
+
+@app.post("/api/auth/login")
+def auth_login(payload: LoginRequest, response: Response) -> dict:
+    configured = auth._configured_api_token()
+    if configured:
+        if not payload.token or not auth.hmac.compare_digest(payload.token, configured):
+            raise HTTPException(401, "Invalid API token")
+    elif not payload.token.strip():
+        raise HTTPException(401, "Token required")
+    tok, ttl = auth.issue_session_token(payload.tenant_id)
+    response.set_cookie(
+        key=auth.SESSION_COOKIE_NAME,
+        value=tok,
+        max_age=ttl,
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+    return {"authenticated": True, "sessionToken": tok, "expiresIn": ttl, "tenantId": payload.tenant_id}
+
+
+@app.post("/api/auth/logout")
+def auth_logout(response: Response) -> dict:
+    response.delete_cookie(key=auth.SESSION_COOKIE_NAME, path="/")
+    return {"authenticated": False}
+
+
+@app.get("/api/auth/session")
+def auth_session(request: Request) -> dict:
+    sess = auth.verify_session_token(request.cookies.get(auth.SESSION_COOKIE_NAME))
+    return {"authenticated": sess is not None, "tenantId": sess or "default"}
 
 
 async def run_startup_self_check() -> dict:
@@ -596,12 +634,16 @@ def languages() -> list[dict]:
 
 
 @app.get("/api/conversations")
-def conversations(summary: bool = False) -> list[dict]:
-    return db.get_conversations(summary=summary)
+def conversations(summary: bool = False, tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    return db.filter_rows_by_tenant("conversations", db.get_conversations(summary=summary), tenant_id)
 
 
 @app.get("/api/conversations/{conversation_id}/messages")
-def conversation_messages(conversation_id: int, limit: int = Query(50, ge=1)) -> dict:
+def conversation_messages(
+    conversation_id: int, limit: int = Query(50, ge=1), tenant_id: str = Depends(auth.require_principal)
+) -> dict:
+    if not db.check_tenant_row("conversations", conversation_id, tenant_id):
+        raise HTTPException(404, "No such conversation")
     return db.get_thread_messages(conversation_id, limit)
 
 
@@ -826,7 +868,7 @@ async def whatsapp_link() -> dict:
 
 
 @app.get("/api/whatsapp/auto-reply")
-def auto_reply_get() -> dict:
+def auto_reply_get(tenant_id: str = Depends(auth.require_principal)) -> dict:
     wa_agent_id = db.get_setting("whatsapp_agent_id")
     current_agent = db.get_agent(int(wa_agent_id)) if wa_agent_id else db.get_agent()
     return {
@@ -838,7 +880,7 @@ def auto_reply_get() -> dict:
 
 
 @app.put("/api/whatsapp/agent")
-def set_whatsapp_agent(agent_id: int = Body(..., embed=True)) -> dict:
+def set_whatsapp_agent(agent_id: int = Body(..., embed=True), tenant_id: str = Depends(auth.require_principal)) -> dict:
     """Set which AI agent persona handles WhatsApp auto-replies."""
     agent = db.get_agent(agent_id)
     if not agent:
@@ -870,7 +912,7 @@ def set_whatsapp_retention(request: Request, days: int = Body(..., embed=True)) 
 
 
 @app.put("/api/whatsapp/allowlist")
-def allowlist_set(numbers: str = Body(..., embed=True)) -> dict:
+def allowlist_set(numbers: str = Body(..., embed=True), tenant_id: str = Depends(auth.require_principal)) -> dict:
     """Restrict auto-replies to specific numbers. Single source of truth."""
     res = db.set_allowlist(numbers.replace("\n", ",").split(","))
     events.broadcast("status_change", {"allowlist_updated": res})
@@ -878,7 +920,7 @@ def allowlist_set(numbers: str = Body(..., embed=True)) -> dict:
 
 
 @app.put("/api/whatsapp/auto-reply")
-def auto_reply_set(enabled: bool = Body(..., embed=True)) -> dict:
+def auto_reply_set(enabled: bool = Body(..., embed=True), tenant_id: str = Depends(auth.require_principal)) -> dict:
     """Master switch. Off means the agent answers nobody — messages still
     arrive and are stored, they just don't get a reply."""
     db.set_auto_reply_global(enabled)
@@ -887,7 +929,7 @@ def auto_reply_set(enabled: bool = Body(..., embed=True)) -> dict:
 
 
 @app.put("/api/conversations/{phone}/auto-reply")
-def auto_reply_thread(phone: str, enabled: bool = Body(..., embed=True)) -> dict:
+def auto_reply_thread(phone: str, enabled: bool = Body(..., embed=True), tenant_id: str = Depends(auth.require_principal)) -> dict:
     """Per-thread override: single source of truth atomically synchronized with allowlist."""
     res = db.set_auto_reply_for(phone, enabled)
     events.broadcast("status_change", {"whatsapp_auto_reply_toggle": res})
@@ -920,7 +962,7 @@ async def whatsapp_sync(request: Request, chats: int = Body(20, embed=True, gt=0
 
 
 @app.post("/api/whatsapp/logout")
-async def whatsapp_logout() -> dict:
+async def whatsapp_logout(tenant_id: str = Depends(auth.require_principal)) -> dict:
     if whatsapp.PROVIDER != "web":
         raise HTTPException(400, "Only the WhatsApp Web provider can log out")
     await whatsapp_web.logout()
@@ -928,7 +970,7 @@ async def whatsapp_logout() -> dict:
 
 
 @app.post("/api/whatsapp/send")
-async def whatsapp_send(to: str = Body(...), text: str = Body(...)) -> dict:
+async def whatsapp_send(to: str = Body(...), text: str = Body(...), tenant_id: str = Depends(auth.require_principal)) -> dict:
     """Manual send from the dashboard — the owner taking over a thread."""
     try:
         result = await whatsapp.send_text(to, text)
@@ -1070,9 +1112,9 @@ async def voice_clone_delete() -> dict:
 # --- knowledge base -----------------------------------------------------
 
 @app.get("/api/kb")
-def kb_list(agent_id: int | None = None) -> list[dict]:
+def kb_list(agent_id: int | None = None, tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
     """Reference documents. Pass ?agent_id= to include an agent's own files."""
-    return db.list_kb_docs(agent_id)
+    return db.filter_rows_by_tenant("kb_docs", db.list_kb_docs(agent_id), tenant_id)
 
 
 async def _prepare_kb_files(request: Request, files: list[UploadFile]) -> list[db.PreparedDocument]:
@@ -1108,7 +1150,10 @@ async def _prepare_kb_files(request: Request, files: list[UploadFile]) -> list[d
 
 @app.post("/api/kb")
 async def kb_upload(
-    request: Request, file: UploadFile = File(...), agent_id: int | None = Form(None)
+    request: Request,
+    file: UploadFile = File(...),
+    agent_id: int | None = Form(None),
+    tenant_id: str = Depends(auth.require_principal),
 ) -> dict:
     (document,) = await _prepare_kb_files(request, [file])
     try:
@@ -1120,7 +1165,9 @@ async def kb_upload(
 
 
 @app.delete("/api/kb/{doc_id}")
-def kb_delete(doc_id: int) -> dict:
+def kb_delete(doc_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("kb_docs", doc_id, tenant_id):
+        raise HTTPException(404, "No such document")
     db.delete_kb_doc(doc_id)
     rag.clear_rag_cache()
     return {"ok": True}
@@ -1129,13 +1176,15 @@ def kb_delete(doc_id: int) -> dict:
 # --- bookings (recorded by agent tool calls) ----------------------------
 
 @app.get("/api/bookings")
-def bookings() -> list[dict]:
+def bookings(tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
     """Bookings and escalations the agent recorded during conversations."""
-    return db.get_bookings()
+    return db.filter_rows_by_tenant("bookings", db.get_bookings(), tenant_id)
 
 
 @app.delete("/api/bookings/{booking_id}")
-def booking_delete(booking_id: int) -> dict:
+def booking_delete(booking_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("bookings", booking_id, tenant_id):
+        raise HTTPException(404, "No such booking")
     db.delete_booking(booking_id)
     return {"ok": True}
 
@@ -1261,12 +1310,14 @@ def agent_delete(agent_id: int) -> dict:
 # --- contacts -----------------------------------------------------------
 
 @app.get("/api/contacts")
-def contacts() -> list[dict]:
-    return db.get_contacts()
+def contacts(tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    return db.filter_rows_by_tenant("contacts", db.get_contacts(), tenant_id)
 
 
 @app.get("/api/contacts/{contact_id}")
-def contact(contact_id: int) -> dict:
+def contact(contact_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("contacts", contact_id, tenant_id):
+        raise HTTPException(404, "No such contact")
     found = db.get_contact(contact_id)
     if not found:
         raise HTTPException(404, "No such contact")
@@ -1274,19 +1325,25 @@ def contact(contact_id: int) -> dict:
 
 
 @app.delete("/api/contacts/{contact_id}")
-def contact_delete(contact_id: int) -> dict:
+def contact_delete(contact_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("contacts", contact_id, tenant_id):
+        raise HTTPException(404, "No such contact")
     db.delete_contact(contact_id)
     return {"ok": True}
 
 
 @app.delete("/api/campaigns/{campaign_id}")
-def campaign_delete(campaign_id: int) -> dict:
+def campaign_delete(campaign_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("campaigns", campaign_id, tenant_id):
+        raise HTTPException(404, "No such campaign")
     db.delete_campaign(campaign_id)
     return {"ok": True}
 
 
 @app.delete("/api/conversations/{conversation_id}")
-def conversation_delete(conversation_id: int) -> dict:
+def conversation_delete(conversation_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("conversations", conversation_id, tenant_id):
+        raise HTTPException(404, "No such conversation")
     db.delete_conversation(conversation_id)
     return {"ok": True}
 
@@ -1298,7 +1355,10 @@ def contact_update(
     email: str = Body(None),
     status: str = Body(None),
     notes: str = Body(None),
+    tenant_id: str = Depends(auth.require_principal),
 ) -> dict:
+    if not db.check_tenant_row("contacts", contact_id, tenant_id):
+        raise HTTPException(404, "No such contact")
     fields = {k: v for k, v in
               {"name": name, "email": email, "status": status, "notes": notes}.items()
               if v is not None}
@@ -1311,12 +1371,14 @@ def contact_update(
 # --- campaigns ----------------------------------------------------------
 
 @app.get("/api/campaigns")
-def campaigns() -> list[dict]:
-    return db.get_campaigns()
+def campaigns(tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    return db.filter_rows_by_tenant("campaigns", db.get_campaigns(), tenant_id)
 
 
 @app.get("/api/campaigns/{campaign_id}/targets")
-def campaign_targets(campaign_id: int) -> list[dict]:
+def campaign_targets(campaign_id: int, tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    if not db.check_tenant_row("campaigns", campaign_id, tenant_id):
+        raise HTTPException(404, "No such campaign")
     return db.get_campaign_targets(campaign_id)
 
 
@@ -1325,6 +1387,7 @@ def campaign_create(
     name: str = Body(...),
     numbers: str = Body(...),
     agent_id: int = Body(None),
+    tenant_id: str = Depends(auth.require_principal),
 ) -> dict:
     """`numbers` is pasted text — one per line, optional "name, phone"."""
     targets = _parse_numbers(numbers)
@@ -1334,7 +1397,9 @@ def campaign_create(
 
 
 @app.post("/api/campaigns/{campaign_id}/start")
-async def campaign_start(campaign_id: int, tasks: BackgroundTasks) -> dict:
+async def campaign_start(campaign_id: int, tasks: BackgroundTasks, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("campaigns", campaign_id, tenant_id):
+        raise HTTPException(404, "No such campaign")
     if not vapi.configured() and not asterisk_ari.configured():
         raise HTTPException(503, "No telephony configured — set VAPI_PRIVATE_KEY or Asterisk")
     db.set_campaign_status(campaign_id, "running")
@@ -1343,7 +1408,9 @@ async def campaign_start(campaign_id: int, tasks: BackgroundTasks) -> dict:
 
 
 @app.post("/api/campaigns/{campaign_id}/stop")
-def campaign_stop(campaign_id: int) -> dict:
+def campaign_stop(campaign_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("campaigns", campaign_id, tenant_id):
+        raise HTTPException(404, "No such campaign")
     db.set_campaign_status(campaign_id, "paused")
     return {"ok": True, "status": "paused"}
 
@@ -1415,8 +1482,8 @@ def analytics(days: int = 30) -> dict:
 # --- stock management ---------------------------------------------------
 
 @app.get("/api/stock")
-def stock_list(agent_id: int | None = None) -> list[dict]:
-    return db.get_stock_items(agent_id)
+def stock_list(agent_id: int | None = None, tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    return db.filter_rows_by_tenant("stock", db.get_stock_items(agent_id), tenant_id)
 
 
 @app.post("/api/stock")
@@ -1429,6 +1496,7 @@ def stock_create(
     gst_percent: float = Body(0),
     min_stock: float = Body(0),
     agent_id: int = Body(None),
+    tenant_id: str = Depends(auth.require_principal),
 ) -> dict:
     return db.add_stock_item(name=name, category=category, quantity=quantity,
                              unit=unit, rate=rate, gst_percent=gst_percent,
@@ -1445,7 +1513,10 @@ def stock_update(
     rate: float = Body(None),
     gst_percent: float = Body(None),
     min_stock: float = Body(None),
+    tenant_id: str = Depends(auth.require_principal),
 ) -> dict:
+    if not db.check_tenant_row("stock", stock_id, tenant_id):
+        raise HTTPException(404, "No such stock item")
     fields = {k: v for k, v in
               {"name": name, "category": category, "quantity": quantity,
                "unit": unit, "rate": rate, "gst_percent": gst_percent,
@@ -1458,13 +1529,17 @@ def stock_update(
 
 
 @app.delete("/api/stock/{stock_id}")
-def stock_delete(stock_id: int) -> dict:
+def stock_delete(stock_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("stock", stock_id, tenant_id):
+        raise HTTPException(404, "No such stock item")
     db.delete_stock_item(stock_id)
     return {"ok": True}
 
 
 @app.get("/api/stock/{stock_id}/entries")
-def stock_entries(stock_id: int) -> list[dict]:
+def stock_entries(stock_id: int, tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    if not db.check_tenant_row("stock", stock_id, tenant_id):
+        raise HTTPException(404, "No such stock item")
     return db.get_stock_entries(stock_id)
 
 
@@ -1474,7 +1549,10 @@ def stock_entry_create(
     entry_type: str = Body(...),
     quantity: float = Body(...),
     notes: str = Body(None),
+    tenant_id: str = Depends(auth.require_principal),
 ) -> dict:
+    if not db.check_tenant_row("stock", stock_id, tenant_id):
+        raise HTTPException(404, "No such stock item")
     if entry_type not in ("in", "out", "adjust"):
         raise HTTPException(400, "entry_type must be 'in', 'out', or 'adjust'")
     return db.add_stock_entry(stock_id, entry_type, quantity, notes)
@@ -1483,12 +1561,14 @@ def stock_entry_create(
 # --- bills --------------------------------------------------------------
 
 @app.get("/api/bills")
-def bills_list() -> list[dict]:
-    return db.get_bills()
+def bills_list(tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    return db.filter_rows_by_tenant("bills", db.get_bills(), tenant_id)
 
 
 @app.get("/api/bills/{bill_id}")
-def bill_detail(bill_id: int) -> dict:
+def bill_detail(bill_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("bills", bill_id, tenant_id):
+        raise HTTPException(404, "No such bill")
     found = db.get_bill(bill_id)
     if not found:
         raise HTTPException(404, "No such bill")
@@ -1496,7 +1576,9 @@ def bill_detail(bill_id: int) -> dict:
 
 
 @app.delete("/api/bills/{bill_id}")
-def bill_delete(bill_id: int) -> dict:
+def bill_delete(bill_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("bills", bill_id, tenant_id):
+        raise HTTPException(404, "No such bill")
     db.delete_bill(bill_id)
     return {"ok": True}
 

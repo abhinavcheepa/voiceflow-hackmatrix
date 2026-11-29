@@ -47,6 +47,9 @@ _OPEN_PATHS = frozenset({
     "/api/web-call/ticket",       # Guarded by webcall_gate based on WEBCALL_PUBLIC
     "/api/assistant/auth",        # Authenticated via ASSISTANT_PIN in assistant_auth
     "/api/assistant/status",      # Verified via session token in assistant_auth
+    "/api/auth/login",            # Exchanges owner API_TOKEN for short-lived HttpOnly session
+    "/api/auth/logout",           # Clears session cookie
+    "/api/auth/session",          # Reports session state
 })
 
 _OPEN_PREFIXES: tuple[str, ...] = ()
@@ -79,6 +82,36 @@ _EPHEMERAL_MEDIA_KEY = secrets.token_bytes(32)
 def _media_signing_key() -> bytes:
     tok = _configured_api_token()
     return tok.encode("utf-8") if tok else _EPHEMERAL_MEDIA_KEY
+
+
+SESSION_COOKIE_NAME = "vf_session"
+SESSION_TTL_SECONDS = 3600
+
+
+def issue_session_token(tenant_id: str = "default", ttl_seconds: int = SESSION_TTL_SECONDS) -> tuple[str, int]:
+    """Issue a short-lived HMAC-signed session token for the dashboard."""
+    exp = int(time.time()) + ttl_seconds
+    clean_tenant = (tenant_id or "default").strip() or "default"
+    msg = f"sess|{clean_tenant}|{exp}".encode("utf-8")
+    sig = hmac.new(_media_signing_key(), msg, hashlib.sha256).hexdigest()
+    return f"{clean_tenant}.{exp}.{sig}", ttl_seconds
+
+
+def verify_session_token(token: str | None) -> str | None:
+    if not token or token.count(".") != 2:
+        return None
+    clean_tenant, exp_raw, sig = token.split(".", 2)
+    try:
+        exp = int(exp_raw)
+    except ValueError:
+        return None
+    if exp < int(time.time()):
+        return None
+    msg = f"sess|{clean_tenant}|{exp}".encode("utf-8")
+    expected = hmac.new(_media_signing_key(), msg, hashlib.sha256).hexdigest()
+    if hmac.compare_digest(sig, expected):
+        return clean_tenant or "default"
+    return None
 
 
 def get_tenant_id(request: Request) -> str:
@@ -127,16 +160,23 @@ def require_auth(request: Request) -> None:
 
 
 def require_principal(request: Request) -> str:
-    """Require an authenticated principal (Bearer token) and return its tenant_id."""
+    """Require an authenticated principal (Bearer API_TOKEN, Bearer session, or HttpOnly vf_session cookie)."""
+    token = _extract_token(request)
     configured = _configured_api_token()
+    if token:
+        if configured and hmac.compare_digest(token, configured):
+            return get_tenant_id(request)
+        sess_tenant = verify_session_token(token)
+        if sess_tenant is not None:
+            return sess_tenant
+    cookie_tenant = verify_session_token(request.cookies.get(SESSION_COOKIE_NAME))
+    if cookie_tenant is not None:
+        return cookie_tenant
     if not configured:
         if ENV in ("production", "prod"):
             raise HTTPException(status_code=401, detail="Production server requires API_TOKEN")
         return get_tenant_id(request)
-    token = _extract_token(request)
-    if not token or not hmac.compare_digest(token, configured):
-        raise HTTPException(status_code=401, detail="Missing or invalid API token")
-    return get_tenant_id(request)
+    raise HTTPException(status_code=401, detail="Missing or invalid API token")
 
 
 def require_media_access(request: Request) -> str:
@@ -171,15 +211,18 @@ class TokenAuthMiddleware(BaseHTTPMiddleware):
         if not API_TOKEN:
             return await call_next(request)
 
-        # Everything under /api/* requires the valid Bearer token (or valid signed media URL on media paths)
+        # Everything under /api/* requires the valid Bearer token, session token, or valid signed media URL
         if path.startswith("/api"):
             if (path.startswith("/api/calls/") or path.startswith("/api/voice/cloned-audios/play/")) and verify_media_signature(request, request.url.path) is not None:
                 return await call_next(request)
+            if verify_session_token(request.cookies.get(SESSION_COOKIE_NAME)) is not None:
+                return await call_next(request)
             token = _extract_token(request)
-            if not token or not hmac.compare_digest(token, API_TOKEN):
-                return JSONResponse(
-                    {"detail": "Missing or invalid API token"},
-                    status_code=401,
-                )
+            if token and (hmac.compare_digest(token, API_TOKEN) or verify_session_token(token) is not None):
+                return await call_next(request)
+            return JSONResponse(
+                {"detail": "Missing or invalid API token"},
+                status_code=401,
+            )
 
         return await call_next(request)
