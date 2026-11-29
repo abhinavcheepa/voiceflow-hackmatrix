@@ -28,7 +28,7 @@ import {
   GitCommit,
 } from "lucide-react";
 import { Logo } from "./ui.jsx";
-import { useApi, post, getApiToken, setApiToken } from "./api.js";
+import { useApi, post, getApiToken, login, logout } from "./api.js";
 import { connectEvents, disconnectEvents } from "./events.js";
 
 const groups = [
@@ -142,6 +142,7 @@ function SystemFooter() {
 function TokenModal({ open, onClose }) {
   const [tokenInput, setTokenInput] = useState(getApiToken());
   const [saved, setSaved] = useState(false);
+  const [authError, setAuthError] = useState("");
 
   if (!open) return null;
 
@@ -183,29 +184,35 @@ function TokenModal({ open, onClose }) {
 
         <div className="mt-5 flex items-center justify-between gap-3">
           <button
-            onClick={() => {
-              setApiToken("");
+            onClick={async () => {
+              await logout();
               setTokenInput("");
+              setAuthError("");
               setSaved(true);
               setTimeout(() => {
                 setSaved(false);
                 window.location.reload();
-              }, 400);
+              }, 300);
             }}
             className="rounded-xl border border-line px-3.5 py-2 text-xs text-dim transition hover:bg-panel-2 hover:text-white"
           >
-            Clear Token
+            Sign Out
           </button>
           <div className="flex items-center gap-2">
+            {authError && <span className="text-xs text-saffron">{authError}</span>}
             <button
-              onClick={() => {
-                setApiToken(tokenInput.trim());
-                setSaved(true);
-                setTimeout(() => {
-                  setSaved(false);
-                  onClose();
-                  window.dispatchEvent(new CustomEvent("voiceflow:refresh"));
-                }, 400);
+              onClick={async () => {
+                setAuthError("");
+                try {
+                  await login(tokenInput.trim());
+                  setSaved(true);
+                  setTimeout(() => {
+                    setSaved(false);
+                    onClose();
+                  }, 300);
+                } catch (err) {
+                  setAuthError(err.message || "Login failed");
+                }
               }}
               className="flex items-center gap-1.5 rounded-xl bg-violet px-4 py-2 text-xs font-medium text-white transition hover:bg-violet-soft"
             >

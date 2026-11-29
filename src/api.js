@@ -5,16 +5,39 @@ import { useCallback, useEffect, useRef, useState } from "react";
 // is the phone. Set VITE_API_URL only to point at a backend elsewhere.
 export const API = import.meta.env.VITE_API_URL ?? "";
 
+// In-memory short-lived session token (never persisted in localStorage or VITE_* bundle).
+// Primary session persistence uses the HttpOnly vf_session cookie set by POST /api/auth/login.
+let _memoryToken = "";
+
 export function getApiToken() {
-  return localStorage.getItem("voiceflow_api_token") || "";
+  return _memoryToken;
 }
 
 export function setApiToken(token) {
-  if (token) {
-    localStorage.setItem("voiceflow_api_token", token);
-  } else {
-    localStorage.removeItem("voiceflow_api_token");
+  _memoryToken = token || "";
+  window.dispatchEvent(new CustomEvent("voiceflow:token-change"));
+}
+
+export async function login(token, tenantId = "default") {
+  const r = await fetch(`${API}/api/auth/login`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token, tenant_id: tenantId }),
+  });
+  if (!r.ok) {
+    const detail = await r.json().catch(() => null);
+    throw new Error(detail?.detail ?? `${r.status} ${r.statusText}`);
   }
+  const data = await r.json();
+  setApiToken(data.sessionToken || "");
+  window.dispatchEvent(new CustomEvent("voiceflow:refresh"));
+  return data;
+}
+
+export async function logout() {
+  _memoryToken = "";
+  await fetch(`${API}/api/auth/logout`, { method: "POST", credentials: "include" }).catch(() => {});
   window.dispatchEvent(new CustomEvent("voiceflow:token-change"));
 }
 
@@ -25,7 +48,7 @@ export async function requestResponse(path, options = {}) {
     headers["Authorization"] = `Bearer ${token}`;
   }
 
-  const r = await fetch(`${API}${path}`, { ...options, headers });
+  const r = await fetch(`${API}${path}`, { credentials: "include", ...options, headers });
   if (r.status === 401) {
     window.dispatchEvent(new CustomEvent("voiceflow:unauthorized"));
   }
