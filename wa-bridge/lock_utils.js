@@ -56,6 +56,21 @@ export function safeCompare(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+export function isLoopbackAddress(addr) {
+  return ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(addr || "");
+}
+
+export function createBridgeAuthMiddleware(token) {
+  return (req, res, next) => {
+    if (req.path === "/health") return next();
+    const tokenHeader = req.get("X-Bridge-Token") || "";
+    if (!safeCompare(tokenHeader, token)) {
+      return res.status(401).json({ error: "bad token" });
+    }
+    next();
+  };
+}
+
 export function resolveToken(env = process.env, logFn = console.warn) {
   let token = env.WA_BRIDGE_TOKEN;
   if (!token && env.BRIDGE_SECRET) {

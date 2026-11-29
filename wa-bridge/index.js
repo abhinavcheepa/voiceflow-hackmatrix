@@ -23,7 +23,7 @@ import qrcode from "qrcode";
 import qrcodeTerminal from "qrcode-terminal";
 import pkg from "whatsapp-web.js";
 
-import { cleanStaleLocks, safeCompare, resolveToken, runReadinessWatchdog } from "./lock_utils.js";
+import { cleanStaleLocks, safeCompare, resolveToken, runReadinessWatchdog, isLoopbackAddress, createBridgeAuthMiddleware } from "./lock_utils.js";
 import { chatPhone, createHistorySync, historyMessage, isChatAddress, listChats, threadAddress } from "./chat_history.js";
 
 const { Client, LocalAuth, MessageMedia } = pkg;
@@ -606,15 +606,8 @@ client.on("message_create", (msg) => onIncoming(msg, "create"));
 const app = express();
 app.use(express.json({ limit: "25mb" }));
 
-/** Shared-secret check. The bridge can send messages, so it is not open. */
-app.use((req, res, next) => {
-  if (req.path === "/qr" || req.path === "/status" || req.path === "/health") return next();
-  const tokenHeader = req.get("X-Bridge-Token") || "";
-  if (!safeCompare(tokenHeader, TOKEN)) {
-    return res.status(401).json({ error: "bad token" });
-  }
-  next();
-});
+/** Shared-secret check. Only /health is open; /status, /qr, and all mutating routes require X-Bridge-Token. */
+app.use(createBridgeAuthMiddleware(TOKEN));
 
 app.get("/health", (_req, res) => {
   res.json({ ok: true, status: state.status });
@@ -645,8 +638,12 @@ app.get("/status", (_req, res) => {
   res.json({ ...state, sync: history.state });
 });
 
-/** QR as an image or HTML page so dashboard or browser can view it cleanly. */
+/** QR as an image or HTML page (loopback-only + X-Bridge-Token). */
 app.get("/qr", (req, res) => {
+  const remote = req.socket?.remoteAddress || req.ip || "";
+  if (!isLoopbackAddress(remote)) {
+    return res.status(403).json({ error: "qr is loopback-only" });
+  }
   state.lastCheckAt = Date.now();
   res.set("Cache-Control", "no-store");
   const acceptsHtml = (req.get("accept") || "").includes("text/html");
