@@ -20,7 +20,7 @@ from pathlib import Path
 logger = logging.getLogger("cloning")
 
 # Persistent directory for cloned audios
-CLONED_AUDIO_DIR = Path(__file__).resolve().parent / "recordings" / "cloned"
+CLONED_AUDIO_DIR = Path(os.getenv("CLONED_AUDIO_DIR") or (Path(__file__).resolve().parent / "recordings" / "cloned"))
 CLONED_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
 
 # In-memory target embedding cache: {clone_id: (target_se, timestamp)}
