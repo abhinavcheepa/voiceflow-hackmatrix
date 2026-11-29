@@ -1,0 +1,35 @@
+name: VoiceFlow Security & Tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  frontend-secrets-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+      - run: npm run test:secrets
+      - run: npm run build
+
+  wa-bridge-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - working-directory: wa-bridge
+        run: node --test test_bridge_auth.mjs
+
+  backend-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose build backend
+      - run: docker run --rm --network=none voiceflow-hackmatrix-backend:latest python -m pytest --cov=auth --cov=db --cov=main --cov-report=term-missing -v
+
