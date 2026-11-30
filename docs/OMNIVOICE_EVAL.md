@@ -18,3 +18,4 @@ backend\venv\Scripts\python.exe scripts\eval_omnivoice_accents.py --dry-run
 # Full local CPU evaluation (requires tests/data/own_voice/sample.wav + transcript.txt + consent.txt)
 backend\venv\Scripts\python.exe scripts\eval_omnivoice_accents.py --device cpu
 ```
+

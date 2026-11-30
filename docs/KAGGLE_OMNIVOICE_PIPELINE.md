@@ -25,3 +25,4 @@ OMNIVOICE_KAGGLE_TOKEN=<same-32-char-secret>
 ```
 Restart the backend and open `http://127.0.0.1:5174/app/voice-studio?tab=omnivoice`.
 The dashboard will display **`Mode: Kaggle GPU`** and route 24 kHz consented voice enrollment & multilingual previews (`en`, `hi`, `mr`, `ta`, `hinglish`, and 640+ OmniVoice languages) to your Kaggle T4 GPU while keeping local consent verification, SHA-256 audio hashing, tenant isolation, and revoke/purge enforced in the VoiceFlow backend.
+

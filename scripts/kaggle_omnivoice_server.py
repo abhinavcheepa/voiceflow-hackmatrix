@@ -94,3 +94,4 @@ def delete_voice(voice_id: str):
     for ext in (".wav", ".pt"):
         (STORE / f"{voice_id}{ext}").unlink(missing_ok=True)
     return {"status": "purged"}
+

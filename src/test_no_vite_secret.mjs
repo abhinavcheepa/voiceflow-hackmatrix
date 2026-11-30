@@ -10,3 +10,4 @@ test("frontend source and built bundle contain no VITE_API_TOKEN or secret VITE_
     assert.equal(content.includes("VITE_API_TOKEN"), false, `${rel} must not reference VITE_API_TOKEN`);
   }
 });
+

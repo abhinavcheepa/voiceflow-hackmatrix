@@ -249,3 +249,4 @@ index 6fc706b..6d8b6cc 100644
 | F137 | dev-server exposure fix | PARTIAL | `127.0.0.1` listen + LAN IP `REFUSED` + `test_recording_auth.py` (`5 passed`); backend `--cov` not installed |
 | F138 | decision F128 | PARTIAL | `KEEP-WITH-GUARD` executed (`fd1b850`) |
 | F139 | full ledger F1–F139 | PARTIAL | Issued above |
+

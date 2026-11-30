@@ -3,7 +3,7 @@ import { useSearchParams } from "react-router-dom";
 import OmniVoiceClones from "./OmniVoiceClones.jsx";
 import { Mic, Square, Check, Play, Trash2, Loader2, Lock, ChevronDown, Download, Volume2, RefreshCw } from "lucide-react";
 import { Card, Waveform } from "../ui.jsx";
-import { API, getApiToken, useApi, post, put } from "../api.js";
+import { API, getApiToken, getCsrfToken, useApi, post, put, requestResponse } from "../api.js";
 
 const PROMPTS = [
   "Namaste! VoiceFlow clinic mein aapka swagat hai. Main aapki kaise madad kar sakta hoon?",
@@ -39,13 +39,16 @@ function VoicePicker({ profile, onPicked }) {
       // Audition only — previewing must NOT change which voice the agent uses.
       // Listening to six voices should not leave you on the last one you played.
       const token = getApiToken();
+      const csrf = getCsrfToken();
       const language = ["multi", "engine"].includes(v.language) ? "en" : v.language;
       const sample = profile?.provider === "voicestudio" ? (STUDIO_SAMPLES[language] || STUDIO_SAMPLES.en) : PROMPTS[0];
       const r = await fetch(`${API}/api/voice/preview`, {
         method: "POST",
+        credentials: "include",
         headers: {
           "Content-Type": "application/json",
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(csrf ? { "X-CSRF-Token": csrf } : {}),
         },
         body: JSON.stringify({ text: sample, voice_id: v.id, language }),
       });
@@ -54,7 +57,7 @@ function VoicePicker({ profile, onPicked }) {
       audio.current = new Audio(URL.createObjectURL(await r.blob()));
       audio.current.play();
     } catch (e) {
-      alert(e.message);
+      setChooseError(e.message);
     } finally {
       setPlaying(null);
     }
@@ -251,9 +254,14 @@ function CloneYourVoice({ profile, onCloned }) {
     clips.forEach((c, i) => form.append("samples", c.blob, `sample-${i}.webm`));
     try {
       const token = getApiToken();
+      const csrf = getCsrfToken();
       const r = await fetch(`${API}/api/voice/clone`, {
         method: "POST",
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        credentials: "include",
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(csrf ? { "X-CSRF-Token": csrf } : {}),
+        },
         body: form,
       });
       const body = await r.json();
@@ -405,11 +413,14 @@ function Preview({ studio }) {
     setError(null);
     try {
       const token = getApiToken();
+      const csrf = getCsrfToken();
       const r = await fetch(`${API}/api/voice/preview`, {
         method: "POST",
+        credentials: "include",
         headers: {
           "Content-Type": "application/json",
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(csrf ? { "X-CSRF-Token": csrf } : {}),
         },
         body: JSON.stringify(studio ? { text, language } : { text }),
       });
@@ -545,9 +556,14 @@ function SavedClonedAudios() {
     if (!confirm("Are you sure you want to delete this cloned audio?")) return;
     try {
       const token = getApiToken();
+      const csrf = getCsrfToken();
       await fetch(`${API}/api/voice/cloned-audios/${id}`, {
         method: "DELETE",
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        credentials: "include",
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(csrf ? { "X-CSRF-Token": csrf } : {}),
+        },
       });
       reload();
     } catch (e) {

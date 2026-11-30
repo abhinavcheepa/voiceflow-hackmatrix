@@ -198,12 +198,46 @@ TTS_TIMEOUT = float(os.getenv("TTS_TIMEOUT_SECONDS") or 8)
 LIBRARY_LANGUAGES = os.getenv("VOICE_LIBRARY_LANGUAGES", "hi,ta,te,en").split(",")
 
 
+# ── Sarvam AI (Bulbul v3) ───────────────────────────────────────────────
+
+SARVAM_MODEL = "sarvam"
+SARVAM_DEFAULT_VOICE = "ritu"
+SARVAM_SPEAKERS = {
+    "ritu", "priya", "neha", "pooja", "simran", "kavya", "ishita", "shreya",
+    "roopa", "tanya", "shruti", "suhani", "kavitha", "rupali",
+    "shubh", "aditya", "ashutosh", "rahul", "rohan", "amit", "dev", "ratan",
+    "varun", "manan", "sumit", "kabir", "aayan", "advait", "anand", "tarun",
+    "sunny", "mani", "gokul", "vijay", "mohit", "rehan", "soham",
+}
+_SARVAM_MALE = {
+    "shubh", "aditya", "ashutosh", "rahul", "rohan", "amit", "dev", "ratan",
+    "varun", "manan", "sumit", "kabir", "aayan", "advait", "anand", "tarun",
+    "sunny", "mani", "gokul", "vijay", "mohit", "rehan", "soham",
+}
+SARVAM_LOCALES = {
+    "hi": "hi-IN",
+    "en": "en-IN",
+    "mr": "mr-IN",
+    "ta": "ta-IN",
+    "te": "te-IN",
+}
+
+
+def _sarvam_key() -> str:
+    return (os.getenv("SARVAM_API_KEY") or "").strip()
+
+
 def tts_status() -> dict:
     """Structured TTS status for startup self-check and /health."""
     provider = _current_provider()
     if provider == studio.TTS:
         return {"provider": provider, "status": "configured", "voice": voice_id(),
                 "detail": "VoiceStudio speech engine. Connection status is available in Voice Studio."}
+    if provider == SARVAM_MODEL:
+        if not _sarvam_key():
+            return {"provider": "sarvam", "status": "fail", "reason": "SARVAM_API_KEY missing"}
+        vid = voice_id()
+        return {"provider": "sarvam", "status": "ok", "voice": vid, "detail": f"Sarvam Bulbul v3 (voice: {vid})"}
     if provider == EDGE_MODEL:
         vid = voice_id()
         return {"provider": "edge", "status": "ok", "voice": vid, "detail": f"Edge TTS (voice: {vid})"}
@@ -215,8 +249,13 @@ def tts_status() -> dict:
 
 
 def configured() -> bool:
-    # Edge needs nothing at all; Cartesia needs its key.
-    return True if _current_provider() in (EDGE_MODEL, studio.TTS) else bool(API_KEY)
+    # Edge needs nothing at all; Sarvam/Cartesia need their API key.
+    p = _current_provider()
+    if p in (EDGE_MODEL, studio.TTS):
+        return True
+    if p == SARVAM_MODEL:
+        return bool(_sarvam_key())
+    return bool(API_KEY)
 
 
 def voice_id() -> str:
@@ -225,6 +264,10 @@ def voice_id() -> str:
     if provider == studio.TTS:
         return db.get_setting("studio_voice_id") or "default"
     chosen = db.get_setting(VOICE_ID_KEY) or os.getenv("VOICE_ID", "")
+    if provider == SARVAM_MODEL:
+        if chosen and (chosen.lower() in SARVAM_SPEAKERS or chosen.startswith(CLONE_PREFIX)):
+            return chosen.lower() if not chosen.startswith(CLONE_PREFIX) else chosen
+        return SARVAM_DEFAULT_VOICE
     if chosen:
         return chosen
     return EDGE_BY_LANGUAGE[DEFAULT_LANGUAGE] if provider == EDGE_MODEL else ""
@@ -282,6 +325,10 @@ def gender(vid: str | None = None) -> str:
     for v in _library_cache:
         if v["id"] == vid and (g := _gender_from_text(v.get("description", ""))):
             return g
+    if vid.lower() in _SARVAM_MALE:
+        return "male"
+    if vid.lower() in SARVAM_SPEAKERS:
+        return "female"
     stem = vid.split("-")[-1].replace("Neural", "")
     return "male" if stem in _MALE_STEMS else "female"
 
@@ -312,12 +359,33 @@ _library_cache: list[dict] = []
 async def library(refresh: bool = False) -> list[dict]:
     """Voices to choose from, Indian languages only."""
     global _library_cache
-    if PROVIDER == studio.TTS:
+    p = _current_provider()
+    if p == studio.TTS:
         return await studio.voices()
+    if p == SARVAM_MODEL:
+        return _sarvam_library()
     if _library_cache and not refresh:
         return _library_cache
-    _library_cache = await (_edge_library() if PROVIDER == EDGE_MODEL else _cartesia_library())
+    _library_cache = await (_edge_library() if p == EDGE_MODEL else _cartesia_library())
     return _library_cache
+
+
+def _sarvam_library() -> list[dict]:
+    featured = [
+        ("ritu", "Ritu", "Female · Hindi / Multilingual (Bulbul v3)"),
+        ("priya", "Priya", "Female · Hindi / Hinglish (Bulbul v3)"),
+        ("neha", "Neha", "Female · Hindi / English (Bulbul v3)"),
+        ("shreya", "Shreya", "Female · Hindi / Indian Languages (Bulbul v3)"),
+        ("kavya", "Kavya", "Female · Conversational Hindi (Bulbul v3)"),
+        ("shubh", "Shubh", "Male · Hindi / Multilingual (Bulbul v3)"),
+        ("aditya", "Aditya", "Male · Hindi / English (Bulbul v3)"),
+        ("rohan", "Rohan", "Male · Conversational Hindi (Bulbul v3)"),
+        ("kabir", "Kabir", "Male · Warm Hindi (Bulbul v3)"),
+    ]
+    return [
+        {"id": sid, "name": name, "language": "hi", "description": desc}
+        for sid, name, desc in featured
+    ]
 
 
 async def _edge_library() -> list[dict]:
@@ -637,6 +705,11 @@ async def synthesize(text: str, language: str | None = None,
                     audio = await _magpie_speak(text, vid, locale)
                 else:
                     raise
+        elif provider == SARVAM_MODEL:
+            if not _allow_external_tts():
+                raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Sarvam TTS connects to external cloud endpoints.")
+            log.info("Reply synthesized using Sarvam Bulbul v3 voice: %s (locale: %s)", vid, locale)
+            audio = await _sarvam_speak(text, vid, locale, prosody=effective_prosody)
         elif provider == "cartesia":
             if not _allow_external_tts():
                 raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Cartesia TTS connects to external cloud endpoints.")
@@ -783,6 +856,54 @@ async def _edge_speak(text: str, vid: str, locale: str, prosody: dict | None = N
     if "Cannot connect to host" in last or "ClientConnector" in last or "getaddrinfo failed" in last:
         raise RuntimeError(f"Edge TTS failed (no internet / speech.platform.bing.com unreachable): {last}")
     raise RuntimeError(f"Edge TTS returned no audio after {len(attempts)} tries — {last}")
+
+
+async def _sarvam_speak(text: str, vid: str, locale: str, prosody: dict | None = None) -> bytes:
+    """Synthesize fluent Hindi/Indic speech via Sarvam AI Bulbul v3 (MP3)."""
+    if not _allow_external_tts():
+        raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false).")
+    key = _sarvam_key()
+    if not key:
+        raise RuntimeError("SARVAM_API_KEY is not configured in backend/.env")
+    speaker = vid.lower() if (vid and vid.lower() in SARVAM_SPEAKERS) else SARVAM_DEFAULT_VOICE
+    lang_code = SARVAM_LOCALES.get(locale, "hi-IN")
+    cache_key = ("sarvam", speaker, lang_code, text)
+    if len(text) <= 180 and cache_key in _PHRASE_CACHE:
+        return _PHRASE_CACHE[cache_key]
+
+    import base64
+    import outbound_http
+
+    url = "https://api.sarvam.ai/text-to-speech"
+    outbound_http.check_outbound_url_policy(url, purpose="tts")
+    payload = {
+        "inputs": [text],
+        "target_language_code": lang_code,
+        "speaker": speaker,
+        "model": "bulbul:v3",
+        "output_audio_codec": "mp3",
+    }
+    headers = {"api-subscription-key": key}
+    last: Exception | None = None
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(timeout=TTS_TIMEOUT) as client:
+                r = await client.post(url, json=payload, headers=headers)
+                if r.status_code != 200:
+                    raise RuntimeError(f"Sarvam TTS error: HTTP {r.status_code} {r.text[:160]}")
+                audios = r.json().get("audios") or []
+                if not audios:
+                    raise RuntimeError("Sarvam TTS returned empty audio list")
+                audio_bytes = base64.b64decode(audios[0])
+                if len(text) <= 180:
+                    if len(_PHRASE_CACHE) >= _MAX_PHRASE_CACHE:
+                        _PHRASE_CACHE.pop(next(iter(_PHRASE_CACHE)))
+                    _PHRASE_CACHE[cache_key] = audio_bytes
+                return audio_bytes
+        except httpx.TimeoutException as e:
+            last = e
+            log.warning("Sarvam TTS timed out after %ss (attempt %s/2)", TTS_TIMEOUT, attempt + 1)
+    raise RuntimeError(f"Sarvam TTS did not respond within {TTS_TIMEOUT}s, twice") from last
 
 
 async def _cartesia_speak(text: str, vid: str, locale: str) -> bytes:

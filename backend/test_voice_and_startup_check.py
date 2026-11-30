@@ -188,3 +188,55 @@ async def test_greeting_namaste_is_spoken(monkeypatch):
         out = await voice.synthesize("Namaste", language="Hindi")
         assert out == b"NAMASTE_MP3"
         mock_edge.assert_called_once()
+
+
+@pytest.mark.anyio
+async def test_sarvam_tts_and_cloning_preserved(monkeypatch):
+    """Sarvam Bulbul v3 synthesis works when configured, and clone: voices still route to _clone_speak."""
+    from unittest.mock import AsyncMock
+    monkeypatch.setenv("VOICE_PROVIDER", "sarvam")
+    monkeypatch.setenv("SARVAM_API_KEY", "sk_test_dummy_key")
+    monkeypatch.setenv("ALLOW_EXTERNAL_TTS", "true")
+    monkeypatch.setattr(voice, "ALLOW_EXTERNAL_TTS", True)
+    voice.circuit_breaker.reset() if hasattr(voice.circuit_breaker, "reset") else None
+
+    st = voice.tts_status()
+    assert st["provider"] == "sarvam"
+    assert st["status"] == "ok"
+    assert st["voice"] == "ritu"
+
+    with patch("voice._sarvam_speak", new_callable=AsyncMock, return_value=b"SARVAM_MP3") as mock_sarvam:
+        out = await voice.synthesize("Namaste, main madad kar sakti hoon.", language="Hindi")
+        assert out == b"SARVAM_MP3"
+        mock_sarvam.assert_called_once()
+
+    with patch("voice._clone_speak", new_callable=AsyncMock, return_value=b"CLONED_MP3") as mock_clone:
+        out_c = await voice.synthesize("Meri aawaz.", language="Hindi", as_voice="clone:owner1")
+        assert out_c == b"CLONED_MP3"
+        mock_clone.assert_called_once()
+
+
+@pytest.mark.anyio
+async def test_assistant_speak_streams_sentences(monkeypatch):
+    """My Assistant speak() streams audio per sentence so first audio plays immediately."""
+    from unittest.mock import AsyncMock, MagicMock
+    import webcall
+    monkeypatch.setattr(webcall, "voice", voice)
+
+    mock_ws = MagicMock()
+    mock_ws.send_json = AsyncMock()
+    mock_ws.send_bytes = AsyncMock()
+
+    session = MagicMock()
+    session.id = "WEB-ASSIST-1"
+    session.assistant = True
+    session.agent = {"name": "drishty"}
+    session.voice_language = "Hindi"
+    session._interrupted_turn = False
+    session.recorder = MagicMock()
+
+    with patch("voice.synthesize", new_callable=AsyncMock, side_effect=[b"AUDIO1", b"AUDIO2"]) as mock_syn:
+        await webcall.speak(mock_ws, session, "Bill ban gaya hai. WhatsApp par bhej diya.")
+        assert mock_syn.call_count == 2
+        assert mock_ws.send_bytes.call_count == 2
+
