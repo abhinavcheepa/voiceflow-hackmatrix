@@ -181,8 +181,12 @@ def test_6d_and_6f_emoji_only_chunk_not_synthesized():
     asyncio.run(_test())
 
 
-def test_6f_mocked_tts_receives_clean_text_and_expected_prosody():
+def test_6f_mocked_tts_receives_clean_text_and_expected_prosody(monkeypatch):
     """Mocked TTS provider receives clean text with no emojis, and receives combined prosody."""
+    monkeypatch.setenv("VOICE_PROVIDER", "edge")
+    monkeypatch.setenv("ALLOW_EXTERNAL_TTS", "true")
+    monkeypatch.setattr(voice, "PROVIDER", "edge")
+    monkeypatch.setattr(voice, "ALLOW_EXTERNAL_TTS", True)
     async def _test():
         with patch("voice._edge_speak", new_callable=AsyncMock) as mock_edge:
             mock_edge.return_value = b"MOCK_AUDIO_MP3"

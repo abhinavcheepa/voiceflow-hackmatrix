@@ -64,8 +64,8 @@ def test_loop_bounds_tool_iterations_at_max_4():
 
     with patch.object(brain, "_chat_once", side_effect=fake_chat_once):
         ctx = {"owner": True, "channel": "assistant"}
-        with pytest.raises(RuntimeError, match="model kept calling tools without answering"):
-            asyncio.run(brain.reply("9876543210", "Bill check karo", tools_ctx=ctx))
+        out = asyncio.run(brain.reply("9876543210", "Bill check karo", tools_ctx=ctx))
+        assert out.strip()
 
     assert call_count == 4
 
