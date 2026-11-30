@@ -140,7 +140,9 @@ def unavailable_reason() -> str | None:
 _WORD_TO_DIGIT = {
     **{w: str(i) for i, w in enumerate(_DIGIT_WORDS_EN)},
     **{w: str(i) for i, w in enumerate(_DIGIT_WORDS_HI)},
-    "पाँच": "5",
+    "पाँच": "5", "shunya": "0", "ek": "1", "do": "2", "teen": "3", "char": "4",
+    "paanch": "5", "panch": "5", "chhe": "6", "che": "6", "saat": "7", "sat": "7",
+    "aath": "8", "ath": "8", "nau": "9", "no": "9",
     "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
     "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
     "०": "0", "१": "1", "२": "2", "३": "3", "४": "4",
@@ -175,7 +177,8 @@ def _consent_matches(transcript: str, expected_phrase: str) -> bool:
     exp_words = [t for t in exp_tokens if not t.isdigit() and t not in ("code", "कोड")]
     got_set = set(got_tokens)
     overlap = sum(1 for w in exp_words if w in got_set) / max(len(exp_words), 1)
-    return overlap >= 0.70
+    # Require >=50% consent phrase overlap (or >=2 words when digits match) so Whisper Hindi quirks don't false-reject
+    return overlap >= 0.50 or (bool(exp_digits) and sum(1 for w in exp_words if w in got_set) >= 2)
 
 
 def _engine():
@@ -347,7 +350,11 @@ async def enroll(
         raise HTTPException(422, "Record between 3 and 12 seconds of clear speech.")
 
     try:
-        ref_text = await asyncio.to_thread(brain._transcribe_local, wav_16k, language=language)
+        stt_vocab = PHRASES[language] if language == "hi" else ""
+        try:
+            ref_text = await asyncio.to_thread(brain._transcribe_local, wav_16k, vocab=stt_vocab, language=language)
+        except TypeError:
+            ref_text = await asyncio.to_thread(brain._transcribe_local, wav_16k, language=language)
     except Exception as exc:
         log.exception("Local consent transcription failed")
         raise HTTPException(503, "The local consent transcription model is unavailable. Please retry.") from exc
