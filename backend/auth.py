@@ -306,6 +306,23 @@ def require_principal(request: Request) -> str:
     raise HTTPException(status_code=401, detail="Missing or invalid API token")
 
 
+def require_strict_principal(request: Request) -> str:
+    """Require an authenticated principal in ALL environments (never open without credentials)."""
+    token = _extract_token(request)
+    configured = _configured_api_token()
+    if token:
+        if configured and hmac.compare_digest(token, configured):
+            return get_tenant_id(request)
+        sess_tenant = verify_session_token(token)
+        if sess_tenant is not None:
+            return sess_tenant
+        raise HTTPException(status_code=401, detail="Missing or invalid API token")
+    cookie_tenant = verify_session_token(request.cookies.get(SESSION_COOKIE_NAME))
+    if cookie_tenant is not None:
+        return cookie_tenant
+    raise HTTPException(status_code=401, detail="Authentication required")
+
+
 def require_media_access(request: Request) -> str:
     """Authenticate recording/audio access via Bearer token OR valid short-lived HMAC signature."""
     signed_tenant = verify_media_signature(request, request.url.path)
