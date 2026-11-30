@@ -172,3 +172,19 @@ async def test_webcall_llm_failure_does_not_blame_mic(monkeypatch):
             assert "Groq 500" not in payload.get("text", "")
             assert payload.get("text") == "Abhi thodi takleef hai, thodi der mein try karein."
     assert error_sent
+
+
+@pytest.mark.anyio
+async def test_greeting_namaste_is_spoken(monkeypatch):
+    """F175 regression: standalone 'Namaste' must not be stripped by emoji-class descriptions."""
+    monkeypatch.setenv("VOICE_PROVIDER", "edge")
+    monkeypatch.setenv("ALLOW_EXTERNAL_TTS", "true")
+    monkeypatch.setattr(voice, "PROVIDER", "edge")
+    monkeypatch.setattr(voice, "ALLOW_EXTERNAL_TTS", True)
+    from unittest.mock import AsyncMock
+    clean, _, _ = voice.speech_text("Namaste")
+    assert "namaste" in clean.lower()
+    with patch("voice._edge_speak", new_callable=AsyncMock, return_value=b"NAMASTE_MP3") as mock_edge:
+        out = await voice.synthesize("Namaste", language="Hindi")
+        assert out == b"NAMASTE_MP3"
+        mock_edge.assert_called_once()
