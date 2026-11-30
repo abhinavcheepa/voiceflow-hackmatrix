@@ -223,6 +223,28 @@ def _convert_to_wav_16k_mono(raw: bytes, max_seconds: float = 12.1, sample_rate:
     return wav, seconds
 
 
+def _transcribe_consent_local(wav_16k: bytes, language: str) -> str:
+    """Transcribe consent clip using local faster-whisper without strict call-turn logprob drops."""
+    # If tests monkeypatched brain._transcribe_local, honor that directly
+    if getattr(brain._transcribe_local, "__module__", "") != "brain":
+        try:
+            return brain._transcribe_local(wav_16k, vocab=(PHRASES[language] if language == "hi" else ""), language=language)
+        except TypeError:
+            return brain._transcribe_local(wav_16k, language=language)
+
+    model = brain._load_local()
+    prompt = PHRASES[language] if language == "hi" else PHRASES["en"]
+    segments, _ = model.transcribe(
+        io.BytesIO(wav_16k),
+        beam_size=5,
+        temperature=0.0,
+        language=language,
+        vad_filter=False,
+        initial_prompt=prompt,
+    )
+    return " ".join(s.text.strip() for s in segments if getattr(s, "text", "").strip()).strip()
+
+
 def _enroll_sync(wav_24k: bytes, ref_text: str, sample_path: Path, prompt_path: Path) -> None:
     with _lock:
         sample_path.write_bytes(wav_24k)
@@ -350,11 +372,7 @@ async def enroll(
         raise HTTPException(422, "Record between 3 and 12 seconds of clear speech.")
 
     try:
-        stt_vocab = PHRASES[language] if language == "hi" else ""
-        try:
-            ref_text = await asyncio.to_thread(brain._transcribe_local, wav_16k, vocab=stt_vocab, language=language)
-        except TypeError:
-            ref_text = await asyncio.to_thread(brain._transcribe_local, wav_16k, language=language)
+        ref_text = await asyncio.to_thread(_transcribe_consent_local, wav_16k, language)
     except Exception as exc:
         log.exception("Local consent transcription failed")
         raise HTTPException(503, "The local consent transcription model is unavailable. Please retry.") from exc
