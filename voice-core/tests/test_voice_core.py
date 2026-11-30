@@ -211,7 +211,7 @@ async def test_tts_synthesis(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_voice_cloning_and_consent_lifecycle():
+async def test_voice_cloning_and_consent_lifecycle(monkeypatch):
     transport = ASGITransport(app=app)
     sample_wav = _dummy_wav_bytes(duration_sec=5.0)
     consent_wav = _dummy_wav_bytes(duration_sec=5.0)
@@ -260,11 +260,14 @@ async def test_voice_cloning_and_consent_lifecycle():
         assert any(v["voice_id"] == voice_id for v in voices)
 
         # 3. Synthesize with cloned voice - produces real TTS output (tts_<random>.ogg), indexed in audio_assets
-        tts_resp = await client.post(
-            "/v1/tts",
-            headers=AUTH_HEADERS,
-            json={"voice_id": voice_id, "text": "दुकान चालू है", "language": "hi"}
-        )
+        from app.api.v1 import tts as tts_api
+        with monkeypatch.context() as m:
+            m.setattr(tts_api.tts_router, "chatterbox", _FakeTTSProvider("chatterbox_local"))
+            tts_resp = await client.post(
+                "/v1/tts",
+                headers=AUTH_HEADERS,
+                json={"voice_id": voice_id, "text": "दुकान चालू है", "language": "hi"}
+            )
         assert tts_resp.status_code == 200
         tts_url = tts_resp.json()["audio_url"]
         tts_filename = tts_url.split("/")[-1]
