@@ -46,6 +46,7 @@ async def test_stt_groq_outlier_language_retries_with_fallback(monkeypatch):
         return mock_resp
 
     monkeypatch.setattr(brain, "_post", mock_post)
+    monkeypatch.setattr(brain, "ALLOW_EXTERNAL_STT", True)
     monkeypatch.setattr(brain, "stt_backend", lambda: "groq")
     monkeypatch.setattr(brain, "GROQ_KEY", "gsk_dummy_test_key")
 
@@ -76,6 +77,7 @@ async def test_stt_language_hindi_english_hinglish_hints(monkeypatch):
         return mock_resp
 
     monkeypatch.setattr(brain, "_post", mock_post)
+    monkeypatch.setattr(brain, "ALLOW_EXTERNAL_STT", True)
     monkeypatch.setattr(brain, "stt_backend", lambda: "groq")
     monkeypatch.setattr(brain, "GROQ_KEY", "gsk_dummy_test_key")
 
@@ -143,7 +145,11 @@ async def test_whatsapp_trace_logs_emitted(caplog):
 async def test_voice_logging_actual_voice_used(caplog, monkeypatch):
     """Synthesize logs the exact voice used on every turn."""
     caplog.set_level(logging.INFO)
+    monkeypatch.setenv("VOICE_PROVIDER", "edge")
+    monkeypatch.setenv("ALLOW_EXTERNAL_TTS", "true")
     monkeypatch.setattr(voice, "PROVIDER", "edge")
+    monkeypatch.setattr(voice, "ALLOW_EXTERNAL_TTS", True)
+    monkeypatch.setattr(voice, "circuit_breaker", voice.TTSCircuitBreaker())
 
     with patch("voice._edge_speak", new_callable=AsyncMock, return_value=b"fake-mp3"):
         await voice.synthesize("Namaste", language="Hindi", as_voice="hi-IN-SwaraNeural")

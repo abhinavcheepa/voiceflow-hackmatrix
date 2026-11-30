@@ -537,6 +537,9 @@ def get_degraded_llm_reply(phone: str, message: str) -> str:
         f"Namaste! Hamara automated assistant abhi maintenance mein hai. "
         f"Aapka sandesh store owner ({owner_name}, {biz_name}) ko forward kar diya gaya hai, wo jald hi aapse sampark karenge."
     )
+
+
+def _rate_limit_wait(r: httpx.Response) -> float:
     """How long the API says to wait. Falls back to a few seconds."""
     header = r.headers.get("retry-after")
     if header:
@@ -1363,7 +1366,7 @@ async def _chat_once(messages: list[dict], with_tools: bool | list[dict], is_own
                 return data["choices"][0]["message"]
             last = f"{p['model']}: HTTP {r.status_code} {_rate_limit_reason(r)[:100]}"
             last_turn_stats["llm_status"] = f"{p['model']} {r.status_code}"
-        except (httpx.TimeoutException, httpx.HTTPError) as e:
+        except (httpx.TimeoutException, httpx.HTTPError, RuntimeError) as e:
             last = f"{p['model']}: {type(e).__name__}"
             last_turn_stats["llm_status"] = f"{p['model']} {type(e).__name__}"
         log.warning("chat provider failed, trying next: %s", last)

@@ -396,7 +396,7 @@ EMOJI_CLASSES = {
     "polite": {
         "emojis": ["🙏", "🤝", "😇", "🙇"],
         "emoticons": [],
-        "descriptions": ["folded hands", "praying hands", "namaste"],
+        "descriptions": ["folded hands", "praying hands", "namaste emoji"],
         "stage_directions": [r"\*bows\*", r"\*namaste\*"],
         "prosody": {"rate": "+0%", "pitch": "+0Hz", "volume": "-5%"},
     },

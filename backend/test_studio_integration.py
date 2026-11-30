@@ -58,6 +58,7 @@ def test_switch_rejects_other_service(monkeypatch, upstream):
 
 
 def test_voice_profile_preview_and_transcription(monkeypatch, upstream):
+    monkeypatch.setenv("VOICE_PROVIDER", studio.TTS)
     monkeypatch.setattr(voice, "PROVIDER", studio.TTS)
     monkeypatch.setattr(voice, "circuit_breaker", voice.TTSCircuitBreaker())
     monkeypatch.setattr(brain, "STT_PROVIDER", studio.ASR)

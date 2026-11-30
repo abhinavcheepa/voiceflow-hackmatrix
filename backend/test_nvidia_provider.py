@@ -63,6 +63,7 @@ import anyio
 def test_failover_to_nvidia_when_primary_down(monkeypatch):
     """When primary provider fails with 500, failover to NVIDIA executes and succeeds."""
     async def _test():
+        monkeypatch.setattr(brain, "ALLOW_EXTERNAL_LLM", True)
         monkeypatch.delenv("VF_TEST_MODE", raising=False)
         monkeypatch.setenv("NVIDIA_ENABLED", "1")
         monkeypatch.setenv("NVIDIA_KEY_LLM_1", "nvapi-mock-key")
@@ -95,6 +96,7 @@ def test_failover_to_nvidia_when_primary_down(monkeypatch):
 def test_nvidia_timeout_fails_over_to_next(monkeypatch):
     """If NVIDIA times out, the failover chain continues to the next provider."""
     async def _test():
+        monkeypatch.setattr(brain, "ALLOW_EXTERNAL_LLM", True)
         monkeypatch.delenv("VF_TEST_MODE", raising=False)
         monkeypatch.setenv("NVIDIA_ENABLED", "1")
         monkeypatch.setenv("NVIDIA_KEY_LLM_1", "nvapi-mock-key-1")
