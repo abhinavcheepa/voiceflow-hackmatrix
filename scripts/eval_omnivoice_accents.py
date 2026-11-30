@@ -92,26 +92,74 @@ def write_listening_sheet(rows: list[dict], out_dir: Path) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     csv_path = out_dir / "listening_sheet.csv"
     fieldnames = [
-        "mode", "language", "sentence_idx", "text", "wav_path",
-        "rtf", "peak_mem_mb", "speaker_similarity",
-        "accent_naturalness_1_to_5", "similarity_1_to_5", "intelligibility_1_to_5",
+        "file", "mode", "lang", "text",
+        "rtf", "gen_seconds", "audio_seconds", "rms",
+        "accent_1to5", "similarity_1to5", "intelligibility_1to5", "rater", "notes",
     ]
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for row in rows:
-            writer.writerow(row)
+            writer.writerow({k: row.get(k, "") for k in fieldnames})
     return csv_path
+
+
+def merge_kaggle_outputs(kaggle_dir: Path, out_dir: Path) -> Path:
+    """Merge Kaggle notebook results.json and listening_sheet.csv into one scored sheet (network-free)."""
+    import json
+
+    results_path = kaggle_dir / "results.json"
+    sheet_path = kaggle_dir / "listening_sheet.csv"
+    metrics_by_file: dict[str, dict] = {}
+    if results_path.is_file():
+        for item in json.loads(results_path.read_text(encoding="utf-8")):
+            fname = os.path.basename(item.get("file", ""))
+            if fname:
+                metrics_by_file[fname] = item
+
+    merged: list[dict] = []
+    if sheet_path.is_file():
+        with sheet_path.open("r", encoding="utf-8", newline="") as f:
+            for row in csv.DictReader(f):
+                fname = os.path.basename(row.get("file", ""))
+                m = metrics_by_file.get(fname, {})
+                merged.append({
+                    "file": fname,
+                    "mode": row.get("mode") or m.get("mode", ""),
+                    "lang": row.get("lang") or m.get("lang", ""),
+                    "text": row.get("text") or m.get("text", ""),
+                    "rtf": m.get("rtf", ""),
+                    "gen_seconds": m.get("gen_seconds", ""),
+                    "audio_seconds": m.get("audio_seconds", ""),
+                    "rms": m.get("rms", ""),
+                    "accent_1to5": row.get("accent_1to5", ""),
+                    "similarity_1to5": row.get("similarity_1to5", ""),
+                    "intelligibility_1to5": row.get("intelligibility_1to5", ""),
+                    "rater": row.get("rater", ""),
+                    "notes": row.get("notes", ""),
+                })
+    else:
+        for fname, m in metrics_by_file.items():
+            merged.append({"file": fname, **m})
+
+    out_path = write_listening_sheet(merged, out_dir)
+    print(f"MERGED_KAGGLE_OK rows={len(merged)} sheet={out_path}")
+    return out_path
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="OmniVoice offline accent & similarity evaluation harness")
     parser.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     parser.add_argument("--dry-run", action="store_true", help="Emit manifest and listening sheet without loading model")
+    parser.add_argument("--merge-kaggle", type=Path, default=None, help="Directory with Kaggle results.json and listening_sheet.csv")
     args = parser.parse_args()
 
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+    if args.merge_kaggle is not None:
+        merge_kaggle_outputs(args.merge_kaggle, OUT_DIR)
+        return 0
 
     rows: list[dict] = []
     if args.dry_run:
@@ -119,17 +167,19 @@ def main() -> int:
             for lang, sents in SENTENCES.items():
                 for idx, text in enumerate(sents, 1):
                     rows.append({
+                        "file": f"{mode}_{lang}_{idx:02d}.wav",
                         "mode": mode,
-                        "language": lang,
-                        "sentence_idx": idx,
+                        "lang": lang,
                         "text": text,
-                        "wav_path": f"eval_outputs/{mode}_{lang}_{idx:02d}.wav",
                         "rtf": "NOT_RUN",
-                        "peak_mem_mb": "NOT_RUN",
-                        "speaker_similarity": "NOT VERIFIED",
-                        "accent_naturalness_1_to_5": "",
-                        "similarity_1_to_5": "",
-                        "intelligibility_1_to_5": "",
+                        "gen_seconds": "",
+                        "audio_seconds": "",
+                        "rms": "",
+                        "accent_1to5": "",
+                        "similarity_1to5": "",
+                        "intelligibility_1to5": "",
+                        "rater": "",
+                        "notes": "",
                     })
         sheet = write_listening_sheet(rows, OUT_DIR)
         print(f"DRY_RUN_OK sentences={len(rows)} sheet={sheet}")
@@ -202,3 +252,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
