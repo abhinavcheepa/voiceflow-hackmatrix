@@ -15,6 +15,7 @@ def test_dashboard_local_omnivoice_enrollment_preview_and_delete(tmp_path, monke
     monkeypatch.setenv("API_TOKEN", "qa-owner")
     monkeypatch.setattr(auth, "API_TOKEN", "qa-owner")
     monkeypatch.setenv("OMNIVOICE_STORAGE_DIR", str(tmp_path / "omni"))
+    monkeypatch.setattr(bridge, "find_spec", lambda name: object() if name == "omnivoice" else None)
 
     monkeypatch.setattr(bridge, "_convert_to_wav_16k_mono", lambda raw, max_seconds=12.1, sample_rate=16000: (b"RIFF-wav-16k", 4.5))
 
