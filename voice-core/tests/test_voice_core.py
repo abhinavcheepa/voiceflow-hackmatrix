@@ -147,8 +147,53 @@ async def test_stt_transcription():
         assert isinstance(data["text"], str)
 
 
+class _FakeTTSProvider:
+    """Test-only fake TTS provider injected via tts_router (never shipped in app/)."""
+
+    def __init__(self, provider_name: str = "sarvam_bulbul"):
+        self._name = provider_name
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    async def delete_cloned_voice(self, voice_id: str) -> bool:
+        return True
+
+    async def synthesize(self, config):
+        from app.core.audio import convert_wav_to_ogg_opus
+        from app.providers.tts_base import TTSResult
+
+        wav_bytes = _dummy_wav_bytes(duration_sec=1.5)
+        output_audio = convert_wav_to_ogg_opus(wav_bytes) if config.format == "ogg_opus" else wav_bytes
+        return TTSResult(
+            audio_bytes=output_audio,
+            format=config.format,
+            duration_seconds=1.5,
+            provider="mock",
+            is_mock=True,
+            latency_ms=1,
+        )
+
+
 @pytest.mark.asyncio
-async def test_tts_synthesis():
+async def test_real_tts_providers_refuse_without_policy_even_in_test():
+    """F168: app/providers/tts_providers.py must never return fake audio in APP_ENV=test."""
+    from app.providers.tts_base import TTSConfig
+    from app.providers.tts_providers import SarvamTTSProvider, ChatterboxTTSProvider, ElevenLabsTTSProvider
+    from app.core.exceptions import ProviderUnavailable
+
+    cfg = TTSConfig(voice_id="sarvam_default", text="नमस्ते", language="hi", format="wav")
+    for prov in (SarvamTTSProvider(), ChatterboxTTSProvider(), ElevenLabsTTSProvider()):
+        with pytest.raises(ProviderUnavailable):
+            await prov.synthesize(cfg)
+
+
+@pytest.mark.asyncio
+async def test_tts_synthesis(monkeypatch):
+    from app.api.v1 import tts as tts_api
+
+    monkeypatch.setattr(tts_api.tts_router, "sarvam", _FakeTTSProvider("sarvam_bulbul"))
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         payload = {
@@ -335,10 +380,13 @@ async def test_voice_synthesis_rejected_without_active_consent_row():
 
 
 @pytest.mark.asyncio
-async def test_audit_provider_calls_rows():
+async def test_audit_provider_calls_rows(monkeypatch):
+    from app.api.v1 import tts as tts_api
     from app.storage.database import async_session
     from app.storage.models import ProviderCall
     from sqlalchemy import select
+
+    monkeypatch.setattr(tts_api.tts_router, "sarvam", _FakeTTSProvider("sarvam_bulbul"))
 
     # Perform STT, TTS, and Clone calls to generate audit rows deterministically
     transport = ASGITransport(app=app)
@@ -1294,15 +1342,18 @@ def test_alembic_upgrade_and_check_no_drift(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_two_tenant_isolation_and_cross_tenant_rejection():
+async def test_two_tenant_isolation_and_cross_tenant_rejection(monkeypatch):
     """W2 Proof: Two-tenant isolation test.
     Tenant A creates voice & audio; Tenant B attempts cross-tenant list, synth, audio fetch,
     and delete, all returning 404 or 403. Client-supplied X-Tenant-ID header is ignored.
     """
+    from app.api.v1 import tts as tts_api
     from app.main import app
     from app.storage.database import async_session
     from app.storage.models import TenantApiKey
     from app.core.auth import hash_api_key
+
+    monkeypatch.setattr(tts_api.tts_router, "sarvam", _FakeTTSProvider("sarvam_bulbul"))
 
     token_a = "secret_api_key_tenant_alpha_12345"
     token_b = "secret_api_key_tenant_beta_67890"

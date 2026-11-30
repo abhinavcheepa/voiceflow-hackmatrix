@@ -6,35 +6,6 @@ from app.core.audio import convert_wav_to_ogg_opus
 from app.config import settings
 
 
-def _generate_synthetic_tone(duration_sec: float = 1.5, sample_rate: int = 24000) -> bytes:
-    """Generates standard clean mono PCM WAV bytes for testing/mock synthesis."""
-    import math
-    import struct
-
-    num_samples = int(sample_rate * duration_sec)
-    wav_header = bytearray()
-    byte_rate = sample_rate * 2
-    block_align = 2
-    data_size = num_samples * 2
-    chunk_size = 36 + data_size
-
-    wav_header.extend(b"RIFF")
-    wav_header.extend(struct.pack("<I", chunk_size))
-    wav_header.extend(b"WAVEfmt ")
-    wav_header.extend(struct.pack("<IHHIIHH", 16, 1, 1, sample_rate, byte_rate, block_align, 16))
-    wav_header.extend(b"data")
-    wav_header.extend(struct.pack("<I", data_size))
-
-    samples = bytearray()
-    for i in range(num_samples):
-        # 440 Hz gentle sine wave
-        t = float(i) / sample_rate
-        val = int(math.sin(2.0 * math.pi * 440.0 * t) * 8000)
-        samples.extend(struct.pack("<h", val))
-
-    return bytes(wav_header + samples)
-
-
 class SarvamTTSProvider(TTSProvider):
     @property
     def name(self) -> str:
@@ -46,18 +17,6 @@ class SarvamTTSProvider(TTSProvider):
 
     async def synthesize(self, config: TTSConfig) -> TTSResult:
         start_t = time.perf_counter()
-        if settings.is_test:
-            wav_bytes = _generate_synthetic_tone(duration_sec=1.5)
-            output_audio = convert_wav_to_ogg_opus(wav_bytes) if config.format == "ogg_opus" else wav_bytes
-            latency = int((time.perf_counter() - start_t) * 1000)
-            return TTSResult(
-                audio_bytes=output_audio,
-                format=config.format,
-                duration_seconds=1.5,
-                provider="mock",
-                is_mock=True,
-                latency_ms=latency,
-            )
         if not settings.ALLOW_EXTERNAL_TTS:
             raise ProviderUnavailable("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false).")
 
@@ -103,18 +62,6 @@ class ChatterboxTTSProvider(TTSProvider):
 
     async def synthesize(self, config: TTSConfig) -> TTSResult:
         start_t = time.perf_counter()
-        if settings.is_test:
-            wav_bytes = _generate_synthetic_tone(duration_sec=2.2)
-            output_audio = convert_wav_to_ogg_opus(wav_bytes) if config.format == "ogg_opus" else wav_bytes
-            latency = int((time.perf_counter() - start_t) * 1000)
-            return TTSResult(
-                audio_bytes=output_audio,
-                format=config.format,
-                duration_seconds=2.2,
-                provider="mock",
-                is_mock=True,
-                latency_ms=latency
-            )
         try:
             import torch
             if not torch.cuda.is_available():
@@ -136,18 +83,6 @@ class ElevenLabsTTSProvider(TTSProvider):
 
     async def synthesize(self, config: TTSConfig) -> TTSResult:
         start_t = time.perf_counter()
-        if settings.is_test:
-            wav_bytes = _generate_synthetic_tone(duration_sec=1.5)
-            output_audio = convert_wav_to_ogg_opus(wav_bytes) if config.format == "ogg_opus" else wav_bytes
-            latency = int((time.perf_counter() - start_t) * 1000)
-            return TTSResult(
-                audio_bytes=output_audio,
-                format=config.format,
-                duration_seconds=1.5,
-                provider="mock",
-                is_mock=True,
-                latency_ms=latency,
-            )
         if not settings.ALLOW_EXTERNAL_TTS:
             raise ProviderUnavailable("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false).")
 
