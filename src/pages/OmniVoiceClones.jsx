@@ -66,7 +66,7 @@ export default function OmniVoiceClones({ recorder }) {
     <Card>
       <h2 className="font-semibold">Clone your voice with OmniVoice</h2>
       <p className="mt-1 text-sm text-dim">Record the consent phrase in your own voice. This recording becomes the reference for private, non-commercial previews.</p>
-      {loading && <p role="status">Connecting to voice-core…</p>}
+      {loading && <p role="status">Loading OmniVoice…</p>}
       <div role="note" className="mb-3 rounded-lg border border-saffron/40 bg-saffron/10 px-3 py-2 text-xs font-medium text-saffron">
         DEV ONLY - non-commercial model (OmniVoice CC-BY-NC weights; disabled and unmounted in production)
       </div>
