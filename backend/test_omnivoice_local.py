@@ -152,6 +152,40 @@ def test_enrollment_requires_local_consent(omni_client, monkeypatch, tmp_path, r
     assert not list((tmp_path / "omni_store").rglob("*.pt"))
 
 
+def test_hindi_asr_nuqta_and_digit_normalization(omni_client, monkeypatch):
+    """Whisper commonly emits 'आवाज'/'558' for 'आवाज़'/'पांच पांच आठ'; retry stays valid after 422."""
+    headers = {"Authorization": "Bearer omni-test-token-32-chars-minimum", "X-Tenant-ID": "tenant_a"}
+    ch = omni_client.post("/api/voice/omnivoice/challenge", json={"language": "hi"}, headers=headers).json()
+    cid = ch["challenge_id"]
+    phrase = ch["phrase"]
+    # Build ASR variant replacing आवाज़->आवाज, परीक्षण->परिक्षण, and Hindi digit words->digits
+    variant = phrase.replace("आवाज़", "आवाज").replace("परीक्षण", "परिक्षण")
+    for w, d in zip(omnivoice_preview._DIGIT_WORDS_HI, "0123456789"):
+        variant = variant.replace(w, d)
+
+    monkeypatch.setattr(omnivoice_preview, "_enroll_sync", lambda wav, ref, s, p: (s.write_bytes(wav), p.write_bytes(b"pt")))
+
+    # Wrong phrase -> 422, but challenge_id remains valid for retry
+    monkeypatch.setattr(brain, "_transcribe_local", lambda wav, language=None: "गलत वाक्य 9 9 9")
+    bad = omni_client.post(
+        "/api/voice/omnivoice",
+        data={"name": "Abhinav", "language": "hi", "challenge_id": cid},
+        files={"recording": ("consent.wav", _make_sine_wav(), "audio/wav")},
+        headers=headers,
+    )
+    assert bad.status_code == 422
+
+    # Valid normalized ASR variant on retry -> 201
+    monkeypatch.setattr(brain, "_transcribe_local", lambda wav, language=None: variant)
+    ok = omni_client.post(
+        "/api/voice/omnivoice",
+        data={"name": "Abhinav", "language": "hi", "challenge_id": cid},
+        files={"recording": ("consent.wav", _make_sine_wav(), "audio/wav")},
+        headers=headers,
+    )
+    assert ok.status_code == 201, ok.text
+
+
 def test_kaggle_gpu_pipeline_routing_and_hinglish(omni_client, monkeypatch, tmp_path):
     """When ALLOW_EXTERNAL_OMNIVOICE_KAGGLE=true in dev, enroll/preview/delete route to Kaggle GPU worker."""
     monkeypatch.setenv("ALLOW_EXTERNAL_OMNIVOICE_KAGGLE", "true")

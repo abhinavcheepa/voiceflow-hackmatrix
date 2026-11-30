@@ -83,17 +83,21 @@ def _issue_challenge(tenant: str, language: str) -> dict:
     return rec
 
 
-def _consume_challenge(challenge_id: str, tenant: str, language: str) -> str:
+def _peek_challenge(challenge_id: str, tenant: str, language: str) -> str:
     now = time.time()
     with _lock:
         rec = _CHALLENGES.get(challenge_id)
         if not rec or rec["tenant"] != tenant or rec["language"] != language:
-            raise HTTPException(422, "Invalid or mismatched consent challenge. Request a new phrase.")
+            raise HTTPException(422, "Invalid or mismatched consent challenge. Click Retry or refresh the page.")
         if rec["expires_at"] < now:
             _CHALLENGES.pop(challenge_id, None)
-            raise HTTPException(422, "Consent challenge expired. Request a new phrase.")
-        _CHALLENGES.pop(challenge_id, None)
+            raise HTTPException(422, "Consent challenge expired. Refresh the page for a new phrase.")
         return rec["phrase"]
+
+
+def _consume_challenge(challenge_id: str) -> None:
+    with _lock:
+        _CHALLENGES.pop(challenge_id, None)
 
 
 def _default_model_path() -> str:
@@ -133,11 +137,45 @@ def unavailable_reason() -> str | None:
     return None
 
 
+_WORD_TO_DIGIT = {
+    **{w: str(i) for i, w in enumerate(_DIGIT_WORDS_EN)},
+    **{w: str(i) for i, w in enumerate(_DIGIT_WORDS_HI)},
+    "पाँच": "5",
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+    "०": "0", "१": "1", "२": "2", "३": "3", "४": "4",
+    "५": "5", "६": "6", "७": "7", "८": "8", "९": "9",
+}
+
+
 def _words(text: str) -> str:
-    normalized = unicodedata.normalize("NFD", (text or "").casefold())
-    return " ".join(
-        "".join(" " if unicodedata.category(c).startswith("P") else c for c in normalized).split()
-    )
+    # Normalize NFD/NFC, strip Devanagari nuqta (\u093c) & map chandrabindu (\u0901) -> anusvara (\u0902)
+    s = unicodedata.normalize("NFC", (text or "").casefold())
+    s = s.replace("\u093c", "").replace("\u0901", "\u0902")
+    cleaned = "".join(" " if unicodedata.category(c).startswith(("P", "S")) else c for c in s)
+    tokens: list[str] = []
+    for tok in cleaned.split():
+        mapped = _WORD_TO_DIGIT.get(tok, tok)
+        if mapped.isdigit() and len(mapped) > 1:
+            tokens.extend(list(mapped))
+        else:
+            tokens.append(mapped)
+    return " ".join(tokens)
+
+
+def _consent_matches(transcript: str, expected_phrase: str) -> bool:
+    got_tokens = _words(transcript).split()
+    exp_tokens = _words(expected_phrase).split()
+    if not got_tokens or not exp_tokens:
+        return False
+    exp_digits = [t for t in exp_tokens if t.isdigit() and len(t) == 1]
+    got_digits = [t for t in got_tokens if t.isdigit() and len(t) == 1]
+    if exp_digits and got_digits[-len(exp_digits):] != exp_digits and got_digits != exp_digits:
+        return False
+    exp_words = [t for t in exp_tokens if not t.isdigit() and t not in ("code", "कोड")]
+    got_set = set(got_tokens)
+    overlap = sum(1 for w in exp_words if w in got_set) / max(len(exp_words), 1)
+    return overlap >= 0.70
 
 
 def _engine():
@@ -302,7 +340,7 @@ async def enroll(
         raise HTTPException(403, reason)
     if not name.strip():
         raise HTTPException(422, "Enter a name for this voice.")
-    expected_phrase = _consume_challenge(challenge_id, tenant, language)
+    expected_phrase = _peek_challenge(challenge_id, tenant, language)
     content = await read_bounded(recording_file, LIMIT)
     wav_16k, seconds = _convert_to_wav_16k_mono(content, max_seconds=12.1, sample_rate=16000)
     if not 3.0 <= seconds <= 12.1:
@@ -313,8 +351,11 @@ async def enroll(
     except Exception as exc:
         log.exception("Local consent transcription failed")
         raise HTTPException(503, "The local consent transcription model is unavailable. Please retry.") from exc
-    if not ref_text or _words(ref_text) != _words(expected_phrase):
-        raise HTTPException(422, "The recording must contain the server-issued consent phrase. Please try again.")
+    if not _consent_matches(ref_text, expected_phrase):
+        raise HTTPException(
+            422,
+            f"The recording must contain the server-issued consent phrase (heard: {ref_text[:80]!r}). Please try again.",
+        )
 
     wav_24k, _ = _convert_to_wav_16k_mono(content, max_seconds=12.1, sample_rate=24000)
     voice_id = str(uuid4())
@@ -352,6 +393,7 @@ async def enroll(
             }),
             encoding="utf-8",
         )
+        _consume_challenge(challenge_id)
     except HTTPException:
         _purge_voice_files(folder, voice_id)
         raise
