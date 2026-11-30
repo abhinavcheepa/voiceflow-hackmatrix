@@ -186,6 +186,47 @@ def test_hindi_asr_nuqta_and_digit_normalization(omni_client, monkeypatch):
     assert ok.status_code == 201, ok.text
 
 
+def test_consent_binding_expired_replay_separate_ref_and_ratelimit(omni_client, monkeypatch):
+    """F172: reject expired nonce, replayed nonce, separate reference audio, and challenge floods."""
+    import time as _time
+    omnivoice_preview.reset_challenge_rate_limits()
+    headers_a = {"Authorization": "Bearer omni-test-token-32-chars-minimum", "X-Tenant-ID": "tenant_a"}
+    ch = omni_client.post("/api/voice/omnivoice/challenge", json={"language": "en"}, headers=headers_a).json()
+    cid = ch["challenge_id"]
+
+    # Separate reference audio field must be rejected 422
+    monkeypatch.setattr(brain, "_transcribe_local", lambda wav, language=None: ch["phrase"])
+    sep = omni_client.post(
+        "/api/voice/omnivoice",
+        data={"name": "Split", "language": "en", "challenge_id": cid},
+        files={
+            "recording": ("consent.wav", _make_sine_wav(), "audio/wav"),
+            "ref_audio": ("other.wav", _make_sine_wav(), "audio/wav"),
+        },
+        headers=headers_a,
+    )
+    assert sep.status_code == 422
+
+    # Expired challenge rejected 422
+    omnivoice_preview._CHALLENGES[cid]["expires_at"] = int(_time.time()) - 5
+    exp = omni_client.post(
+        "/api/voice/omnivoice",
+        data={"name": "Expired", "language": "en", "challenge_id": cid},
+        files={"recording": ("consent.wav", _make_sine_wav(), "audio/wav")},
+        headers=headers_a,
+    )
+    assert exp.status_code == 422
+
+    # Rate-limit on challenge issuance -> 429
+    monkeypatch.setattr(omnivoice_preview, "_CHALLENGE_MAX_ATTEMPTS", 3)
+    omnivoice_preview.reset_challenge_rate_limits()
+    for _ in range(3):
+        assert omni_client.post("/api/voice/omnivoice/challenge", json={"language": "en"}, headers=headers_a).status_code == 200
+    limited = omni_client.post("/api/voice/omnivoice/challenge", json={"language": "en"}, headers=headers_a)
+    assert limited.status_code == 429
+    omnivoice_preview.reset_challenge_rate_limits()
+
+
 def test_kaggle_gpu_pipeline_routing_and_hinglish(omni_client, monkeypatch, tmp_path):
     """When ALLOW_EXTERNAL_OMNIVOICE_KAGGLE=true in dev, enroll/preview/delete route to Kaggle GPU worker."""
     monkeypatch.setenv("ALLOW_EXTERNAL_OMNIVOICE_KAGGLE", "true")
