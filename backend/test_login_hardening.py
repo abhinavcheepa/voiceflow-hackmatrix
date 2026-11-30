@@ -56,6 +56,23 @@ def test_no_default_credential_and_first_owner_bootstrap(hardened_client):
     assert dup.status_code == 409
 
 
+def test_configured_owner_can_use_dashboard_session(hardened_client, monkeypatch):
+    secret = "configured-pilot-owner-for-test"
+    monkeypatch.setenv("API_TOKEN", secret)
+    client = hardened_client
+    assert client.post("/api/auth/bootstrap", json={"passphrase": "other-passphrase"}).status_code == 401
+    login = client.post("/api/auth/login", json={"token": secret})
+    assert login.status_code == 200
+    assert client.get("/api/system/info").status_code == 200
+    client.cookies.clear()
+    headers = {"Authorization": "Bearer " + login.json()["sessionToken"]}
+    assert client.get("/api/system/info", headers=headers).status_code == 200
+    tenant_session = client.post("/api/auth/login", json={"token": secret, "tenant_id": "other"})
+    client.cookies.clear()
+    headers = {"Authorization": "Bearer " + tenant_session.json()["sessionToken"]}
+    assert client.get("/api/system/info", headers=headers).status_code == 401
+
+
 def test_rate_limit_and_lockout_on_failed_logins(hardened_client, monkeypatch):
     c = hardened_client
     monkeypatch.setattr(auth, "LOGIN_MAX_ATTEMPTS", 3)

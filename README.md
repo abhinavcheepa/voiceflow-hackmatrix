@@ -2,512 +2,366 @@
 
 **Your voice. Your accent. Answering every customer.**
 
-A self-hosted AI agent for Indian small businesses. It answers calls and
-WhatsApp messages 24/7, in whatever language the customer speaks, and logs
-every conversation into one dashboard.
+A self-hosted, multilingual AI voice & WhatsApp reception platform for Indian small businesses. It answers live browser voice calls and WhatsApp messages/voice notes 24/7 in **Hindi, Hinglish, English, Marathi, Tamil, Telugu**, and more — with fluent Indian neural voices (**Sarvam AI Bulbul v3**), consented **Zero-Shot Voice Cloning (OmniVoice)**, an **Owner Copilot ("My Assistant")**, and a full **Business Operations Dashboard**.
 
 **Team — Voice Flow** · Abhinav Cheepa (Lead) · Raghav Goyal
 
 ---
 
-## What actually works today
+## Live Audio Demo & Screenshots
 
-Nothing below is a mock. Every row was measured on a real run.
+### Hear VoiceFlow AI (Sarvam Bulbul v3 — Hindi/Hinglish)
 
-| Feature | State | Notes |
-| ------- | ----- | ----- |
-| **Web call** — talk to the agent in the browser | ✅ working | ~4s per turn, end to end |
-| **WhatsApp auto-reply** — text and voice notes | ✅ working | via WhatsApp Web, no Meta KYC |
-| **Multiple agents** — different personas | ✅ working | picked per call |
-| **Voice** — 55 ready voices, 6 Hindi | ✅ working | Cartesia |
-| **Contacts / CRM** — auto-built from calls + chats | ✅ working | one timeline per customer |
-| **Campaigns** — bulk outbound list | ✅ built | needs telephony to dial |
-| **Analytics** — volume, outcomes, per-agent | ✅ working | |
-| **Phone calls** — real PSTN | ⚠️ partial | Asterisk answers and logs; live audio is not wired yet |
-| **Voice cloning** — the owner's own voice | ✅ working | Free local OpenVoice v2 tone-cloning + Cartesia clone API |
+- 🔊 **Playable Demo Video + Audio:** [docs/media/demo-hindi-greeting.mp4](docs/media/demo-hindi-greeting.mp4)
+- 🎵 **Raw MP3 Audio Clip:** [docs/media/demo-hindi-greeting.mp3](docs/media/demo-hindi-greeting.mp3)
 
-The honest summary: **web call, WhatsApp auto-reply, and voice cloning are demoable right now.** Phone
-calls need hardware that isn't set up yet — see [Telephony](#telephony).
+<audio controls src="docs/media/demo-hindi-greeting.mp3"></audio>
+
+> [!TIP]
+> Click **[demo-hindi-greeting.mp4](docs/media/demo-hindi-greeting.mp4)** or **[demo-hindi-greeting.mp3](docs/media/demo-hindi-greeting.mp3)** above to listen to Drishty's fluent Hindi greeting synthesized by Sarvam Bulbul v3 (`ritu`).
+
+### Application Screenshots
+
+| Dashboard & Live Operations | WebCall (Drishty & My Assistant) |
+| :---: | :---: |
+| ![VoiceFlow Dashboard](docs/media/dashboard.png) | ![WebCall Interface](docs/media/webcall.png) |
+
+| Voice Studio (Sarvam Bulbul v3 + Tuning) | OmniVoice Cloning (Consented) |
+| :---: | :---: |
+| ![Voice Studio](docs/media/voice-studio.png) | ![OmniVoice Cloning](docs/media/omnivoice-cloning.png) |
+
+| Analytics & Agent Performance | Voice-Managed Stock & Inventory |
+| :---: | :---: |
+| ![Analytics](docs/media/analytics.png) | ![Stock Management](docs/media/stock.png) |
 
 ---
 
-### Data & Privacy
+## Complete Feature Overview (A to Z)
 
-Understand where audio, transcripts, and customer messages flow:
-- **With `GROQ_API_KEY` and `STT_PROVIDER=auto`**: Caller audio recordings and transcribed conversational turns are transmitted to Groq's cloud infrastructure (`api.groq.com`) for speech-to-text and LLM generation.
-- **STT Name Hints (`STT_NAME_HINTS=1`)**: When enabled (default on), saved contact names and common business terms are passed as a Whisper prompt hint to improve speech recognition accuracy for the owner assistant. If disabled (`STT_NAME_HINTS=0`), contact names are omitted from the STT provider prompt.
-- **With `STT_PROVIDER=local` and a local LLM**: Audio transcription runs strictly on your machine's CPU via `faster-whisper`, and replies are generated on-premise without outbound data transfer.
-- **Speech Synthesis (TTS)**: Microsoft Edge TTS (`VOICE_PROVIDER=edge`) connects to Microsoft's cloud endpoints (`speech.platform.bing.com`) to synthesize spoken replies into MP3 audio. Not all data stays local unless a local offline TTS engine is installed.
+| Feature | Status | Details |
+| :--- | :--- | :--- |
+| **WebCall (Live Browser Voice Agent)** | ✅ Live | Real-time WebSocket voice calls with adaptive mic calibration, VAD/RMS gating, barge-in interruption, sentence-streamed TTS, and call recording/transcripts. |
+| **My Assistant (Owner Copilot)** | ✅ Live | PIN-authenticated owner mode (`POST /api/assistant/auth`) with full tool access (check/update stock, generate bills, manage bookings, send WhatsApp messages, manage allowlist) and sentence-streamed replies. |
+| **Sarvam AI Bulbul v3 TTS** | ✅ Live | Natural Indian voices (`ritu`, `priya`, `neha`, `shreya`, `kavya`, `shubh`, `aditya`, `rohan`, `kabir`) across `hi-IN`, `en-IN`, `mr-IN`, `ta-IN`, `te-IN` with phrase caching and retry logic. |
+| **Fallback & Multi-Provider TTS** | ✅ Live | Supports **Sarvam AI**, **Microsoft Edge TTS**, **Cartesia Sonic**, **NVIDIA Magpie**, and **VoiceStudio (`voice-core`)**, behind a unified `TTSCircuitBreaker` (5 failures / 30s -> 60s text-only fallback). |
+| **Speech-to-Text (STT)** | ✅ Live | **Groq Whisper (`whisper-large-v3-turbo`)** for ultra-fast Hindi/Hinglish/English recognition + automatic fallback to local **`faster-whisper`** (`voice-core` or in-process) with hallucination & language-outlier filtering. |
+| **OmniVoice Zero-Shot Voice Cloning** | ✅ Live (Dev) | Clone your own voice from a 3–12s server-issued consent recording (Hindi or English). Supports **Kaggle T4 GPU** (via ngrok/tunnel) or **Local CPU**, previewable in 600+ languages with instant **Revoke** & **Purge**. |
+| **OpenVoice v2 Local Cloning** | ✅ Live | Free local tone-color conversion (`backend/clones/`) on top of Edge TTS base voices. |
+| **WhatsApp Web Bridge (`wa-bridge`)** | ✅ Live | QR-paired `whatsapp-web.js` Puppeteer bridge (no Meta KYC required) with text + voice-note replies, allowlist protection, `STOP` opt-out suppression, and owner alerts. |
+| **Business Operations Suite** | ✅ Live | Manage **Agents** (multi-persona + handoff), **Knowledge Base**, **Bookings**, **Stock/Inventory**, **Bills/Invoices**, **Contacts CRM**, **Campaigns**, and **Analytics**. |
+| **Security & Auth Hardening** | ✅ Live | Argon2id owner passphrase, HMAC-signed `HttpOnly` session cookies (`vf_session`), `X-CSRF-Token` (`vf_csrf`), single-use WebSocket tickets, per-IP rate limiting, outbound URL policy wrapper (`ALLOW_EXTERNAL_*`), and production fail-fast guards. |
 
-## Quick start
+---
 
-Requirements: **Node 18+**, **Python 3.10+**.
+## How Voice Cloning Works (OmniVoice + DPDP Consent)
 
-```bash
-git clone <repo-url> && cd voiceflow-ai
+VoiceFlow AI implements a strict **consent-bound voice cloning pipeline** (`backend/omnivoice_preview.py` + `src/pages/OmniVoiceClones.jsx`):
+
+1. **Non-Commercial Dev Guard**: OmniVoice weights (`CC-BY-NC`) are strictly gated behind `ENABLE_OMNIVOICE_PREVIEW=true` and **refuse to mount in production** (`ENV=production`), enforced by `validate_production_omnivoice_guard()`.
+2. **Server-Issued Random Challenge Phrase**:
+   - When you open **Voice Studio → OmniVoice cloning**, the backend issues a cryptographically random 3-digit challenge phrase (in Hindi or English) with a unique `challenge_id`, `600s` TTL, and per-IP/tenant rate limiting (`_check_challenge_rate_limit`).
+   - Example (Hindi): *"यह मेरी आवाज़ है और इस परीक्षण के लिए मेरी अनुमति है कोड पांच पांच आठ"*
+3. **One-Take Consent = Reference Audio Binding**:
+   - You record (or upload a 3–12s clip of) yourself speaking that exact phrase.
+   - Separate reference audio uploads are rejected (`422`), ensuring the consent recording **is** the voice reference.
+4. **Local STT Verification**:
+   - The recording is normalized to 16 kHz mono WAV via `ffmpeg` and transcribed locally (`_transcribe_consent_local`).
+   - `_consent_matches()` verifies both the random spoken digits and >=50% phrase token overlap before enrolling the voice, then consumes the one-time `challenge_id` (preventing replay attacks).
+5. **Dual Execution Modes (Kaggle GPU or Local CPU)**:
+   - **Kaggle GPU Mode (`OMNIVOICE_KAGGLE_URL`)**: Forwards synthesis to your Kaggle T4 notebook (`scripts/kaggle_omnivoice_server.py`) for fast GPU inference (~1–3s per clip). See [docs/KAGGLE_OMNIVOICE_PIPELINE.md](docs/KAGGLE_OMNIVOICE_PIPELINE.md).
+   - **Local CPU Mode**: Runs OmniVoice directly on your machine using PyTorch CPU when no Kaggle tunnel URL is set.
+6. **Preview, Revoke, and Purge Lifecycle**:
+   - Preview your cloned voice across **600+ languages** (searchable in the UI).
+   - **Revoke**: Immediately deletes the reference audio/prompt and blocks further synthesis (`403`).
+   - **Delete / Purge**: Permanently removes all stored artifacts for that voice ID.
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart LR
+    U1["🌐 Browser (React + Vite PWA)"]
+    U2["💬 WhatsApp (wa-bridge / Puppeteer)"]
+    U3["📞 Telephony (Vapi / Asterisk ARI)"]
+
+    API["⚡ FastAPI Backend (:8000)<br/>auth · brain · voice · webcall · db"]
+    VC["🎙️ voice-core (:8001)<br/>faster-whisper · Chatterbox/Studio"]
+    KG["🚀 Kaggle GPU / Local CPU<br/>OmniVoice Cloning"]
+
+    STT["Groq Whisper<br/>whisper-large-v3-turbo"]
+    LLM["Groq / NVIDIA NIM / Ollama<br/>LLM + Tool Calling"]
+    TTS["Sarvam AI Bulbul v3<br/>Edge / Cartesia / Magpie"]
+    DB[("SQLite WAL + Recordings")]
+
+    U1 <-->|REST + SSE + WS| API
+    U2 <-->|X-Bridge-Token| API
+    U3 <-->|Webhook / ARI| API
+    API <--> DB
+    API --> STT
+    API --> LLM
+    API --> TTS
+    API -.-> VC
+    API -.-> KG
 ```
 
-```bash
-python -m venv backend/venv && backend/venv/Scripts/pip install -r backend/requirements.txt
-```
+**Core Pipeline:**
+`Audio In -> VAD/RMS Loudness Gate -> STT (Groq / faster-whisper) -> LLM + Business Tools -> Speech Sanitizer -> Sentence-Streamed TTS (Sarvam / Clone / Edge) -> Audio Out`
+
+---
+
+## Complete Setup Guide (A to Z)
+
+### Prerequisites
+
+- **Python 3.11+**
+- **Node.js 18+** & `npm`
+- **ffmpeg** (bundled automatically via `imageio-ffmpeg` in Python, or system `ffmpeg`)
+- **Docker Desktop** (optional, for containerized production stack)
+
+### 1. Clone & Install Dependencies
 
 ```bash
+git clone <your-repo-url>
+cd voiceflow-hackmatrix
+```
+
+**Backend (Python virtual environment):**
+
+```powershell
+python -m venv backend/venv
+.\backend\venv\Scripts\pip install -r backend/requirements.txt
+```
+
+*(Optional, for local OmniVoice CPU cloning):*
+```powershell
+.\backend\venv\Scripts\pip install -r backend/requirements-omnivoice.txt
+```
+
+**Frontend (React + Vite):**
+
+```powershell
 npm install
 ```
 
-Copy `backend/.env.example` to `backend/.env` and add the two keys under
-[API keys](#api-keys). Then, on Windows:
+**WhatsApp Web Bridge (optional, for WhatsApp automation):**
+
+```powershell
+cd wa-bridge
+npm install
+cd ..
+```
+
+### 2. Configure `backend/.env`
+
+Copy `backend/.env.example` to `backend/.env` and set your keys & policy switches:
+
+```env
+# --- Security ---
+ENV=development
+API_TOKEN=change-me-to-a-strong-random-token
+ASSISTANT_PIN=12345678
+
+# --- Outbound Policy Gates (OFF by default in code; enable explicitly in .env) ---
+ALLOW_EXTERNAL_TTS=true
+ALLOW_EXTERNAL_STT=true
+ALLOW_EXTERNAL_LLM=true
+
+# --- TTS: Sarvam AI Bulbul v3 (Fluent Hindi / Indian Languages) ---
+VOICE_PROVIDER=sarvam
+SARVAM_API_KEY=your_sarvam_api_key
+VOICE_ID=ritu
+VOICE_LANGUAGE=hi
+
+# --- STT & LLM: Groq ---
+STT_PROVIDER=auto
+GROQ_API_KEY=your_groq_api_key
+GROQ_STT_MODEL=whisper-large-v3-turbo
+CHAT_BASE_URL=https://api.groq.com/openai/v1
+CHAT_API_KEY=your_groq_api_key
+CHAT_MODEL=openai/gpt-oss-20b
+
+# --- OmniVoice Cloning (DEV ONLY) ---
+ENABLE_OMNIVOICE_PREVIEW=true
+# Optional: set OMNIVOICE_KAGGLE_URL=https://<your-ngrok-url> for Kaggle T4 GPU
+```
+
+> [!IMPORTANT]
+> Never commit `backend/.env`, `API_TOKEN`, `SARVAM_API_KEY`, `GROQ_API_KEY`, customer recordings, or `.db` files. All of these are already listed in `.gitignore`.
+
+### 3. Run Locally (Development)
+
+**Quick start on Windows (starts Backend, Frontend, and WA Bridge):**
 
 ```powershell
 .\start.ps1
 ```
 
-That starts the backend, the dashboard and the WhatsApp bridge, and prints what
-is live. Stop everything with `.\start.ps1 -Stop`.
+Or start each service manually in separate terminals:
 
-Open **http://localhost:5174/app**.
+```powershell
+# Terminal 1: FastAPI Backend (port 8000)
+cd backend
+.\venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000
 
-### First Run: LLM Key & Self-Check
+# Terminal 2: React Frontend (port 5174, proxies /api -> :8000)
+npm run dev
 
-1. **Set your LLM Key in `backend/.env`**:
-   - **Groq (Free)**: Sign up at [console.groq.com/keys](https://console.groq.com/keys) and set `GROQ_API_KEY=gsk_...`.
-   - **Or NVIDIA NIM (Free)**: Sign up at [build.nvidia.com](https://build.nvidia.com) and set `CHAT_BASE_URL=https://integrate.api.nvidia.com/v1` and `CHAT_API_KEY=nvapi-...`.
-   - **Optional NVIDIA Multi-Tier Failover & WhatsApp Vision**:
-     - Set `NVIDIA_ENABLED=1` in `backend/.env` to add Nemotron (`nvidia/nemotron-3.5-lightning-30b-a3b`) as a resilient failover provider.
-     - Set `WHATSAPP_VISION_ENABLED=1` to allow opt-in WhatsApp image OCR via `deepseek-ai/deepseek-v4.1-flash` (with automated EXIF stripping and 2MB payload capping).
-2. **Run the Diagnostic Doctor**:
-   Before running a demo, verify all subsystems locally with:
-   ```bash
-   python backend/doctor.py
-   ```
-   Every core check (`Network`, `.env`, `LLM`, `STT`, `TTS`, `ffmpeg`, `Web-Call`, `Security`) must report `[ OK ]`.
-3. **Verify `/health` Self-Check**:
-   Start the backend (`cd backend && uvicorn main:app --port 8000`) and query the health endpoint:
-   ```bash
-   curl http://127.0.0.1:8000/health
-   ```
-   Confirm that `self_check` reports status `ok` across all core subsystems.
+# Terminal 3 (optional): WhatsApp Web Bridge (port 8100)
+cd wa-bridge
+npm start
+```
 
-#### Demo-Day Risks & Contingencies
-Before presenting or demonstrating live:
-1. **Venue DNS / Internet Outage**: Cloud LLM, Groq STT, and Edge TTS require internet. **Fallback**: Keep your smartphone's 4G/5G mobile hotspot active and ready to switch Wi-Fi networks in seconds.
-2. **Edge TTS Online Requirement**: `VOICE_PROVIDER=edge` streams speech audio in real-time from `speech.platform.bing.com`. If the network drops, WebCall falls back to display text and WhatsApp falls back to text replies.
-3. **WhatsApp Web Unofficial Ban Risk**: Running automated browser sessions via `whatsapp-web.js` carries risk of number flags or session disconnection. **Always** use a dedicated disposable or business test SIM, never your primary personal phone number.
+Open **http://localhost:5174/app** in your browser.
+When prompted for the **API Authentication Token**, paste your `API_TOKEN` from `backend/.env` (this exchanges it for an `HttpOnly` session cookie `vf_session` + `vf_csrf` CSRF token).
 
-### Connect WhatsApp (Local Web Bridge)
+### 4. Run OmniVoice on Kaggle GPU (Recommended for Fast Cloning)
 
-> [!WARNING]
-> **Spare Number Required:** Always use a dedicated business SIM or spare number with WhatsApp Web automation. Do **not** link your primary personal phone number. WhatsApp Web automation drives a browser session and carries a risk of temporary or permanent phone number flags from Meta anti-spam systems.
+1. Open a Kaggle notebook with **GPU T4 x2 / P100** enabled and Internet ON.
+2. Run [`scripts/kaggle_omnivoice_server.py`](scripts/kaggle_omnivoice_server.py) in Kaggle and expose port `8000` via ngrok/Cloudflare tunnel.
+3. Set `OMNIVOICE_KAGGLE_URL=https://<your-tunnel-url>` in `backend/.env` and restart the backend.
+4. Open **Voice Studio → OmniVoice cloning** — the badge will display **`Mode: Kaggle GPU`**.
 
-The web bridge connects WhatsApp Web to the VoiceFlow backend, listening on port **8100** by default.
+Full guide: [docs/KAGGLE_OMNIVOICE_PIPELINE.md](docs/KAGGLE_OMNIVOICE_PIPELINE.md).
 
----
+### 5. Run with Docker Compose (Production Stack)
 
-#### Mode A: Docker Compose (Production)
-- **Environment variables in root `.env`:**
-  - `WHATSAPP_PROVIDER=web`
-  - `BRIDGE_SECRET=your_strong_secret_32_chars`
-- **Internal container routing (configured in `docker-compose.yml`):**
-  - `backend` connects to: `WA_BRIDGE_URL=http://wa-bridge:8100`
-  - `wa-bridge` connects to: `BACKEND_URL=http://backend:8000`
-- **Run & Link:**
-  1. Start the stack: `docker compose up -d`
-  2. Open **`http://localhost/app/whatsapp`** (served through Caddy on port 80).
-  3. Scan the QR code using WhatsApp on your spare phone (*Settings &rarr; Linked Devices &rarr; Link a Device*) or view the terminal QR code via `docker compose logs -f wa-bridge`.
+```bash
+# 1. Build frontend production assets for Caddy
+npm run build
+
+# 2. Configure root .env (ENV=production, API_TOKEN, BRIDGE_SECRET, etc.)
+cp .env.example .env
+
+# 3. Build and start all containers (backend, wa-bridge, voice-core, postgres, caddy)
+docker compose up -d --build
+```
+
+Access the production dashboard at **http://localhost** (or your configured HTTPS `DOMAIN`).
 
 ---
 
-#### Mode B: Local Run without Docker (Development)
+## Run & Access Every Service 100% Free (₹0 Stack)
 
-Run the three services across separate terminals. Both `backend` and `wa-bridge` load configuration from their respective `.env` files (or environment variables).
+You can run **every single feature** of VoiceFlow AI without paying a rupee or entering a credit card. Pick either the **Zero-API Local Mode** or the **Free Cloud Tier Mode**:
 
-##### 1. Environment Configuration
+### Service-by-Service Free Breakdown
 
-**Backend (`backend/.env`):**
+| Service | 100% Free Provider | Cost & Limits | How to Enable in `backend/.env` |
+| :--- | :--- | :--- | :--- |
+| **LLM (Brain & Tools)** | **Ollama** (local) *or* **Groq Free Tier** / **NVIDIA NIM** | ₹0 (Ollama unlimited offline; Groq free tier requires no card) | Local: `ALLOW_EXTERNAL_LLM=false` + `ollama serve`<br/>Free Cloud: `ALLOW_EXTERNAL_LLM=true` + `GROQ_API_KEY=...` |
+| **Speech-to-Text (STT)** | **`faster-whisper`** (local CPU) *or* **Groq Whisper** | ₹0 (local CPU unlimited; Groq `whisper-large-v3-turbo` free tier) | Local: `STT_PROVIDER=local`, `WHISPER_MODEL=base`<br/>Free Cloud: `STT_PROVIDER=auto`, `ALLOW_EXTERNAL_STT=true` |
+| **Text-to-Speech (TTS)** | **Microsoft Edge TTS** *or* **Sarvam AI** (free credits) | ₹0 (Edge TTS has **no key & unlimited quota**; Sarvam gives free credits on signup) | Unlimited Free: `VOICE_PROVIDER=edge`, `ALLOW_EXTERNAL_TTS=true`<br/>Fluent Hindi: `VOICE_PROVIDER=sarvam`, `SARVAM_API_KEY=...` |
+| **Voice Cloning** | **OmniVoice on Kaggle T4 GPU** *or* **Local CPU** / **OpenVoice v2** | ₹0 (Kaggle gives **30 hrs/week free GPU**; Local CPU & OpenVoice are completely free) | `ENABLE_OMNIVOICE_PREVIEW=true` + optional `OMNIVOICE_KAGGLE_URL=...` |
+| **WhatsApp Automation** | **`wa-bridge`** (WhatsApp Web Puppeteer) | ₹0 (no Meta Business API fee or KYC; use a spare SIM) | `WHATSAPP_PROVIDER=web`, `WA_BRIDGE_URL=http://127.0.0.1:8100` |
+| **Database & Dashboard** | **SQLite WAL** + **React PWA** | ₹0 (self-hosted, zero SaaS database fees) | Built-in (`DATABASE_PATH=voiceflow.db`) |
+| **Public Hosting & HTTPS** | **DuckDNS** + **Caddy** + Free Pilot VPS / **ngrok** | ₹0 (Caddy auto-HTTPS + DuckDNS free subdomain; see [FREE_HOSTING_PLAN.md](docs/FREE_HOSTING_PLAN.md)) | Use `compose.pilot.yml` + `Caddyfile` |
+
+### Zero-Key Offline/Local `.env` Example (No API Keys Needed at All)
+
+If you want to run VoiceFlow on your own PC with **zero paid APIs and zero accounts** (just Ollama + Edge TTS + local Whisper + local OmniVoice):
+
 ```env
-# WhatsApp provider configuration
+ENV=development
+API_TOKEN=my-local-secret-token
+
+# Local LLM via Ollama (install from ollama.com, then run: ollama pull mistral)
+ALLOW_EXTERNAL_LLM=false
+CHAT_BASE_URL=http://127.0.0.1:11434/v1
+CHAT_MODEL=mistral
+
+# Local CPU Speech-to-Text
+ALLOW_EXTERNAL_STT=false
+STT_PROVIDER=local
+WHISPER_MODEL=base
+
+# Unlimited Free Indian Neural Voices (Edge TTS — no API key required)
+ALLOW_EXTERNAL_TTS=true
+VOICE_PROVIDER=edge
+VOICE_ID=hi-IN-SwaraNeural
+
+# Free Consented Voice Cloning
+ENABLE_OMNIVOICE_PREVIEW=true
+
+# Free WhatsApp Web Automation
 WHATSAPP_PROVIDER=web
 WA_BRIDGE_URL=http://127.0.0.1:8100
-BRIDGE_SECRET=your_strong_secret_32_chars
-
-# Auto-reply mode & owner bypass
-AUTO_REPLY_MODE=allowlist
-OWNER_PHONE=+919999000001
 ```
 
-**Web Bridge (`wa-bridge/.env`):**
-```env
-BRIDGE_PORT=8100
-BACKEND_URL=http://127.0.0.1:8000
-BRIDGE_SECRET=your_strong_secret_32_chars
+---
+
+## Testing & Verification
+
+### Backend Tests
+
+```powershell
+cd backend
+.\venv\Scripts\python.exe -m pytest -q
 ```
 
-##### 2. Start the Three Terminals
+### Frontend Secret Scan & Production Build
 
-- **Terminal 1: WhatsApp Web Bridge**
-  *(If Puppeteer's automatic Chromium download is blocked or fails on your network, use your installed Chrome or Edge)*:
-  ```powershell
-  # Optional: skip Chromium download if blocked
-  $env:PUPPETEER_SKIP_DOWNLOAD = "true"
-  cd wa-bridge
-  npm install
-
-  # Point to your installed browser (or set PUPPETEER_EXECUTABLE_PATH in wa-bridge/.env)
-  $env:PUPPETEER_EXECUTABLE_PATH = "C:\Program Files\Google\Chrome\Application\chrome.exe"
-  npm start
-  ```
-  *(The bridge initializes Chromium/Chrome and listens on port 8100, displaying a terminal QR code if not yet paired).*
-
-- **Terminal 2: FastAPI Backend**
-  ```powershell
-  cd backend
-  uvicorn main:app --port 8000 --reload
-  ```
-  *(FastAPI loads `backend/.env`, validates `BRIDGE_SECRET`, and listens on `http://127.0.0.1:8000`).*
-
-- **Terminal 3: React Frontend**
-  ```powershell
-  npm run dev
-  ```
-  *(Vite development server starts on `http://localhost:5174`).*
-
-##### 3. Link WhatsApp
-Open **`http://localhost:5174/app/whatsapp`** in your browser. Verify the bridge status displays `ready` or shows the QR code, then scan the QR code from WhatsApp on your phone (*Settings &rarr; Linked Devices &rarr; Link a Device*).
-
----
-
-### Production Authentication (Docker & API_TOKEN)
-
-When running in production (`ENV=production` in Docker or root `.env`) with an `API_TOKEN` set:
-- **No Secret in Client Builds**: `VITE_*` environment variables are compiled into static client-side JavaScript bundles and must **never** hold confidential API tokens.
-- **Client Token Storage**: The dashboard frontend retrieves the authentication token from browser storage via `localStorage.getItem("voiceflow_api_token")`.
-- **One-Time Token Setup**:
-  1. Open the dashboard at `http://localhost/app` (or `http://localhost:5174/app`).
-  2. If the backend returns `401 Unauthorized`, the dashboard automatically opens the **API Authentication Token** modal.
-  3. Enter your `API_TOKEN` and click **Save Token** (saved to `localStorage["voiceflow_api_token"]`).
-  4. You can also click the **Token** (key icon) button in the sidebar anytime to view, update, or clear the token, or run in the browser console:
-     ```javascript
-     localStorage.setItem("voiceflow_api_token", "your_api_token_here");
-     location.reload();
-     ```
-  5. Verify no build-time credentials leak into production client assets:
-     ```bash
-     grep -rn "VITE_API_TOKEN" dist/  # returns 0 occurrences
-     ```
-
----
-
-#### First Live Test Checklist
-
-Once paired, verify the end-to-end flow before enabling broad auto-replies:
-
-1. **Verify Connection Status:**
-   - Navigate to `/app/whatsapp` (on `http://localhost:5174/app/whatsapp` for local Vite, or `http://localhost/app/whatsapp` for Docker).
-   - Confirm status shows **Provider: web**, **Bridge Reachable: Yes**, and status is **CONNECTED** with your paired phone number.
-2. **Test Stranger Protection (Allowlist Enforcement):**
-   - From an unallowlisted external phone, send a test message (e.g., *"Hello"*).
-   - Check the dashboard: the message appears in the conversation inbox marked with `needs_reply`, and **no automated reply is sent** (LLM is not invoked).
-3. **Test Explicit Allowlist Add:**
-   - In `/app/whatsapp`, add the test number to the Allowlist (or ask the assistant during an owner voice call: *"Add [number] to allowlist"*).
-   - Send another message from the test phone; verify the assistant replies automatically.
-4. **Test Opt-Out Suppression (STOP):**
-   - From the test phone, reply with **"STOP"** or **"band karo"**.
-   - Verify the assistant sends a suppression confirmation, records the opt-out in the database suppression table, and blocks subsequent automated replies.
-5. **Test Owner Exemption:**
-   - From the number configured in `OWNER_PHONE`, send a message.
-   - Verify that `OWNER_PHONE` only skips the allowlist for auto-replies; the allowlist is managed from the dashboard or the voice assistant.
-
----
-
-### Run with Docker (Production Stack)
-
-> [!CAUTION]
-> **Stop local servers first:** Local development processes and Docker containers share the same ports (`8000`, `8100`, `5174/80`). Ensure all local dev processes are stopped before starting Docker (`.\start.ps1 -Stop` on Windows).
-
-#### 1. Build the Frontend
-Caddy serves pre-compiled production assets from `./dist`:
-```bash
+```powershell
 npm run build
 ```
 
-#### 2. Configure Environment (`.env`)
-Create a `.env` file in the repository root (see `.env.example`).
+*(Runs `node --test src/test_no_vite_secret.mjs` to ensure zero secrets leak into `dist/`, followed by `vite build`.)*
 
-#### 3. Start the Stack
-```bash
-docker compose up -d --build
+### Health Check
+
+```powershell
+curl http://127.0.0.1:8000/health
 ```
 
-#### 4. Access URLs & Logs
-- **Dashboard:** `http://localhost`
-- **WhatsApp Web Bridge:** `http://localhost/app/whatsapp`
-- **View Container Logs:**
-  ```bash
-  docker compose logs -f backend wa-bridge caddy
-  ```
-- **Stop Stack:**
-  ```bash
-  docker compose down
-  ```
+Verify `self_check` reports `ok` for `stt`, `tts`, `ffmpeg`, and `llm`.
 
 ---
 
-## API keys
+## Project Layout
 
-Two keys get everything working. Both have a free tier that needs no card.
-
-| Key | Where | Used for | Required? |
-| --- | ----- | -------- | --------- |
-| `GROQ_API_KEY` | [console.groq.com](https://console.groq.com) | Speech-to-text + replies | **Yes** |
-| `CARTESIA_API_KEY` | [play.cartesia.ai](https://play.cartesia.ai) | The agent's voice | **Yes** |
-| `WHATSAPP_PROVIDER=web` | — | WhatsApp without KYC | for WhatsApp |
-| `VAPI_PRIVATE_KEY` | [vapi.ai](https://vapi.ai) | Phone calls, hosted route | optional |
-| `ASTERISK_ARI_PASSWORD` | your own Asterisk | Phone calls, self-hosted | optional |
-
-Without Groq the app still starts and falls back to a local Whisper model — no
-key, no bill, but roughly 6s per transcription instead of 1.3s.
-
-`backend/.env.example` documents every variable with where to get it.
-
-> A key left **blank** in `.env` is treated as "use the default" — the app
-> strips empty values at startup so they can't silently override a default with
-> an empty string.
-
----
-
-## How it fits together
-
-```mermaid
-flowchart LR
-    C1["📞 Caller"]
-    C2["💬 WhatsApp"]
-    C3["🌐 Browser"]
-
-    BR["wa-bridge<br/>WhatsApp Web"]
-    AST["Asterisk<br/>self-hosted PBX"]
-    API["FastAPI backend"]
-    UI["React dashboard"]
-    DB[("SQLite")]
-
-    G["Groq<br/>Whisper + Llama"]
-    CA["Cartesia<br/>voice"]
-
-    C2 <--> BR --> API
-    C1 <--> AST --> API
-    C3 <--> UI --> API
-    API --> G
-    API --> CA
-    API <--> DB
-
-    style API fill:#2ee6a822,stroke:#2ee6a8
-    style DB fill:#ff8a3d22,stroke:#ff8a3d
+```text
+voiceflow-hackmatrix/
+├── src/                        React 19 + Vite + Tailwind CSS dashboard & PWA
+│   ├── pages/                  Dashboard, WebCall, VoiceStudio, OmniVoiceClones, WhatsApp, Calls, Stock, Bills, Bookings, Agents, Analytics, ModelHub
+│   ├── api.js                  Session + CSRF-aware fetch helper & useApi hook
+│   └── events.js               Live SSE client
+├── backend/                    FastAPI backend
+│   ├── main.py                 API routes, auth cookies, startup self-check
+│   ├── auth.py                 Argon2id passphrase, HMAC sessions, CSRF middleware, signed media URLs
+│   ├── brain.py                STT (Groq + faster-whisper), LLM, tool calling, language detection
+│   ├── voice.py                TTS router (Sarvam Bulbul v3, Edge, Cartesia, Magpie, Studio, Clones)
+│   ├── webcall.py              WebSocket call session, sentence-streaming, barge-in, My Assistant
+│   ├── webcall_gate.py         Single-use WS tickets, rate limits, daily call budgets
+│   ├── omnivoice_preview.py    Consented OmniVoice cloning (challenge nonce, STT check, Kaggle/CPU, revoke/purge)
+│   ├── cloning.py              Local OpenVoice v2 tone conversion
+│   ├── whatsapp.py             Provider-agnostic WhatsApp automation + allowlist + STOP opt-out
+│   └── db.py                   SQLite WAL persistence
+├── voice-core/                 Standalone ASR/TTS/VoiceStudio microservice + Postgres
+├── wa-bridge/                  Node.js Puppeteer WhatsApp Web bridge
+├── scripts/                    Kaggle OmniVoice GPU server & accent evaluation harness
+├── docs/                       Architecture, setup, audit findings, and media assets
+└── docker-compose.yml          Production stack with Caddy HTTPS reverse proxy
 ```
 
-One pipeline serves all three channels:
+---
 
-**audio in → transcribe → agent replies → speak → send back**
+## Troubleshooting
 
-Full detail, module by module: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**
+| Symptom | Cause | Fix |
+| :--- | :--- | :--- |
+| **`Missing or invalid CSRF token`** | Stale cookie or raw `fetch` missing `X-CSRF-Token` | Refresh the page or sign in again via the **Token** button in the sidebar. |
+| **`Voice temporarily offline (text-only mode)`** | `VOICE_PROVIDER` unset, `ALLOW_EXTERNAL_TTS=false`, or TTS circuit breaker tripped | Set `VOICE_PROVIDER=sarvam`, `ALLOW_EXTERNAL_TTS=true`, and `SARVAM_API_KEY` in `backend/.env`, then restart backend. |
+| **WebCall replies `"Awaaz saaf nahi aayi"` even when speaking clearly** | `ALLOW_EXTERNAL_STT=false` forcing weak local `base` Whisper or backend not restarted | Set `ALLOW_EXTERNAL_STT=true` and `GROQ_API_KEY` in `backend/.env` and restart the backend. |
+| **`Hamara automated assistant abhi maintenance mein hai`** | `ALLOW_EXTERNAL_LLM=false` or invalid `CHAT_API_KEY` | Set `ALLOW_EXTERNAL_LLM=true` and valid `CHAT_API_KEY` / `CHAT_BASE_URL` in `backend/.env`. |
+| **OmniVoice returns `recording must contain consent phrase`** | Background noise, too quiet mic, or expired 600s challenge | Click **Retry** for a fresh challenge phrase, speak clearly near the mic, and upload within 10 minutes. |
 
 ---
 
-## Using the dashboard
+## Documentation Index
 
-### Agents
-Each agent is a persona: a name, a greeting, a language, and instructions. Put
-your real business facts in the instructions — timings, prices, services — and
-**also say what the agent does not know**. It then defers instead of inventing.
-
-The agent is told it has no calendar, so it will never claim a slot is free. It
-takes the name and time and says it will confirm.
-
-### Web call
-Pick an agent, press call, talk. Same pipeline a phone caller gets. The browser
-decides when you've stopped speaking and sends that turn.
-
-Includes **Owner Assistant mode** ("Jarvis" mode). For remote access (e.g. from a phone on Wi-Fi), it requires configuring `ASSISTANT_PIN` in `backend/.env` (minimum 8 characters, alphanumeric recommended). The frontend exchanges the PIN via `POST /api/assistant/auth` for an ephemeral session token; raw PIN is never accepted over WebSockets or URLs.
-
-Half-duplex — the agent finishes before it listens again. Interrupting
-mid-sentence needs the streaming media loop that isn't built yet.
-
-### WhatsApp
-Scan the QR once. After that, messages arrive in the dashboard and the agent
-replies on its own — text gets text, a voice note gets a voice note.
-
-Two switches control it:
-
-- **Auto-reply** — the master switch. Off, and messages still arrive and are
-  stored; they just don't get answered.
-- **Only reply to these numbers** — an allowlist. **Essential if the number
-  also carries personal chats**, or the agent will answer your friends.
-
-Each conversation also has its own toggle, for taking one chat over by hand.
-
-### Voice Studio
-
-Open **Voice Studio → Production workspace** for the integrated VoiceStudio editor. VoiceFlow can also use its voice profiles and transcription engine for web calls and WhatsApp. The feature list covers each workspace, its model requirements and local or Docker setup. [VoiceStudio integration](docs/voicestudio-integration.md)
-Pick the voice for every call and voice note. 55 voices, filtered to Hindi,
-Tamil, Telugu and English. Preview auditions a voice without switching to it.
-
-Includes **Voice Cloning** — record or upload a 30s+ sample of the owner's voice to generate a custom voice clone profile using local OpenVoice v2 tone-conversion (completely free, zero API charges) or Cartesia. The agent speaks in the owner's exact voice across web calls and WhatsApp voice notes.
-
-Also where you describe the **writing style** for WhatsApp text replies.
-
-### Contacts, Campaigns, Analytics
-Contacts build themselves from calls and messages, with both channels merged
-into one timeline. Campaigns take a pasted list of numbers and dial them one at
-a time. Analytics covers volume, outcomes and per-agent breakdown.
-
----
-
-## Telephony
-
-Asterisk is free. Reaching the phone network is not. The options, honestly:
-
-| Route | Cost | State |
-| ----- | ---- | ----- |
-| **Android + Bluetooth** — your SIM in an old phone | ₹0, incoming is free in India | configs + installer ready, needs a Linux box |
-| **SIP trunk** (Exotel, Plivo) | ~₹500–1500/mo + per minute | needs business KYC |
-| **USB GSM dongle** | ₹8k–25k hardware | `chan_dongle` is largely unmaintained |
-| **Vapi** | per minute, USD | fastest to demo, US numbers |
-
-**Asterisk needs Linux.** Not Windows, not macOS — `chan_mobile` depends on
-BlueZ, which is Linux-only. WSL2 has no Bluetooth passthrough either.
-
-Guides: [GSM-GATEWAY.md](docs/GSM-GATEWAY.md) (your SIM, step by step) ·
-[PHONE-SETUP.md](docs/PHONE-SETUP.md) (getting a number) ·
-[ASTERISK.md](docs/ASTERISK.md) (install) ·
-[ASTERISK-PLAN.md](docs/ASTERISK-PLAN.md) (what's left, with estimates)
-
----
-
-## Documentation
-
-Everything lives in **[docs/](docs/README.md)** — architecture, WhatsApp setup,
-telephony guides. Component notes sit next to their code
-([wa-bridge](wa-bridge/README.md)).
-
-Setting this up on a different computer: **[docs/SETUP.md](docs/SETUP.md)**.
-
----
-
-## Project layout
-
-```
-voiceflow-ai/
-├── src/                  React dashboard + landing page
-│   ├── pages/            one file per screen
-│   ├── api.js            fetch helper + polling hook
-│   └── ui.jsx            shared components
-│
-├── backend/              FastAPI — the brain
-│   ├── main.py           every route
-│   ├── db.py             SQLite schema and queries
-│   ├── brain.py          Groq: transcription + replies
-│   ├── voice.py          Cartesia: voices + speech
-│   ├── whatsapp.py       WhatsApp logic, provider-agnostic
-│   ├── whatsapp_web.py   client for the local bridge
-│   ├── webcall.py        browser call session
-│   ├── vapi.py           hosted telephony
-│   ├── asterisk_ari.py   self-hosted telephony
-│   └── test_brain.py     runnable checks
-│
-├── wa-bridge/            Node service driving WhatsApp Web
-├── asterisk/             PBX config + Ubuntu installer
-├── docs/                 architecture and setup guides
-└── start.ps1             starts everything
-```
-
-Each external service is owned by exactly one file, so swapping a provider is
-one file's worth of work.
-
----
-
-## Tests
-
-```bash
-cd backend && ./venv/Scripts/python test_brain.py
-```
-
-Covers language detection, WhatsApp payload parsing, and the filter that stops
-Whisper hallucinations reaching the agent. No framework — plain asserts.
-
----
-
-## Known limits
-
-Deliberate, with the upgrade path:
-
-- **Phone-call audio isn't wired.** Asterisk answers and logs; the streaming
-  media loop is 7–10 days of work ([plan](docs/ASTERISK-PLAN.md)).
-- **Voice cloning needs a paid Cartesia plan.** Ready voices are used instead.
-- **WhatsApp Web is against WhatsApp's terms.** Numbers can be banned — use a
-  dedicated SIM, never a personal one. Chat import is broken by library drift;
-  live messages work.
-- **Single-worker server architecture.** Uvicorn must run with a single worker process (`--workers 1`) because the SSE broadcaster and background job queues are held in-memory.
-- **Half-duplex conversation.** No barge-in.
-
----
-
-## Deployment (Docker & Production)
-
-VoiceFlow AI is fully containerized with persistent storage for SQLite database and WhatsApp sessions:
-
-### 1. Configure Environment
-```bash
-cp .env.example .env
-```
-Ensure the following are set in `.env`:
-- `ENV=production`
-- `API_TOKEN=<your-secret-token>`
-- `BRIDGE_SECRET=<shared-secret-for-bridge>`
-- `VAPID_PUBLIC_KEY` & `VAPID_PRIVATE_KEY` (generate via `python -m push generate-keys`)
-- `DOMAIN=voiceflow.yourdomain.com`
-
-### 2. Start Services
-```bash
-docker compose up -d --build
-```
-This starts:
-- **`backend`**: FastAPI running on Python 3.11 with SQLite WAL mode, background job worker, and single-worker uvicorn. Persists database to `voiceflow_data`.
-- **`wa-bridge`**: WhatsApp Web Puppeteer bridge with Chromium. Persists session authentication to `voiceflow_wa_session` (scan QR code once, stays authenticated).
-- **`caddy`**: Automated HTTPS reverse proxy with SSL certificate management. Configured with unbuffered SSE streaming (`flush_interval -1`).
-  - **Reverse Proxy IP Trust (`TRUSTED_PROXIES`)**: Backend extracts real client IPs from `X-Forwarded-For` only when the immediate peer falls within `TRUSTED_PROXIES` (comma-separated CIDR blocks, defaulting to loopback `127.0.0.1/32,::1/128`). In Docker Compose behind Caddy, configure `TRUSTED_PROXIES=172.16.0.0/12,127.0.0.1/32` so rate limiting and lockouts bind to individual visitor IPs rather than the shared Caddy container IP.
-
-### 3. Asterisk (Telephony)
-Asterisk PBX requires direct UDP RTP port access (10000–20000). For containerized setups, run with `network_mode: host` or point `ASTERISK_ARI_URL` in `.env` to your bare-metal / cloud Asterisk server.
-
----
-
-## Install on Mobile Phone (PWA Remote Control)
-
-The phone acts as your mobile dashboard and remote control. All business logic (calls, background jobs, WhatsApp auto-replies) runs on the server 24/7 even when your phone tab is closed or locked.
-
-### Android (Chrome)
-1. Navigate to your HTTPS domain in Google Chrome.
-2. Tap the browser menu (**⋮**) and select **Install app** (or **Add to Home screen**).
-3. The app installs as a native standalone PWA with its own icon and window.
-4. Tap the **Token** icon (key) in the top bar to save your `API_TOKEN`.
-
-### iPhone / iPad (iOS Safari)
-1. Open your domain in Safari.
-2. Tap the **Share** button (**⎋**) at the bottom.
-3. Scroll down and tap **Add to Home Screen**.
-4. Open VoiceFlow from your Home Screen to run in standalone full-screen mode.
-5. In the top bar, enter your `API_TOKEN`.
-
-### Remote Controls from Phone
-- **Automation Switch**: Tap **Automation Active / Paused** in the top navigation bar to instantly freeze or resume all automated auto-replies, sweeps, and scheduled worker jobs server-wide.
-- **Live SSE Status**: The green pulsing badge indicates a live Server-Sent Events connection. When waking up your phone, the app automatically verifies connection and fetches fresh updates.
-
-
----
-
-## WebCall Security & Architecture
-
-VoiceFlow includes an in-depth security and resource gate for browser web calls (`backend/webcall_gate.py`):
-- **Single-use Cryptographic Tickets**: Minted via `/api/web-call/ticket` (TTL 30s) and exchanged strictly via WebSocket subprotocol (`vf-ticket.<token>`) or the first JSON frame. Tickets are **never** passed in the URL query string, preventing exposure in server logs.
-- **Separate Rate Limiting**: Independent sliding windows for ticket minting and WebSocket connections.
-- **Daily Budget & Concurrency Protections**: Global call limits (10 concurrent), call duration timeouts (5 min), idle timeouts (60s), frame size limits (1MB), frame-rate caps (25 frames/s), and global / per-IP daily minute budgets.
-- **Persona Isolation**: Customer web calls run in an unprivileged context; owner-only tools (`send_whatsapp`, `auto_reply_settings`, `start_chat`) are strictly unreachable.
-- See [ARCHITECTURE.md](file:///c:/Users/PC/Desktop/all%20hacathon%20project/voiceflow-hackmatrix/ARCHITECTURE.md) for full architectural specifications, state lifecycle, and clustered scaling proposals.
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Module-by-module system architecture
+- **[docs/SETUP.md](docs/SETUP.md)** — Detailed environment & onboarding guide
+- **[docs/OMNIVOICE_CLONING.md](docs/OMNIVOICE_CLONING.md)** — OmniVoice consent & security design
+- **[docs/KAGGLE_OMNIVOICE_PIPELINE.md](docs/KAGGLE_OMNIVOICE_PIPELINE.md)** — Kaggle T4 GPU server setup
+- **[docs/WHATSAPP_SETUP.md](docs/WHATSAPP_SETUP.md)** — WhatsApp Web Bridge setup
+- **[docs/LICENSES.md](docs/LICENSES.md)** — Model & dependency license compliance

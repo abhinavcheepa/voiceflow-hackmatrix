@@ -6,3 +6,4 @@ description = "Allowlist strictly for voice-core/.env.test test-only fixture cre
 paths = [
     '''voice-core/\.env\.test$''',
 ]
+

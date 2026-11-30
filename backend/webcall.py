@@ -495,7 +495,7 @@ async def finalize(session: "Session") -> None:
 
 
 async def speak(ws, session: Session, text: str, stt_ms: int = 0) -> None:
-    """Send one agent line: the words first, then the audio."""
+    """Send one agent line: the words first, then sentence-streamed audio."""
     text = brain.sanitize_output(text, is_owner=session.assistant)
     session.add("assistant", text)
     try:
@@ -503,12 +503,20 @@ async def speak(ws, session: Session, text: str, stt_ms: int = 0) -> None:
     except Exception:
         return
     tts_ms = 0
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?।])\s+", text) if s.strip()] or [text]
+    session._interrupted_turn = False
     try:
         t_tts_0 = time.perf_counter()
-        audio = await voice.synthesize(text, session.voice_language)
+        for chunk in sentences:
+            if getattr(session, "_interrupted_turn", False):
+                log.info("Session %s interrupted during speak(); aborting remaining chunks.", session.id)
+                break
+            audio = await voice.synthesize(chunk, session.voice_language)
+            if not audio:
+                continue
+            session.recorder.add("agent", audio, voice.OUTPUT_EXT)
+            await ws.send_bytes(audio)
         tts_ms = int((time.perf_counter() - t_tts_0) * 1000)
-        session.recorder.add("agent", audio, voice.OUTPUT_EXT)
-        await ws.send_bytes(audio)
     except Exception as e:  # noqa: BLE001 - a call without audio still beats a dropped call
         log.warning("TTS failed or skipped on %s: %s", session.id, mask_error(e))
         try:
@@ -688,7 +696,7 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
 
         # Context trimming: owner assistant gets capped history and no KB dump
         if session.assistant:
-            history_turns = session.history[-4:] if len(session.history) > 4 else session.history[:-1]
+            history_turns = session.history[-5:-1] if len(session.history) > 4 else session.history[:-1]
             kb_context = ""
         else:
             history_turns = session.history[:-1]

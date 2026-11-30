@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { Phone, PhoneOff, Loader2, AlertTriangle } from "lucide-react";
 import { Card, Waveform } from "../ui.jsx";
-import { API, useApi } from "../api.js";
+import { API, getCsrfToken, useApi } from "../api.js";
 
 // Same origin by default (Vite proxies it), which is what works from a phone.
 const WS_BASE = `${(API || window.location.origin).replace(/^http/, "ws")}/api/web-call/ws`;
@@ -405,9 +405,14 @@ export default function WebCall() {
     let sessionToken = sessionStore.get("vf_owner_token") || "";
     if (assistant && pin) {
       try {
+        const csrf = getCsrfToken();
         const authRes = await fetch(`${API || ""}/api/assistant/auth`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...(csrf ? { "X-CSRF-Token": csrf } : {}),
+          },
           body: JSON.stringify({ pin }),
         });
         if (authRes.ok) {

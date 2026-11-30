@@ -53,3 +53,4 @@ git gc --prune=now --aggressive
 - **Codex and Antigravity must NOT both write to this repository concurrently.**
 - Concurrent writes from two agents on the same branch/worktree caused interleaved commits (`58bde8d`, `c11bb92` on `wa-stability` while Antigravity was auditing) and dirty working-tree conflicts (`voice-core/tests/test_omnivoice_preview.py`).
 - Before starting any session, verify no other agent process (`codex`, second `python`/editor agent) is active on the workspace, or isolate work in separate clones.
+

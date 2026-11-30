@@ -762,7 +762,9 @@ async def transcribe_detailed(
             if _local_stt_available():
                 raw_text = await asyncio.to_thread(_transcribe_local, audio, vocab, language, fallback_language)
                 cleaned = _clean(raw_text)
-                return cleaned, "valid" if cleaned else "silence", "local_ok" if cleaned else "local_empty"
+                last_stt_status = "valid" if cleaned else "silence"
+                last_stt_reason = "local_ok" if cleaned else "local_empty"
+                return cleaned, last_stt_status, last_stt_reason
             raise RuntimeError(f"Local voice-core STT unavailable and ALLOW_EXTERNAL_STT=false: {vc_err}")
 
     try:
@@ -1055,7 +1057,7 @@ def _transcribe_local(
         kept = [
             s for s in segments
             if getattr(s, "no_speech_prob", 0) <= NO_SPEECH_LIMIT
-            and getattr(s, "avg_logprob", 0) >= -1.0
+            and getattr(s, "avg_logprob", 0) >= -1.25
             and getattr(s, "compression_ratio", 1.0) <= 2.4
         ]
         return _clean(" ".join(s.text for s in kept))

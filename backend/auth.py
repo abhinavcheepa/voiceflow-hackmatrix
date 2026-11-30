@@ -278,7 +278,11 @@ def check_auth(request: Request) -> bool:
     if not configured:
         return True
     token = _extract_token(request)
-    return bool(token and hmac.compare_digest(token, configured))
+    if token and hmac.compare_digest(token, configured):
+        return True
+    # The dashboard exchanges the owner's credential for a revocable session.
+    # Tenant-specific sessions retain their existing non-owner privileges.
+    return verify_session_token(token or request.cookies.get(SESSION_COOKIE_NAME)) == "default"
 
 
 def require_auth(request: Request) -> None:

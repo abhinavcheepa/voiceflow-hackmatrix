@@ -392,3 +392,4 @@ LocalAddress LocalPort OwningProcess ProcessName
 | F131 | bundle contents | PARTIAL | Throwaway clone outside repo verified pre-rewrite history and deleted |
 | F132 | local-only ref plan | PARTIAL | Written to `docs/PUBLISH_PLAN.md` |
 | F133 | live services during tests | PARTIAL | Backend tests run against isolated `%TEMP%` DB and recordings dir |
+

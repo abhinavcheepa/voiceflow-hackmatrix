@@ -182,6 +182,8 @@ def auth_bootstrap_status(tenant_id: str = "default") -> dict:
 
 @app.post("/api/auth/bootstrap", status_code=201)
 def auth_bootstrap(payload: BootstrapRequest, request: Request, response: Response) -> dict:
+    if auth._configured_api_token():
+        auth.require_auth(request)
     passphrase = (payload.passphrase or "").strip()
     if len(passphrase) < 12:
         raise HTTPException(400, "Passphrase must be at least 12 characters")
