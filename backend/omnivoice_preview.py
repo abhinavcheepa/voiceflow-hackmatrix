@@ -23,6 +23,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
+import httpx
 from pydantic import BaseModel, Field
 
 import auth
@@ -42,9 +43,10 @@ PHRASES = {
 }
 
 _LANGS_PATH = Path(__file__).with_name("omnivoice_languages.json")
-PREVIEW_LANGUAGES: dict[str, str] = (
-    json.loads(_LANGS_PATH.read_text(encoding="utf-8")) if _LANGS_PATH.is_file() else {"hi": "Hindi", "en": "English"}
-)
+PREVIEW_LANGUAGES: dict[str, str] = {
+    "hinglish": "Hinglish (Code-switched Hindi/English)",
+    **({"hi": "Hindi", "en": "English"} if not _LANGS_PATH.is_file() else json.loads(_LANGS_PATH.read_text(encoding="utf-8"))),
+}
 
 _SAFE_TENANT = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _lock = threading.Lock()
@@ -114,12 +116,20 @@ def _private_dir(tenant_id: str) -> Path:
     return target
 
 
+def _kaggle_config() -> tuple[bool, str, str]:
+    enabled = os.getenv("ALLOW_EXTERNAL_OMNIVOICE_KAGGLE", "false").strip().lower() in ("true", "1", "yes")
+    url = os.getenv("OMNIVOICE_KAGGLE_URL", "").strip().rstrip("/")
+    token = os.getenv("OMNIVOICE_KAGGLE_TOKEN", "").strip()
+    return (enabled and bool(url)), url, token
+
+
 def unavailable_reason() -> str | None:
     env = (os.getenv("ENV") or os.getenv("APP_ENV") or "development").strip().lower()
     if env in {"production", "prod"}:
         return "OmniVoice (CC-BY-NC) is disabled in production."
-    if find_spec("omnivoice") is None:
-        return "OmniVoice package is not installed in the backend environment."
+    k_enabled, _, _ = _kaggle_config()
+    if not k_enabled and find_spec("omnivoice") is None:
+        return "OmniVoice package is not installed locally and ALLOW_EXTERNAL_OMNIVOICE_KAGGLE is disabled."
     return None
 
 
@@ -147,7 +157,7 @@ def _engine():
     return _model
 
 
-def _convert_to_wav_16k_mono(raw: bytes, max_seconds: float = 12.1) -> tuple[bytes, float]:
+def _convert_to_wav_16k_mono(raw: bytes, max_seconds: float = 12.1, sample_rate: int = 16000) -> tuple[bytes, float]:
     exe = recording.ffmpeg_exe()
     if not exe:
         raise HTTPException(503, "ffmpeg is required to process voice recordings.")
@@ -158,7 +168,7 @@ def _convert_to_wav_16k_mono(raw: bytes, max_seconds: float = 12.1) -> tuple[byt
         cmd = [
             exe, "-y", "-i", str(src),
             "-t", str(max_seconds),
-            "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
+            "-ar", str(sample_rate), "-ac", "1", "-c:a", "pcm_s16le",
             str(dst),
         ]
         proc = subprocess.run(cmd, capture_output=True, timeout=30)
@@ -166,15 +176,15 @@ def _convert_to_wav_16k_mono(raw: bytes, max_seconds: float = 12.1) -> tuple[byt
             raise HTTPException(422, "Cannot decode this recording. Try a WAV or WebM file.")
         wav = dst.read_bytes()
     with wave.open(io.BytesIO(wav)) as reader:
-        if (reader.getframerate(), reader.getnchannels(), reader.getsampwidth()) != (16000, 1, 2):
-            raise HTTPException(422, "Expected 16 kHz mono PCM audio.")
-        seconds = reader.getnframes() / 16000.0
+        if (reader.getframerate(), reader.getnchannels(), reader.getsampwidth()) != (sample_rate, 1, 2):
+            raise HTTPException(422, f"Expected {sample_rate} Hz mono PCM audio.")
+        seconds = reader.getnframes() / float(sample_rate)
     return wav, seconds
 
 
-def _enroll_sync(wav: bytes, ref_text: str, sample_path: Path, prompt_path: Path) -> None:
+def _enroll_sync(wav_24k: bytes, ref_text: str, sample_path: Path, prompt_path: Path) -> None:
     with _lock:
-        sample_path.write_bytes(wav)
+        sample_path.write_bytes(wav_24k)
         prompt = _engine().create_voice_clone_prompt(
             ref_audio=str(sample_path),
             ref_text=ref_text,
@@ -194,9 +204,10 @@ def _preview_sync(prompt_path: Path, text: str, language: str) -> bytes:
         if prompt is None:
             prompt = VoiceClonePrompt.load(key)
             _PROMPT_CACHE[key] = prompt
+        gen_lang = None if language == "hinglish" else language
         audio = engine.generate(
             text=text,
-            language=language,
+            language=gen_lang,
             voice_clone_prompt=prompt,
             normalize_text=False,
         )[0]
@@ -205,6 +216,23 @@ def _preview_sync(prompt_path: Path, text: str, language: str) -> bytes:
         output = io.BytesIO()
         soundfile.write(output, audio, engine.sampling_rate, format="WAV", subtype="PCM_16")
         return output.getvalue()
+
+
+async def _kaggle_request(method: str, path: str, **kwargs) -> httpx.Response:
+    enabled, base_url, token = _kaggle_config()
+    if not enabled:
+        raise HTTPException(503, "Kaggle OmniVoice GPU worker is not enabled.")
+    headers = dict(kwargs.pop("headers", {}) or {})
+    if token:
+        headers["X-OmniVoice-Token"] = token
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0)) as client:
+            resp = await client.request(method, f"{base_url}{path}", headers=headers, **kwargs)
+    except httpx.RequestError as exc:
+        raise HTTPException(503, f"Cannot reach Kaggle OmniVoice GPU worker: {exc}") from exc
+    if resp.is_error:
+        raise HTTPException(resp.status_code, f"Kaggle OmniVoice worker error: {resp.text[:200]}")
+    return resp
 
 
 def _purge_voice_files(folder: Path, voice_id: str) -> None:
@@ -251,8 +279,10 @@ async def workspace(tenant: str = Depends(auth.require_strict_principal)):
             continue
     ch_hi = _issue_challenge(tenant, "hi")
     ch_en = _issue_challenge(tenant, "en")
+    k_enabled, _, _ = _kaggle_config()
     return {
         "unavailable": unavailable_reason(),
+        "mode": "kaggle_gpu" if k_enabled else "local_cpu",
         "phrases": {"hi": ch_hi["phrase"], "en": ch_en["phrase"]},
         "challenges": {"hi": ch_hi["challenge_id"], "en": ch_en["challenge_id"]},
         "preview_languages": PREVIEW_LANGUAGES,
@@ -274,33 +304,46 @@ async def enroll(
         raise HTTPException(422, "Enter a name for this voice.")
     expected_phrase = _consume_challenge(challenge_id, tenant, language)
     content = await read_bounded(recording_file, LIMIT)
-    wav, seconds = _convert_to_wav_16k_mono(content, max_seconds=12.1)
+    wav_16k, seconds = _convert_to_wav_16k_mono(content, max_seconds=12.1, sample_rate=16000)
     if not 3.0 <= seconds <= 12.1:
         raise HTTPException(422, "Record between 3 and 12 seconds of clear speech.")
 
     try:
-        ref_text = await asyncio.to_thread(brain._transcribe_local, wav, language=language)
+        ref_text = await asyncio.to_thread(brain._transcribe_local, wav_16k, language=language)
     except Exception as exc:
         log.exception("Local consent transcription failed")
         raise HTTPException(503, "The local consent transcription model is unavailable. Please retry.") from exc
     if not ref_text or _words(ref_text) != _words(expected_phrase):
         raise HTTPException(422, "The recording must contain the server-issued consent phrase. Please try again.")
 
+    wav_24k, _ = _convert_to_wav_16k_mono(content, max_seconds=12.1, sample_rate=24000)
     voice_id = str(uuid4())
     folder = _private_dir(tenant)
     sample_path = folder / f"{voice_id}.wav"
     prompt_path = folder / f"{voice_id}.pt"
     meta_path = folder / f"{voice_id}.json"
-    audio_hash = hashlib.sha256(wav).hexdigest()
+    audio_hash = hashlib.sha256(wav_24k).hexdigest()
     consented_at = datetime.now(timezone.utc).isoformat()
+    k_enabled, _, _ = _kaggle_config()
 
     try:
-        await asyncio.to_thread(_enroll_sync, wav, ref_text, sample_path, prompt_path)
+        if k_enabled:
+            sample_path.write_bytes(wav_24k)
+            await _kaggle_request(
+                "POST",
+                "/enroll",
+                data={"voice_id": voice_id, "ref_text": ref_text},
+                files={"audio": ("ref.wav", wav_24k, "audio/wav")},
+            )
+            prompt_path.write_bytes(b"kaggle_gpu_remote")
+        else:
+            await asyncio.to_thread(_enroll_sync, wav_24k, ref_text, sample_path, prompt_path)
         meta_path.write_text(
             json.dumps({
                 "id": voice_id,
                 "name": name.strip(),
                 "language": language,
+                "backend": "kaggle_gpu" if k_enabled else "local_cpu",
                 "consent_phrase": expected_phrase,
                 "audio_hash": audio_hash,
                 "consented_at": consented_at,
@@ -356,7 +399,19 @@ async def preview(
         raise HTTPException(404, "Voice not found.")
 
     try:
-        audio = await asyncio.to_thread(_preview_sync, prompt_path, payload.text.strip(), payload.language)
+        k_enabled, _, _ = _kaggle_config()
+        if k_enabled and meta.get("backend") == "kaggle_gpu":
+            gen_lang = None if payload.language == "hinglish" else payload.language
+            resp = await _kaggle_request(
+                "POST",
+                "/preview",
+                json={"voice_id": str(voice_id), "text": payload.text.strip(), "language": gen_lang},
+            )
+            audio = resp.content
+        else:
+            audio = await asyncio.to_thread(_preview_sync, prompt_path, payload.text.strip(), payload.language)
+    except HTTPException:
+        raise
     except Exception as exc:
         log.exception("OmniVoice preview failed")
         raise HTTPException(503, f"OmniVoice could not generate a preview: {exc}") from exc
@@ -384,6 +439,12 @@ async def revoke(
     for preview_file in folder.glob(f"{voice_id}_preview_*.wav"):
         preview_file.unlink(missing_ok=True)
     gc.collect()
+    k_enabled, _, _ = _kaggle_config()
+    if k_enabled and meta.get("backend") == "kaggle_gpu":
+        try:
+            await _kaggle_request("DELETE", f"/voices/{voice_id}")
+        except Exception as exc:
+            log.warning("Remote Kaggle voice delete skipped: %s", exc)
     return {"status": "revoked", "revoked_at": meta["revoked_at"]}
 
 
@@ -393,5 +454,11 @@ async def remove(
     tenant: str = Depends(auth.require_strict_principal),
 ):
     folder = _private_dir(tenant)
+    k_enabled, _, _ = _kaggle_config()
+    if k_enabled:
+        try:
+            await _kaggle_request("DELETE", f"/voices/{voice_id}")
+        except Exception as exc:
+            log.warning("Remote Kaggle voice purge skipped: %s", exc)
     _purge_voice_files(folder, str(voice_id))
     return {"status": "purged"}

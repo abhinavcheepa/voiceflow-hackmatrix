@@ -27,7 +27,7 @@ import {
   GitCommit,
 } from "lucide-react";
 import { Logo } from "./ui.jsx";
-import { useApi, post, login, logout } from "./api.js";
+import { useApi, post, login, logout, getBootstrapStatus, bootstrapOwner } from "./api.js";
 import { connectEvents, disconnectEvents } from "./events.js";
 
 const groups = [
@@ -142,6 +142,15 @@ function TokenModal({ onClose }) {
   const [tokenInput, setTokenInput] = useState("");
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState("");
+  const [needsBootstrap, setNeedsBootstrap] = useState(false);
+
+  useEffect(() => {
+    getBootstrapStatus().then((st) => {
+      if (st && !st.bootstrapped && !st.apiTokenConfigured) {
+        setNeedsBootstrap(true);
+      }
+    }).catch(() => {});
+  }, []);
 
   async function submit(event) {
     event.preventDefault();
@@ -149,7 +158,11 @@ function TokenModal({ onClose }) {
     setAuthError("");
     setSigningIn(true);
     try {
-      await login(tokenInput.trim());
+      if (needsBootstrap) {
+        await bootstrapOwner(tokenInput.trim());
+      } else {
+        await login(tokenInput.trim());
+      }
       onClose();
     } catch (err) {
       setAuthError(err.message || "Login failed");
@@ -178,7 +191,9 @@ function TokenModal({ onClose }) {
         </div>
 
         <p className="mt-3 text-xs leading-relaxed text-dim">
-          Use the <code className="rounded bg-panel-2 px-1 text-violet-soft">API_TOKEN</code> from <code>backend/.env</code> to sign in. If it is unset on your local development server, close this dialog to use the dashboard.
+          {needsBootstrap
+            ? "First-time setup: create an owner passphrase (12+ characters) to secure your dashboard."
+            : <>Use the <code className="rounded bg-panel-2 px-1 text-violet-soft">API_TOKEN</code> from <code>backend/.env</code> (or your owner passphrase) to sign in.</>}
         </p>
 
         <div className="mt-4">

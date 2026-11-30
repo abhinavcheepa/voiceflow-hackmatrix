@@ -152,6 +152,54 @@ def test_enrollment_requires_local_consent(omni_client, monkeypatch, tmp_path, r
     assert not list((tmp_path / "omni_store").rglob("*.pt"))
 
 
+def test_kaggle_gpu_pipeline_routing_and_hinglish(omni_client, monkeypatch, tmp_path):
+    """When ALLOW_EXTERNAL_OMNIVOICE_KAGGLE=true in dev, enroll/preview/delete route to Kaggle GPU worker."""
+    monkeypatch.setenv("ALLOW_EXTERNAL_OMNIVOICE_KAGGLE", "true")
+    monkeypatch.setenv("OMNIVOICE_KAGGLE_URL", "https://kaggle-tunnel.example")
+    monkeypatch.setenv("OMNIVOICE_KAGGLE_TOKEN", "kaggle-secret-token")
+
+    headers = {"Authorization": "Bearer omni-test-token-32-chars-minimum", "X-Tenant-ID": "tenant_a"}
+    ws = omni_client.get("/api/voice/omnivoice", headers=headers).json()
+    assert ws["mode"] == "kaggle_gpu"
+    assert "hinglish" in ws["preview_languages"]
+
+    calls = []
+    import httpx
+
+    async def fake_request(self, method, url, **kwargs):
+        calls.append((method, url, kwargs))
+        if url.endswith("/enroll"):
+            return httpx.Response(200, json={"status": "enrolled"})
+        if url.endswith("/preview"):
+            return httpx.Response(200, content=_make_sine_wav(1.5, sr=24000))
+        return httpx.Response(200, json={"status": "purged"})
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", fake_request)
+    monkeypatch.setattr(brain, "_transcribe_local", lambda wav, language=None: ws["phrases"]["en"])
+
+    res = omni_client.post(
+        "/api/voice/omnivoice",
+        data={"name": "Kaggle Voice", "language": "en", "challenge_id": ws["challenges"]["en"]},
+        files={"recording": ("consent.wav", _make_sine_wav(4.0, sr=16000), "audio/wav")},
+        headers=headers,
+    )
+    assert res.status_code == 201, res.text
+    vid = res.json()["id"]
+    assert calls[0][0] == "POST" and calls[0][1] == "https://kaggle-tunnel.example/enroll"
+    assert calls[0][2]["headers"]["X-OmniVoice-Token"] == "kaggle-secret-token"
+
+    p = omni_client.post(
+        f"/api/voice/omnivoice/{vid}/preview",
+        json={"text": "Bhaiya kal shaam tak bhej dena", "language": "hinglish"},
+        headers=headers,
+    )
+    assert p.status_code == 200
+    assert calls[1][2]["json"]["language"] is None
+
+    assert omni_client.delete(f"/api/voice/omnivoice/{vid}", headers=headers).status_code == 200
+    assert calls[2][0] == "DELETE" and calls[2][1].endswith(f"/voices/{vid}")
+
+
 def test_real_omnivoice_cloning_and_multilingual_accents(tmp_path, monkeypatch):
     local_model = Path(tempfile.gettempdir()) / "voiceflow-omni-qa-model"
     if not (local_model / "model.safetensors").is_file():
