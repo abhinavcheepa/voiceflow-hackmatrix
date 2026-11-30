@@ -70,10 +70,28 @@ export default function OmniVoiceClones({ recorder }) {
       <h2 className="font-semibold">Clone your voice with OmniVoice</h2>
       <p className="mt-1 text-sm text-dim">Record the server-issued consent phrase in your own voice. Only your own or consented voices may be enrolled — cloning arbitrary third-party, celebrity, or customer voices is prohibited.</p>
       {loading && <p role="status">Loading OmniVoice…</p>}
-      <div role="note" className="mb-3 rounded-lg border border-saffron/40 bg-saffron/10 px-3 py-2 text-xs font-medium text-saffron">
-        DEV ONLY - non-commercial model (OmniVoice CC-BY-NC weights; disabled and unmounted in production)
+      <div role="note" className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-saffron/40 bg-saffron/10 px-3 py-2 text-xs font-medium text-saffron">
+        <span>DEV ONLY - non-commercial model (OmniVoice CC-BY-NC weights; disabled and unmounted in production)</span>
+        {data?.mode && (
+          <span className="rounded bg-panel-2 px-2 py-0.5 font-mono text-[11px] text-white">
+            Mode: {data.mode === "kaggle_gpu" ? "Kaggle GPU" : "Local CPU"}
+          </span>
+        )}
       </div>
-      {(error || data?.unavailable) && <p role="status" className="mt-3 text-saffron">{error || data.unavailable} <button className={button} onClick={reload}>Retry</button></p>}
+      {(error || data?.unavailable) && (
+        <div role="status" className="mt-3 flex flex-wrap items-center gap-2 text-saffron">
+          <span>{error || data.unavailable}</span>
+          <button className={button} onClick={reload}>Retry</button>
+          {/auth|token|401/i.test(error || "") && (
+            <button
+              className="rounded-lg bg-violet px-3 py-2 text-sm text-white"
+              onClick={() => window.dispatchEvent(new CustomEvent("voiceflow:unauthorized"))}
+            >
+              Sign in
+            </button>
+          )}
+        </div>
+      )}
       <fieldset disabled={disabled} className="mt-4 space-y-3 disabled:opacity-60">
         <label className="block text-sm">Voice name
           <input className={field} value={name} maxLength={80} onChange={e => setName(e.target.value)} />
