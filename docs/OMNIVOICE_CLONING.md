@@ -1,6 +1,6 @@
 # OmniVoice cloning in VoiceFlow
 
-> **DEV ONLY - non-commercial model**: OmniVoice pretrained weights are licensed under **CC-BY-NC** (non-commercial). Production startup refuses `ENABLE_OMNIVOICE_PREVIEW=true` and `/v1/omnivoice` routes are unmounted (`404`) when `APP_ENV=production`.
+> **DEV ONLY - non-commercial model**: OmniVoice pretrained weights are licensed under **CC-BY-NC** (non-commercial): weights non-commercial; production use requires a commercial licence from the rights holders or our own weights; the architecture code is Apache-2.0. Production startup refuses `ENABLE_OMNIVOICE_PREVIEW=true` and OmniVoice routes are unmounted (`404`) when `APP_ENV=production` or `ENV=production`.
 
 Open **Voice Studio → OmniVoice cloning** in the owner dashboard. Choose Hindi or English, read the displayed phrase aloud for 3–12 seconds, or upload your own recording of it. Give the voice a name and select **Create preview voice**. Choose a preview language, enter up to 240 characters, and select **Preview**. **Delete** revokes consent and removes the reference and encoded prompt from the service.
 
