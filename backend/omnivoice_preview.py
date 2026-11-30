@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile
 import httpx
 from pydantic import BaseModel, Field
 
@@ -54,6 +54,31 @@ _model = None
 _CHALLENGES: dict[str, dict] = {}
 _PROMPT_CACHE: dict[str, object] = {}
 _CHALLENGE_TTL_SECONDS = 600
+_CHALLENGE_MAX_ATTEMPTS = int(os.getenv("OMNIVOICE_CHALLENGE_MAX", "10"))
+_CHALLENGE_WINDOW_SECONDS = int(os.getenv("OMNIVOICE_CHALLENGE_WINDOW", "60"))
+_CHALLENGE_RATE: dict[str, list[float]] = {}
+
+
+def _check_challenge_rate_limit(request: Request, tenant: str) -> None:
+    ip = request.client.host if request.client else "unknown"
+    key = f"{ip}:{tenant}"
+    now = time.time()
+    cutoff = now - _CHALLENGE_WINDOW_SECONDS
+    with _lock:
+        recent = [t for t in _CHALLENGE_RATE.get(key, []) if t >= cutoff]
+        if len(recent) >= _CHALLENGE_MAX_ATTEMPTS:
+            raise HTTPException(
+                429,
+                "Too many consent challenge requests. Try again shortly.",
+                headers={"Retry-After": str(_CHALLENGE_WINDOW_SECONDS)},
+            )
+        recent.append(now)
+        _CHALLENGE_RATE[key] = recent
+
+
+def reset_challenge_rate_limits() -> None:
+    with _lock:
+        _CHALLENGE_RATE.clear()
 _DIGIT_WORDS_EN = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine")
 _DIGIT_WORDS_HI = ("शून्य", "एक", "दो", "तीन", "चार", "पांच", "छह", "सात", "आठ", "नौ")
 
@@ -316,8 +341,10 @@ class ChallengeRequest(BaseModel):
 @router.post("/challenge")
 async def create_challenge(
     payload: ChallengeRequest,
+    request: Request,
     tenant: str = Depends(auth.require_strict_principal),
 ):
+    _check_challenge_rate_limit(request, tenant)
     return _issue_challenge(tenant, payload.language)
 
 
@@ -355,14 +382,19 @@ async def workspace(tenant: str = Depends(auth.require_strict_principal)):
 
 @router.post("", status_code=201)
 async def enroll(
+    request: Request,
     name: str = Form(..., min_length=1, max_length=80),
     language: ConsentLanguage = Form(...),
     challenge_id: str = Form(...),
     recording_file: UploadFile = File(..., alias="recording"),
+    ref_audio: UploadFile | None = File(default=None),
+    reference_audio: UploadFile | None = File(default=None),
     tenant: str = Depends(auth.require_strict_principal),
 ):
     if reason := unavailable_reason():
         raise HTTPException(403, reason)
+    if ref_audio is not None or reference_audio is not None:
+        raise HTTPException(422, "Separate reference audio is not permitted; the consent recording itself is the reference.")
     if not name.strip():
         raise HTTPException(422, "Enter a name for this voice.")
     expected_phrase = _peek_challenge(challenge_id, tenant, language)
@@ -377,9 +409,10 @@ async def enroll(
         log.exception("Local consent transcription failed")
         raise HTTPException(503, "The local consent transcription model is unavailable. Please retry.") from exc
     if not _consent_matches(ref_text, expected_phrase):
+        lang_label = "Hindi" if language == "hi" else "English"
         raise HTTPException(
             422,
-            f"The recording must contain the server-issued consent phrase (heard: {ref_text[:80]!r}). Please try again.",
+            f"The recording must contain the server-issued {lang_label} consent phrase (heard: {ref_text[:80]!r}). Please try again.",
         )
 
     wav_24k, _ = _convert_to_wav_16k_mono(content, max_seconds=12.1, sample_rate=24000)
