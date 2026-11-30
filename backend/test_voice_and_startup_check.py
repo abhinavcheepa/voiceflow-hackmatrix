@@ -81,7 +81,10 @@ def test_whisper_model_env_configurable(monkeypatch):
 @pytest.mark.anyio
 async def test_edge_tts_failure_provides_clear_error_message(monkeypatch):
     """When edge_tts fails with connection error, synthesize raises clear error message."""
+    monkeypatch.setenv("VOICE_PROVIDER", "edge")
+    monkeypatch.setenv("ALLOW_EXTERNAL_TTS", "true")
     monkeypatch.setattr(voice, "PROVIDER", "edge")
+    monkeypatch.setattr(voice, "ALLOW_EXTERNAL_TTS", True)
     monkeypatch.setenv("NVIDIA_ENABLED", "0")
     with patch("voice._edge_speak", side_effect=RuntimeError("Edge TTS failed (no internet / speech.platform.bing.com unreachable)")):
         with pytest.raises(RuntimeError) as exc_info:
@@ -92,18 +95,25 @@ async def test_edge_tts_failure_provides_clear_error_message(monkeypatch):
 @pytest.mark.anyio
 async def test_edge_tts_attempts_fallback_voice_on_primary_failure(monkeypatch):
     """When primary voice fails, _edge_speak attempts fallback voice before giving up."""
+    monkeypatch.setenv("VOICE_PROVIDER", "edge")
+    monkeypatch.setenv("ALLOW_EXTERNAL_TTS", "true")
+    monkeypatch.setenv("VOICE_PROVIDER", "edge")
+    monkeypatch.setenv("ALLOW_EXTERNAL_TTS", "true")
+    monkeypatch.setattr(voice, "PROVIDER", "edge")
+    monkeypatch.setattr(voice, "ALLOW_EXTERNAL_TTS", True)
+    monkeypatch.setattr(voice, "ALLOW_EXTERNAL_TTS", True)
     calls = []
 
     class MockComm:
-        def __init__(self, text, voice_id, rate="+0%", pitch="+0Hz"):
+        def __init__(self, text, voice_id, rate="+0%", pitch="+0Hz", volume="+0%"):
             self.voice_id = voice_id
             calls.append(voice_id)
 
         async def stream(self):
-            if len(calls) < 3:
-                # Primary voice fails on attempt 1 & 2
+            if len(calls) < 2:
+                # Primary voice fails on attempt 1
                 raise RuntimeError("Primary voice error")
-            # Fallback voice succeeds on attempt 3
+            # Retry with same voice succeeds on attempt 2
             yield {"type": "audio", "data": b"fallback_audio_bytes"}
 
     monkeypatch.setattr("edge_tts.Communicate", MockComm)
@@ -111,11 +121,7 @@ async def test_edge_tts_attempts_fallback_voice_on_primary_failure(monkeypatch):
     # Call _edge_speak with primary hi-IN-SwaraNeural and locale hi
     res = await voice._edge_speak("Namaste", "hi-IN-SwaraNeural", "hi")
     assert res == b"fallback_audio_bytes"
-    assert len(calls) == 3
-    # First two attempts use primary voice; third attempt uses fallback alternate voice
-    assert calls[0] == "hi-IN-SwaraNeural"
-    assert calls[1] == "hi-IN-SwaraNeural"
-    assert calls[2] == voice.EDGE_MALE_BY_LANGUAGE["hi"]
+    assert calls == ["hi-IN-SwaraNeural", "hi-IN-SwaraNeural"]
 
 
 

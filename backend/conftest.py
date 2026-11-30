@@ -90,7 +90,7 @@ def guard_no_prod_db_access():
 
 @pytest.fixture(autouse=True)
 def isolate_auth_and_voice_state(monkeypatch):
-    """Prevent module-level auth or voice circuit-breaker mutations from leaking across tests."""
+    """Prevent module-level auth, .env API_TOKEN, or voice circuit-breaker mutations from leaking across tests."""
     import auth
     import voice
 
@@ -99,6 +99,8 @@ def isolate_auth_and_voice_state(monkeypatch):
     orig_token = auth.API_TOKEN
     orig_env = auth.ENV
     orig_prod = auth.IS_PROD
+    monkeypatch.delenv("API_TOKEN", raising=False)
+    monkeypatch.setattr(auth, "API_TOKEN", "")
     yield
     voice.circuit_breaker = orig_cb
     auth.API_TOKEN = orig_token

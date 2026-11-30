@@ -1,6 +1,3 @@
-from io import BytesIO
-from uuid import uuid4
-
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -21,6 +18,14 @@ def test_dashboard_local_omnivoice_enrollment_preview_and_delete(tmp_path, monke
 
     monkeypatch.setattr(bridge, "_convert_to_wav_16k_mono", lambda raw, max_seconds=12.1: (b"RIFF-wav-16k", 4.5))
 
+    def _fake_enroll(wav, ref_text, sample_path, prompt_path):
+        sample_path.write_bytes(wav)
+        prompt_path.write_bytes(b"pt-bytes")
+
+    monkeypatch.setattr(bridge, "_enroll_sync", _fake_enroll)
+    monkeypatch.setattr(bridge, "_preview_sync", lambda prompt_path, text, language: f"RIFF-{language}".encode())
+
+    headers = {"Authorization": "Bearer qa-owner"}
     with TestClient(app) as dashboard:
         base = "/api/voice/omnivoice"
         ch = dashboard.post(f"{base}/challenge", json={"language": "en"}, headers=headers).json()
