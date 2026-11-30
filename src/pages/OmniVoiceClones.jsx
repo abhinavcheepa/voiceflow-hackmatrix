@@ -55,6 +55,9 @@ export default function OmniVoiceClones({ recorder }) {
     form.append("recording", file || clip.blob, "consent");
     form.append("name", name.trim());
     form.append("language", language);
+    if (data?.challenges?.[language]) {
+      form.append("challenge_id", data.challenges[language]);
+    }
     await request(path, { method: "POST", body: form });
     clearSample();
     setName("");
@@ -65,7 +68,7 @@ export default function OmniVoiceClones({ recorder }) {
   return <div className="mt-5 space-y-4">
     <Card>
       <h2 className="font-semibold">Clone your voice with OmniVoice</h2>
-      <p className="mt-1 text-sm text-dim">Record the consent phrase in your own voice. This recording becomes the reference for private, non-commercial previews.</p>
+      <p className="mt-1 text-sm text-dim">Record the server-issued consent phrase in your own voice. Only your own or consented voices may be enrolled — cloning arbitrary third-party, celebrity, or customer voices is prohibited.</p>
       {loading && <p role="status">Loading OmniVoice…</p>}
       <div role="note" className="mb-3 rounded-lg border border-saffron/40 bg-saffron/10 px-3 py-2 text-xs font-medium text-saffron">
         DEV ONLY - non-commercial model (OmniVoice CC-BY-NC weights; disabled and unmounted in production)
@@ -124,6 +127,14 @@ export default function OmniVoiceClones({ recorder }) {
             headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, language: previewLanguage }) });
           setPlayback({ voice: voice.id, blob: await result.blob() });
         })}>{busy === voice.id ? "Generating…" : "Preview"}</button>
+        {voice.status === "ready" && (
+          <button className={button} disabled={!!busy} onClick={() => perform("revoke", async () => {
+            await request(`${path}/${voice.id}/revoke`, { method: "POST" });
+            if (playback?.voice === voice.id) setPlayback(null);
+            setMessage("Consent revoked and reference audio/prompt removed.");
+            await reload();
+          })}>Revoke</button>
+        )}
         <button className={button} disabled={!!busy} onClick={() => {
           if (window.confirm(`Delete the recording and clone for ${voice.name}?`)) perform("delete", async () => {
             const result = await del(`${path}/${voice.id}`);

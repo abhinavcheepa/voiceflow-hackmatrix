@@ -2,17 +2,21 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+import hashlib
 import io
 import json
 import logging
 import os
 import re
+import secrets
 import subprocess
 import tempfile
 import threading
 import time
 import unicodedata
 import wave
+from datetime import datetime, timezone
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Literal
@@ -45,6 +49,49 @@ PREVIEW_LANGUAGES: dict[str, str] = (
 _SAFE_TENANT = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _lock = threading.Lock()
 _model = None
+_CHALLENGES: dict[str, dict] = {}
+_PROMPT_CACHE: dict[str, object] = {}
+_CHALLENGE_TTL_SECONDS = 600
+_DIGIT_WORDS_EN = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine")
+_DIGIT_WORDS_HI = ("शून्य", "एक", "दो", "तीन", "चार", "पांच", "छह", "सात", "आठ", "नौ")
+
+
+def _issue_challenge(tenant: str, language: str) -> dict:
+    digits = [secrets.randbelow(10) for _ in range(3)]
+    if language == "hi":
+        code = " ".join(_DIGIT_WORDS_HI[d] for d in digits)
+        phrase = f"{PHRASES['hi']} कोड {code}"
+    else:
+        code = " ".join(_DIGIT_WORDS_EN[d] for d in digits)
+        phrase = f"{PHRASES['en']} code {code}"
+    cid = str(uuid4())
+    now = time.time()
+    rec = {
+        "challenge_id": cid,
+        "tenant": tenant,
+        "language": language,
+        "phrase": phrase,
+        "expires_at": int(now + _CHALLENGE_TTL_SECONDS),
+    }
+    with _lock:
+        # Prune expired challenges
+        for k in [k for k, v in _CHALLENGES.items() if v["expires_at"] < now]:
+            _CHALLENGES.pop(k, None)
+        _CHALLENGES[cid] = rec
+    return rec
+
+
+def _consume_challenge(challenge_id: str, tenant: str, language: str) -> str:
+    now = time.time()
+    with _lock:
+        rec = _CHALLENGES.get(challenge_id)
+        if not rec or rec["tenant"] != tenant or rec["language"] != language:
+            raise HTTPException(422, "Invalid or mismatched consent challenge. Request a new phrase.")
+        if rec["expires_at"] < now:
+            _CHALLENGES.pop(challenge_id, None)
+            raise HTTPException(422, "Consent challenge expired. Request a new phrase.")
+        _CHALLENGES.pop(challenge_id, None)
+        return rec["phrase"]
 
 
 def _default_model_path() -> str:
@@ -142,7 +189,11 @@ def _preview_sync(prompt_path: Path, text: str, language: str) -> bytes:
         from omnivoice import VoiceClonePrompt
 
         engine = _engine()
-        prompt = VoiceClonePrompt.load(str(prompt_path))
+        key = str(prompt_path)
+        prompt = _PROMPT_CACHE.get(key)
+        if prompt is None:
+            prompt = VoiceClonePrompt.load(key)
+            _PROMPT_CACHE[key] = prompt
         audio = engine.generate(
             text=text,
             language=language,
@@ -156,6 +207,29 @@ def _preview_sync(prompt_path: Path, text: str, language: str) -> bytes:
         return output.getvalue()
 
 
+def _purge_voice_files(folder: Path, voice_id: str) -> None:
+    key = str(folder / f"{voice_id}.pt")
+    with _lock:
+        _PROMPT_CACHE.pop(key, None)
+    for ext in (".wav", ".pt", ".json"):
+        (folder / f"{voice_id}{ext}").unlink(missing_ok=True)
+    for preview_file in folder.glob(f"{voice_id}_preview_*.wav"):
+        preview_file.unlink(missing_ok=True)
+    gc.collect()
+
+
+class ChallengeRequest(BaseModel):
+    language: ConsentLanguage = "en"
+
+
+@router.post("/challenge")
+async def create_challenge(
+    payload: ChallengeRequest,
+    tenant: str = Depends(auth.require_strict_principal),
+):
+    return _issue_challenge(tenant, payload.language)
+
+
 @router.get("")
 async def workspace(tenant: str = Depends(auth.require_strict_principal)):
     folder = _private_dir(tenant)
@@ -163,13 +237,24 @@ async def workspace(tenant: str = Depends(auth.require_strict_principal)):
     for meta_file in sorted(folder.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
         try:
             item = json.loads(meta_file.read_text(encoding="utf-8"))
-            if (folder / f"{item['id']}.pt").is_file():
-                voices.append({"id": item["id"], "name": item["name"], "status": "ready", "language": item.get("language", "hi")})
+            status = "revoked" if item.get("revoked_at") else ("ready" if (folder / f"{item['id']}.pt").is_file() else "purged")
+            if status in ("ready", "revoked"):
+                voices.append({
+                    "id": item["id"],
+                    "name": item["name"],
+                    "status": status,
+                    "language": item.get("language", "hi"),
+                    "consented_at": item.get("consented_at"),
+                    "audio_hash": item.get("audio_hash"),
+                })
         except Exception:
             continue
+    ch_hi = _issue_challenge(tenant, "hi")
+    ch_en = _issue_challenge(tenant, "en")
     return {
         "unavailable": unavailable_reason(),
-        "phrases": PHRASES,
+        "phrases": {"hi": ch_hi["phrase"], "en": ch_en["phrase"]},
+        "challenges": {"hi": ch_hi["challenge_id"], "en": ch_en["challenge_id"]},
         "preview_languages": PREVIEW_LANGUAGES,
         "voices": voices,
     }
@@ -179,6 +264,7 @@ async def workspace(tenant: str = Depends(auth.require_strict_principal)):
 async def enroll(
     name: str = Form(..., min_length=1, max_length=80),
     language: ConsentLanguage = Form(...),
+    challenge_id: str = Form(...),
     recording_file: UploadFile = File(..., alias="recording"),
     tenant: str = Depends(auth.require_strict_principal),
 ):
@@ -186,6 +272,7 @@ async def enroll(
         raise HTTPException(403, reason)
     if not name.strip():
         raise HTTPException(422, "Enter a name for this voice.")
+    expected_phrase = _consume_challenge(challenge_id, tenant, language)
     content = await read_bounded(recording_file, LIMIT)
     wav, seconds = _convert_to_wav_16k_mono(content, max_seconds=12.1)
     if not 3.0 <= seconds <= 12.1:
@@ -196,14 +283,16 @@ async def enroll(
     except Exception as exc:
         log.exception("Local consent transcription failed")
         raise HTTPException(503, "The local consent transcription model is unavailable. Please retry.") from exc
-    if _words(ref_text) != _words(PHRASES[language]):
-        raise HTTPException(422, "The recording must contain the displayed consent phrase. Please try again.")
+    if not ref_text or _words(ref_text) != _words(expected_phrase):
+        raise HTTPException(422, "The recording must contain the server-issued consent phrase. Please try again.")
 
     voice_id = str(uuid4())
     folder = _private_dir(tenant)
     sample_path = folder / f"{voice_id}.wav"
     prompt_path = folder / f"{voice_id}.pt"
     meta_path = folder / f"{voice_id}.json"
+    audio_hash = hashlib.sha256(wav).hexdigest()
+    consented_at = datetime.now(timezone.utc).isoformat()
 
     try:
         await asyncio.to_thread(_enroll_sync, wav, ref_text, sample_path, prompt_path)
@@ -212,21 +301,29 @@ async def enroll(
                 "id": voice_id,
                 "name": name.strip(),
                 "language": language,
+                "consent_phrase": expected_phrase,
+                "audio_hash": audio_hash,
+                "consented_at": consented_at,
+                "revoked_at": None,
                 "created_at": int(time.time()),
             }),
             encoding="utf-8",
         )
     except HTTPException:
-        sample_path.unlink(missing_ok=True)
-        prompt_path.unlink(missing_ok=True)
+        _purge_voice_files(folder, voice_id)
         raise
     except Exception as exc:
-        sample_path.unlink(missing_ok=True)
-        prompt_path.unlink(missing_ok=True)
+        _purge_voice_files(folder, voice_id)
         log.exception("OmniVoice enrollment failed")
         raise HTTPException(503, f"OmniVoice could not create the clone: {exc}") from exc
 
-    return {"id": voice_id, "name": name.strip(), "status": "ready"}
+    return {
+        "id": voice_id,
+        "name": name.strip(),
+        "status": "ready",
+        "audio_hash": audio_hash,
+        "consented_at": consented_at,
+    }
 
 
 class Preview(BaseModel):
@@ -248,7 +345,13 @@ async def preview(
         raise HTTPException(422, "Enter preview text.")
 
     folder = _private_dir(tenant)
+    meta_path = folder / f"{voice_id}.json"
     prompt_path = folder / f"{voice_id}.pt"
+    if not meta_path.is_file():
+        raise HTTPException(404, "Voice not found.")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if meta.get("revoked_at"):
+        raise HTTPException(403, "Consent for this voice has been revoked.")
     if not prompt_path.is_file():
         raise HTTPException(404, "Voice not found.")
 
@@ -261,12 +364,34 @@ async def preview(
     return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
 
+@router.post("/{voice_id}/revoke")
+async def revoke(
+    voice_id: UUID,
+    tenant: str = Depends(auth.require_strict_principal),
+):
+    folder = _private_dir(tenant)
+    meta_path = folder / f"{voice_id}.json"
+    if not meta_path.is_file():
+        raise HTTPException(404, "Voice not found.")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["revoked_at"] = datetime.now(timezone.utc).isoformat()
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    key = str(folder / f"{voice_id}.pt")
+    with _lock:
+        _PROMPT_CACHE.pop(key, None)
+    (folder / f"{voice_id}.wav").unlink(missing_ok=True)
+    (folder / f"{voice_id}.pt").unlink(missing_ok=True)
+    for preview_file in folder.glob(f"{voice_id}_preview_*.wav"):
+        preview_file.unlink(missing_ok=True)
+    gc.collect()
+    return {"status": "revoked", "revoked_at": meta["revoked_at"]}
+
+
 @router.delete("/{voice_id}")
 async def remove(
     voice_id: UUID,
     tenant: str = Depends(auth.require_strict_principal),
 ):
     folder = _private_dir(tenant)
-    for ext in (".wav", ".pt", ".json"):
-        (folder / f"{voice_id}{ext}").unlink(missing_ok=True)
+    _purge_voice_files(folder, str(voice_id))
     return {"status": "purged"}
