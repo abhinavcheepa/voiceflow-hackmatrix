@@ -90,7 +90,15 @@ import worker  # noqa: E402
 
 app = FastAPI(title="VoiceFlow AI", version="0.1.0")
 app.include_router(studio.router)
-app.include_router(omnivoice_preview.router)
+if not auth.IS_PROD:
+    app.include_router(omnivoice_preview.router)
+
+
+def validate_production_omnivoice_guard() -> None:
+    env = (os.getenv("ENV") or os.getenv("APP_ENV") or "development").strip().lower()
+    flag = os.getenv("ENABLE_OMNIVOICE_PREVIEW", "").strip().lower()
+    if env in ("production", "prod") and flag in ("1", "true", "yes", "on"):
+        raise RuntimeError("Refusing to start in production with ENABLE_OMNIVOICE_PREVIEW enabled (CC-BY-NC weights).")
 
 log = logging.getLogger("voiceflow")
 
@@ -303,6 +311,7 @@ async def run_startup_self_check() -> dict:
 
 @app.on_event("startup")
 async def startup() -> None:
+    validate_production_omnivoice_guard()
     if auth.IS_PROD and not auth.API_TOKEN:
         raise RuntimeError("FATAL: API_TOKEN must be configured when ENV=production")
     if os.getenv("WHATSAPP_PROVIDER", "web").lower() == "web":
