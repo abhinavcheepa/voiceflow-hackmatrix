@@ -85,7 +85,7 @@ export default function OmniVoiceClones({ recorder }) {
           {/auth|token|401/i.test(error || "") && (
             <button
               className="rounded-lg bg-violet px-3 py-2 text-sm text-white"
-              onClick={() => window.dispatchEvent(new CustomEvent("voiceflow:unauthorized"))}
+              onClick={() => window.dispatchEvent(new CustomEvent("voiceflow:open-auth"))}
             >
               Sign in
             </button>

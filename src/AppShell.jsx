@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { NavLink, Outlet, Link } from "react-router-dom";
 import {
   LayoutDashboard,
@@ -236,6 +236,7 @@ function TokenModal({ onClose }) {
 
 export default function AppShell() {
   const [showAuthModal, setShowAuthModal] = useState(false);
+  const authDismissedRef = useRef(false);
   const [sseConnected, setSseConnected] = useState(false);
   const [toggling, setToggling] = useState(false);
 
@@ -249,14 +250,22 @@ export default function AppShell() {
     connectEvents();
 
     const onStatus = (e) => setSseConnected(Boolean(e.detail?.connected));
-    const onUnauthorized = () => setShowAuthModal(true);
+    const onUnauthorized = () => {
+      if (!authDismissedRef.current) setShowAuthModal(true);
+    };
+    const onOpenAuth = () => {
+      authDismissedRef.current = false;
+      setShowAuthModal(true);
+    };
 
     window.addEventListener("voiceflow:sse-status", onStatus);
     window.addEventListener("voiceflow:unauthorized", onUnauthorized);
+    window.addEventListener("voiceflow:open-auth", onOpenAuth);
 
     return () => {
       window.removeEventListener("voiceflow:sse-status", onStatus);
       window.removeEventListener("voiceflow:unauthorized", onUnauthorized);
+      window.removeEventListener("voiceflow:open-auth", onOpenAuth);
       disconnectEvents();
     };
   }, []);
@@ -420,7 +429,14 @@ export default function AppShell() {
         ))}
       </div>
 
-      {showAuthModal && <TokenModal onClose={() => setShowAuthModal(false)} />}
+      {showAuthModal && (
+        <TokenModal
+          onClose={() => {
+            authDismissedRef.current = true;
+            setShowAuthModal(false);
+          }}
+        />
+      )}
     </div>
   );
 }
