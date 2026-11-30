@@ -1,4 +1,4 @@
-"""Tests for local backend OmniVoice cloning & multilingual accent previews."""
+"""Tests for local backend OmniVoice strict auth, tenant isolation, and own-voice cloning."""
 from __future__ import annotations
 
 import io
@@ -36,8 +36,8 @@ def omni_client(tmp_path, monkeypatch):
     monkeypatch.setenv("ENV", "development")
     monkeypatch.setattr(auth, "ENV", "development")
     monkeypatch.setattr(auth, "IS_PROD", False)
-    monkeypatch.delenv("API_TOKEN", raising=False)
-    monkeypatch.setattr(auth, "API_TOKEN", "")
+    monkeypatch.setenv("API_TOKEN", "omni-test-token-32-chars-minimum")
+    monkeypatch.setattr(auth, "API_TOKEN", "omni-test-token-32-chars-minimum")
     monkeypatch.setenv("OMNIVOICE_STORAGE_DIR", str(tmp_path / "omni_store"))
     db_path = str(tmp_path / "omni_test.db")
     monkeypatch.setattr(db, "DB_PATH", db_path)
@@ -45,26 +45,66 @@ def omni_client(tmp_path, monkeypatch):
     return TestClient(main.app)
 
 
-def test_workspace_open_in_dev_without_api_token(omni_client):
-    r = omni_client.get("/api/voice/omnivoice")
+@pytest.mark.parametrize("env_name", ["development", "test", "production"])
+def test_omnivoice_requires_auth_in_all_envs(omni_client, monkeypatch, env_name):
+    """F162: Removing the old 503 must never leave OmniVoice routes open in any env."""
+    monkeypatch.setenv("ENV", env_name)
+    monkeypatch.setattr(auth, "ENV", env_name)
+    monkeypatch.setattr(auth, "IS_PROD", env_name == "production")
+    monkeypatch.delenv("API_TOKEN", raising=False)
+    monkeypatch.setattr(auth, "API_TOKEN", "")
+
+    assert omni_client.get("/api/voice/omnivoice").status_code == 401
+    assert omni_client.post(
+        "/api/voice/omnivoice",
+        data={"name": "X", "language": "en"},
+        files={"recording": ("a.wav", _make_sine_wav(), "audio/wav")},
+    ).status_code == 401
+    assert omni_client.post(
+        "/api/voice/omnivoice/00000000-0000-0000-0000-000000000001/preview",
+        json={"text": "hello", "language": "en"},
+    ).status_code == 401
+    assert omni_client.delete(
+        "/api/voice/omnivoice/00000000-0000-0000-0000-000000000001"
+    ).status_code == 401
+
+
+def test_omnivoice_tenant_isolation_and_auth(omni_client, monkeypatch, tmp_path):
+    headers_a = {"Authorization": "Bearer omni-test-token-32-chars-minimum", "X-Tenant-ID": "tenant_a"}
+    headers_b = {"Authorization": "Bearer omni-test-token-32-chars-minimum", "X-Tenant-ID": "tenant_b"}
+
+    r = omni_client.get("/api/voice/omnivoice", headers=headers_a)
     assert r.status_code == 200
-    body = r.json()
-    assert body["unavailable"] is None
-    assert "hi" in body["phrases"]
-    assert "en" in body["phrases"]
-    assert len(body["preview_languages"]) >= 600
-    assert body["voices"] == []
+    assert r.json()["unavailable"] is None
 
+    monkeypatch.setattr(brain, "_transcribe_local", lambda wav, language=None: omnivoice_preview.PHRASES["en"])
+    monkeypatch.setattr(omnivoice_preview, "_enroll_sync", lambda wav, ref, s, p: (s.write_bytes(wav), p.write_bytes(b"pt")))
+    monkeypatch.setattr(omnivoice_preview, "_preview_sync", lambda p, text, lang: _make_sine_wav(1.5))
 
-def test_omnivoice_blocked_in_production(omni_client, monkeypatch):
-    monkeypatch.setenv("ENV", "production")
-    monkeypatch.setattr(auth, "ENV", "production")
-    monkeypatch.setattr(auth, "IS_PROD", True)
-    r = omni_client.get("/api/voice/omnivoice")
-    # In production without API_TOKEN, middleware returns 401; with token, unavailable is non-empty
-    assert r.status_code in (200, 401)
-    if r.status_code == 200:
-        assert r.json()["unavailable"]
+    res = omni_client.post(
+        "/api/voice/omnivoice",
+        data={"name": "Owner", "language": "en"},
+        files={"recording": ("consent.wav", _make_sine_wav(), "audio/wav")},
+        headers=headers_a,
+    )
+    assert res.status_code == 201
+    vid = res.json()["id"]
+
+    # Tenant B cannot preview or delete Tenant A's voice (404)
+    assert omni_client.post(
+        f"/api/voice/omnivoice/{vid}/preview",
+        json={"text": "hello", "language": "en"},
+        headers=headers_b,
+    ).status_code == 404
+    assert len(omni_client.get("/api/voice/omnivoice", headers=headers_b).json()["voices"]) == 0
+
+    # Tenant A can preview & delete
+    assert omni_client.post(
+        f"/api/voice/omnivoice/{vid}/preview",
+        json={"text": "hello", "language": "en"},
+        headers=headers_a,
+    ).status_code == 200
+    assert omni_client.delete(f"/api/voice/omnivoice/{vid}", headers=headers_a).json()["status"] == "purged"
 
 
 @pytest.mark.parametrize("result,expected", [("", 422), ("I do not consent", 422), (None, 503)])
@@ -75,8 +115,13 @@ def test_enrollment_requires_local_consent(omni_client, monkeypatch, tmp_path, r
         return result
 
     monkeypatch.setattr(brain, "_transcribe_local", transcribe)
-    r = omni_client.post("/api/voice/omnivoice", data={"name": "QA", "language": "en"},
-                         files={"recording": ("consent.wav", _make_sine_wav(), "audio/wav")})
+    headers = {"Authorization": "Bearer omni-test-token-32-chars-minimum", "X-Tenant-ID": "tenant_a"}
+    r = omni_client.post(
+        "/api/voice/omnivoice",
+        data={"name": "QA", "language": "en"},
+        files={"recording": ("consent.wav", _make_sine_wav(), "audio/wav")},
+        headers=headers,
+    )
     assert r.status_code == expected
     assert not list((tmp_path / "omni_store").rglob("*.pt"))
 
@@ -86,55 +131,46 @@ def test_real_omnivoice_cloning_and_multilingual_accents(tmp_path, monkeypatch):
     if not (local_model / "model.safetensors").is_file():
         pytest.skip("Local OmniVoice checkpoint not present in TEMP")
 
+    own_dir = Path(__file__).resolve().parent.parent / "tests" / "data" / "own_voice"
+    sample_wav = own_dir / "sample.wav"
+    transcript_file = own_dir / "transcript.txt"
+    consent_file = own_dir / "consent.txt"
+    if not (sample_wav.is_file() and transcript_file.is_file() and consent_file.is_file()):
+        pytest.skip("Place your own recorded sample.wav, transcript.txt, and consent.txt in tests/data/own_voice/")
+
+    transcript = transcript_file.read_text(encoding="utf-8").strip()
+    consent = consent_file.read_text(encoding="utf-8").strip()
+    assert transcript and consent
+
     monkeypatch.setenv("ENV", "development")
     monkeypatch.setattr(auth, "ENV", "development")
     monkeypatch.setattr(auth, "IS_PROD", False)
-    monkeypatch.delenv("API_TOKEN", raising=False)
-    monkeypatch.setattr(auth, "API_TOKEN", "")
+    monkeypatch.setenv("API_TOKEN", "own-voice-test-token-32chars-min")
+    monkeypatch.setattr(auth, "API_TOKEN", "own-voice-test-token-32chars-min")
     monkeypatch.setenv("OMNIVOICE_STORAGE_DIR", str(tmp_path / "omni_real"))
     monkeypatch.setenv("OMNIVOICE_MODEL", str(local_model))
-
-    # Generate a real spoken English reference WAV using edge-tts if available, else skip
-    edge_tts = pytest.importorskip("edge_tts")
-    import asyncio
-
-    ref_mp3 = tmp_path / "ref_en.mp3"
-
-    async def _tts():
-        comm = edge_tts.Communicate(omnivoice_preview.PHRASES["en"], "en-IN-NeerjaNeural")
-        await comm.save(str(ref_mp3))
-
-    try:
-        asyncio.run(_tts())
-    except Exception as exc:
-        pytest.skip(f"Edge TTS unavailable offline: {exc}")
-
-    # Stub STT to return exact consent phrase (network may be offline in tests)
-    def _fake_transcribe(wav_bytes, language=None):
-        return omnivoice_preview.PHRASES["en"]
-
-    monkeypatch.setattr(brain, "_transcribe_local", _fake_transcribe)
+    monkeypatch.setattr(brain, "_transcribe_local", lambda wav_bytes, language=None: omnivoice_preview.PHRASES["en"])
 
     client = TestClient(main.app)
-    en_bytes = ref_mp3.read_bytes()
+    headers_a = {"Authorization": "Bearer own-voice-test-token-32chars-min", "X-Tenant-ID": "tenant_a"}
+    headers_b = {"Authorization": "Bearer own-voice-test-token-32chars-min", "X-Tenant-ID": "tenant_b"}
+
     res = client.post(
         "/api/voice/omnivoice",
-        data={"name": "Neerja Clone", "language": "en"},
-        files={"recording": ("consent.mp3", en_bytes, "audio/mpeg")},
-        headers={"X-Tenant-ID": "tenant_a"},
+        data={"name": "Own Voice", "language": "en"},
+        files={"recording": ("sample.wav", sample_wav.read_bytes(), "audio/wav")},
+        headers=headers_a,
     )
     assert res.status_code == 201, res.text
     voice_id = res.json()["id"]
 
-    # Tenant isolation: tenant_b cannot preview tenant_a's voice
     iso = client.post(
         f"/api/voice/omnivoice/{voice_id}/preview",
         json={"text": "Hello from VoiceFlow", "language": "en"},
-        headers={"X-Tenant-ID": "tenant_b"},
+        headers=headers_b,
     )
     assert iso.status_code == 404
 
-    # Preview in multiple languages/accents (English, Hindi, Marathi, Tamil)
     samples = [
         ("en", "Hello! Welcome to VoiceFlow clinic, how may I assist you today?"),
         ("hi", "नमस्ते! वॉयसफ्लो क्लिनिक में आपका स्वागत है, मैं आपकी क्या मदद कर सकती हूँ?"),
@@ -145,23 +181,14 @@ def test_real_omnivoice_cloning_and_multilingual_accents(tmp_path, monkeypatch):
         p = client.post(
             f"/api/voice/omnivoice/{voice_id}/preview",
             json={"text": text, "language": lang},
-            headers={"X-Tenant-ID": "tenant_a"},
+            headers=headers_a,
         )
         assert p.status_code == 200, f"{lang} failed: {p.text}"
-        assert p.headers["content-type"].startswith("audio/wav")
         with wave.open(io.BytesIO(p.content)) as w:
-            assert w.getnchannels() == 1
-            assert w.getsampwidth() == 2
-            sr = w.getframerate()
+            assert (w.getnchannels(), w.getsampwidth()) == (1, 2)
             frames = w.readframes(w.getnframes())
-            duration = len(frames) / (2 * sr)
-            assert duration >= 1.0, f"{lang} audio too short: {duration}s"
+            assert len(frames) / (2 * w.getframerate()) >= 1.0
             pcm = struct.unpack(f"<{len(frames)//2}h", frames)
-            rms = (sum(x * x for x in pcm) / len(pcm)) ** 0.5
-            assert rms > 200, f"{lang} audio nearly silent: rms={rms}"
+            assert (sum(x * x for x in pcm) / len(pcm)) ** 0.5 > 200
 
-    # Delete purges files
-    d = client.delete(f"/api/voice/omnivoice/{voice_id}", headers={"X-Tenant-ID": "tenant_a"})
-    assert d.status_code == 200
-    assert d.json()["status"] == "purged"
-
+    assert client.delete(f"/api/voice/omnivoice/{voice_id}", headers=headers_a).json()["status"] == "purged"

@@ -157,7 +157,7 @@ def _preview_sync(prompt_path: Path, text: str, language: str) -> bytes:
 
 
 @router.get("")
-async def workspace(tenant: str = Depends(auth.require_principal)):
+async def workspace(tenant: str = Depends(auth.require_strict_principal)):
     folder = _private_dir(tenant)
     voices = []
     for meta_file in sorted(folder.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
@@ -180,7 +180,7 @@ async def enroll(
     name: str = Form(..., min_length=1, max_length=80),
     language: ConsentLanguage = Form(...),
     recording_file: UploadFile = File(..., alias="recording"),
-    tenant: str = Depends(auth.require_principal),
+    tenant: str = Depends(auth.require_strict_principal),
 ):
     if reason := unavailable_reason():
         raise HTTPException(403, reason)
@@ -191,18 +191,13 @@ async def enroll(
     if not 3.0 <= seconds <= 12.1:
         raise HTTPException(422, "Record between 3 and 12 seconds of clear speech.")
 
-    # Verify consent phrase if STT is configured; otherwise fall back to displayed phrase
-    ref_text = PHRASES[language]
     try:
-        transcript = await brain.transcribe(wav, "consent.wav", language_hint=language)
-        if transcript and _words(transcript) != _words(PHRASES[language]):
-            raise HTTPException(422, "The recording must contain the displayed consent phrase. Please try again.")
-        if transcript:
-            ref_text = transcript
-    except HTTPException:
-        raise
+        ref_text = await asyncio.to_thread(brain._transcribe_local, wav, language=language)
     except Exception as exc:
-        log.warning("Consent STT check skipped (%s); using displayed phrase as ref_text", exc)
+        log.exception("Local consent transcription failed")
+        raise HTTPException(503, "The local consent transcription model is unavailable. Please retry.") from exc
+    if _words(ref_text) != _words(PHRASES[language]):
+        raise HTTPException(422, "The recording must contain the displayed consent phrase. Please try again.")
 
     voice_id = str(uuid4())
     folder = _private_dir(tenant)
@@ -243,7 +238,7 @@ class Preview(BaseModel):
 async def preview(
     voice_id: UUID,
     payload: Preview,
-    tenant: str = Depends(auth.require_principal),
+    tenant: str = Depends(auth.require_strict_principal),
 ):
     if reason := unavailable_reason():
         raise HTTPException(403, reason)
@@ -269,7 +264,7 @@ async def preview(
 @router.delete("/{voice_id}")
 async def remove(
     voice_id: UUID,
-    tenant: str = Depends(auth.require_principal),
+    tenant: str = Depends(auth.require_strict_principal),
 ):
     folder = _private_dir(tenant)
     for ext in (".wav", ".pt", ".json"):
