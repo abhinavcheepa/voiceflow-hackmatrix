@@ -20,7 +20,6 @@ import {
   Pause,
   Play,
   Radio,
-  CheckCircle2,
   XCircle,
   X,
   Cpu,
@@ -28,7 +27,7 @@ import {
   GitCommit,
 } from "lucide-react";
 import { Logo } from "./ui.jsx";
-import { useApi, post, getApiToken, login, logout } from "./api.js";
+import { useApi, post, login, logout } from "./api.js";
 import { connectEvents, disconnectEvents } from "./events.js";
 
 const groups = [
@@ -139,24 +138,38 @@ function SystemFooter() {
   );
 }
 
-function TokenModal({ open, onClose }) {
-  const [tokenInput, setTokenInput] = useState(getApiToken());
-  const [saved, setSaved] = useState(false);
+function TokenModal({ onClose }) {
+  const [tokenInput, setTokenInput] = useState("");
+  const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState("");
 
-  if (!open) return null;
+  async function submit(event) {
+    event.preventDefault();
+    if (!tokenInput.trim() || signingIn) return;
+    setAuthError("");
+    setSigningIn(true);
+    try {
+      await login(tokenInput.trim());
+      onClose();
+    } catch (err) {
+      setAuthError(err.message || "Login failed");
+    } finally {
+      setSigningIn(false);
+    }
+  }
 
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-md rounded-2xl border border-line bg-panel p-6 shadow-2xl">
+      <form onSubmit={submit} role="dialog" aria-modal="true" aria-labelledby="token-title" className="w-full max-w-md rounded-2xl border border-line bg-panel p-6 shadow-2xl">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2.5">
             <div className="grid size-9 place-items-center rounded-xl bg-violet/15 ring-1 ring-violet/40">
               <Key className="size-4 text-violet-soft" />
             </div>
-            <h3 className="font-semibold text-white">API Authentication Token</h3>
+            <h3 id="token-title" className="font-semibold text-white">API Authentication Token</h3>
           </div>
           <button
+            type="button" aria-label="Close" disabled={signingIn}
             onClick={onClose}
             className="rounded-lg p-1.5 text-dim transition hover:bg-panel-2 hover:text-white"
           >
@@ -165,63 +178,43 @@ function TokenModal({ open, onClose }) {
         </div>
 
         <p className="mt-3 text-xs leading-relaxed text-dim">
-          When <code className="rounded bg-panel-2 px-1 text-violet-soft">API_TOKEN</code> is set in your backend <code className="text-dim">.env</code>, all API routes and live events require this Bearer token.
+          Use the <code className="rounded bg-panel-2 px-1 text-violet-soft">API_TOKEN</code> from <code>backend/.env</code> to sign in. If it is unset on your local development server, close this dialog to use the dashboard.
         </p>
 
         <div className="mt-4">
-          <label className="text-xs font-medium text-dim">Bearer Token</label>
+          <label htmlFor="owner-token" className="text-xs font-medium text-dim">Bearer Token</label>
           <input
+            id="owner-token"
             type="password"
             value={tokenInput}
+            disabled={signingIn}
             onChange={(e) => {
               setTokenInput(e.target.value);
-              setSaved(false);
+              setAuthError("");
             }}
             placeholder="Paste your API_TOKEN here"
             className="mt-1.5 w-full rounded-xl border border-line bg-panel-2 px-3.5 py-2.5 text-sm text-white placeholder-dim/40 outline-none focus:border-violet/50"
           />
         </div>
 
+        {authError && <p role="alert" className="mt-3 text-sm text-saffron">{authError}</p>}
         <div className="mt-5 flex items-center justify-between gap-3">
           <button
+            type="button" disabled={signingIn}
             onClick={async () => {
               await logout();
-              setTokenInput("");
-              setAuthError("");
-              setSaved(true);
-              setTimeout(() => {
-                setSaved(false);
-                window.location.reload();
-              }, 300);
+              window.location.reload();
             }}
             className="rounded-xl border border-line px-3.5 py-2 text-xs text-dim transition hover:bg-panel-2 hover:text-white"
           >
             Sign Out
           </button>
-          <div className="flex items-center gap-2">
-            {authError && <span className="text-xs text-saffron">{authError}</span>}
-            <button
-              onClick={async () => {
-                setAuthError("");
-                try {
-                  await login(tokenInput.trim());
-                  setSaved(true);
-                  setTimeout(() => {
-                    setSaved(false);
-                    onClose();
-                  }, 300);
-                } catch (err) {
-                  setAuthError(err.message || "Login failed");
-                }
-              }}
-              className="flex items-center gap-1.5 rounded-xl bg-violet px-4 py-2 text-xs font-medium text-white transition hover:bg-violet-soft"
-            >
-              {saved ? <CheckCircle2 className="size-3.5 text-aqua" /> : null}
-              {saved ? "Saved!" : "Save Token"}
-            </button>
-          </div>
+          <button type="submit" disabled={signingIn || !tokenInput.trim()}
+            className="rounded-xl bg-violet px-4 py-2 text-xs font-medium text-white transition hover:bg-violet-soft disabled:opacity-50">
+            {signingIn ? "Signing in…" : "Save Token"}
+          </button>
         </div>
-      </div>
+      </form>
     </div>
   );
 }
@@ -412,7 +405,7 @@ export default function AppShell() {
         ))}
       </div>
 
-      <TokenModal open={showAuthModal} onClose={() => setShowAuthModal(false)} />
+      {showAuthModal && <TokenModal onClose={() => setShowAuthModal(false)} />}
     </div>
   );
 }

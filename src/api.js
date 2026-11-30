@@ -8,6 +8,17 @@ export const API = import.meta.env.VITE_API_URL ?? "";
 // In-memory short-lived session token (never persisted in localStorage or VITE_* bundle).
 // Primary session persistence uses the HttpOnly vf_session cookie set by POST /api/auth/login.
 let _memoryToken = "";
+let _csrfToken = "";
+
+function readCsrfCookie() {
+  if (typeof document === "undefined") return "";
+  const match = document.cookie.match(/(?:^|;\s*)vf_csrf=([^;]+)/);
+  return match ? decodeURIComponent(match[1]) : "";
+}
+
+export function getCsrfToken() {
+  return _csrfToken || readCsrfCookie();
+}
 
 export function getApiToken() {
   return _memoryToken;
@@ -18,26 +29,67 @@ export function setApiToken(token) {
   window.dispatchEvent(new CustomEvent("voiceflow:token-change"));
 }
 
-export async function login(token, tenantId = "default") {
-  const r = await fetch(`${API}/api/auth/login`, {
+export async function getBootstrapStatus(tenantId = "default") {
+  const r = await fetch(`${API}/api/auth/bootstrap/status?tenant_id=${encodeURIComponent(tenantId)}`, {
+    credentials: "include",
+  });
+  if (!r.ok) return { bootstrapped: true, apiTokenConfigured: true };
+  return r.json();
+}
+
+export async function bootstrapOwner(passphrase, tenantId = "default") {
+  const r = await fetch(`${API}/api/auth/bootstrap`, {
     method: "POST",
     credentials: "include",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ token, tenant_id: tenantId }),
+    body: JSON.stringify({ passphrase, tenant_id: tenantId }),
   });
+  const data = await r.json().catch(() => null);
   if (!r.ok) {
-    const detail = await r.json().catch(() => null);
-    throw new Error(detail?.detail ?? `${r.status} ${r.statusText}`);
+    throw new Error(typeof data?.detail === "string" ? data.detail : `Bootstrap failed (HTTP ${r.status})`);
   }
-  const data = await r.json();
-  setApiToken(data.sessionToken || "");
+  _csrfToken = data.csrfToken || "";
+  setApiToken(data.sessionToken);
+  window.dispatchEvent(new CustomEvent("voiceflow:refresh"));
+  return data;
+}
+
+export async function login(token, tenantId = "default") {
+  let r;
+  try {
+    r = await fetch(`${API}/api/auth/login`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token, passphrase: token, tenant_id: tenantId }),
+      signal: AbortSignal.timeout(20000),
+    });
+  } catch (err) {
+    if (err.name === "TimeoutError" || err.name === "AbortError") {
+      throw new Error("The VoiceFlow API took too long to respond. Check the backend and try again.");
+    }
+    throw new Error("Cannot reach the VoiceFlow API. Check that the backend is running and reachable from this dashboard.");
+  }
+  const data = await r.json().catch(() => null);
+  if (!r.ok) {
+    if (typeof data?.detail === "string") throw new Error(data.detail);
+    throw new Error(`Sign-in failed (HTTP ${r.status}). Check the backend and try again.`);
+  }
+  if (data?.authenticated !== true || !data.sessionToken) {
+    throw new Error("The dashboard received an unexpected sign-in response. Check that /api routes to the VoiceFlow backend.");
+  }
+  _csrfToken = data.csrfToken || "";
+  setApiToken(data.sessionToken);
   window.dispatchEvent(new CustomEvent("voiceflow:refresh"));
   return data;
 }
 
 export async function logout() {
+  const csrf = getCsrfToken();
+  const headers = csrf ? { "X-CSRF-Token": csrf } : {};
   _memoryToken = "";
-  await fetch(`${API}/api/auth/logout`, { method: "POST", credentials: "include" }).catch(() => {});
+  _csrfToken = "";
+  await fetch(`${API}/api/auth/logout`, { method: "POST", credentials: "include", headers }).catch(() => {});
   window.dispatchEvent(new CustomEvent("voiceflow:token-change"));
 }
 
@@ -46,6 +98,13 @@ export async function requestResponse(path, options = {}) {
   const headers = { ...options.headers };
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
+  }
+  const method = (options.method || "GET").toUpperCase();
+  if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+    const csrf = getCsrfToken();
+    if (csrf && !headers["X-CSRF-Token"]) {
+      headers["X-CSRF-Token"] = csrf;
+    }
   }
 
   const r = await fetch(`${API}${path}`, { credentials: "include", ...options, headers });

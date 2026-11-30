@@ -306,6 +306,21 @@ CREATE TABLE IF NOT EXISTS auto_reply_decisions (
     created_at   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_decisions_created ON auto_reply_decisions(created_at);
+
+CREATE TABLE IF NOT EXISTS owner_credentials (
+    tenant_id     TEXT PRIMARY KEY,
+    password_hash TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    jti        TEXT PRIMARY KEY,
+    tenant_id  TEXT NOT NULL,
+    csrf_token TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_exp ON auth_sessions(expires_at);
 """
 
 # Outcomes that count toward the success rate on the dashboard.
@@ -2723,3 +2738,66 @@ def get_opt_outs() -> list[dict]:
     with connect() as conn:
         rows = conn.execute("SELECT phone, reason, created_at FROM opt_outs ORDER BY created_at DESC").fetchall()
         return [dict(r) for r in rows]
+
+
+def has_owner_credential(tenant_id: str = "default") -> bool:
+    """Return True if an owner passphrase hash has been bootstrapped for tenant_id."""
+    clean_tenant = (tenant_id or "default").strip() or "default"
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM owner_credentials WHERE tenant_id = ?", (clean_tenant,)
+        ).fetchone()
+        return bool(row)
+
+
+def get_owner_password_hash(tenant_id: str = "default") -> str | None:
+    """Return the stored Argon2id hash for tenant_id, or None if not bootstrapped."""
+    clean_tenant = (tenant_id or "default").strip() or "default"
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT password_hash FROM owner_credentials WHERE tenant_id = ?",
+            (clean_tenant,),
+        ).fetchone()
+        return str(row["password_hash"]) if row else None
+
+
+def create_owner_credential(tenant_id: str, password_hash: str) -> bool:
+    """Atomically store the first-owner credential hash. Returns False if already set."""
+    clean_tenant = (tenant_id or "default").strip() or "default"
+    now = datetime.now(timezone.utc).isoformat()
+    with connect() as conn:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO owner_credentials (tenant_id, password_hash, created_at) VALUES (?, ?, ?)",
+            (clean_tenant, password_hash, now),
+        )
+        return cur.rowcount == 1
+
+
+def store_auth_session(jti: str, tenant_id: str, csrf_token: str, expires_at: int) -> None:
+    """Persist a server-side session record for expiry and revocation checks."""
+    clean_tenant = (tenant_id or "default").strip() or "default"
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO auth_sessions (jti, tenant_id, csrf_token, expires_at, revoked_at) VALUES (?, ?, ?, ?, NULL)",
+            (jti, clean_tenant, csrf_token, int(expires_at)),
+        )
+
+
+def get_auth_session(jti: str) -> dict | None:
+    """Fetch a server-side session record by jti."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT jti, tenant_id, csrf_token, expires_at, revoked_at FROM auth_sessions WHERE jti = ?",
+            (jti,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def revoke_auth_session(jti: str) -> None:
+    """Mark a session revoked server-side so replay fails."""
+    import time as _time
+    with connect() as conn:
+        conn.execute(
+            "UPDATE auth_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE jti = ?",
+            (int(_time.time()), jti),
+        )

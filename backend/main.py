@@ -132,33 +132,124 @@ app.add_middleware(
 
 
 class LoginRequest(BaseModel):
-    token: str
+    token: str = ""
+    passphrase: str = ""
     tenant_id: str = "default"
 
 
-@app.post("/api/auth/login")
-def auth_login(payload: LoginRequest, response: Response) -> dict:
-    configured = auth._configured_api_token()
-    if configured:
-        if not payload.token or not auth.hmac.compare_digest(payload.token, configured):
-            raise HTTPException(401, "Invalid API token")
-    elif not payload.token.strip():
-        raise HTTPException(401, "Token required")
-    tok, ttl = auth.issue_session_token(payload.tenant_id)
+class BootstrapRequest(BaseModel):
+    passphrase: str
+    tenant_id: str = "default"
+
+
+def _set_session_cookies(response: Response, request: Request, tok: str, csrf_tok: str, ttl: int) -> None:
+    secure = auth.is_https_request(request)
     response.set_cookie(
         key=auth.SESSION_COOKIE_NAME,
         value=tok,
         max_age=ttl,
         httponly=True,
         samesite="lax",
+        secure=secure,
         path="/",
     )
-    return {"authenticated": True, "sessionToken": tok, "expiresIn": ttl, "tenantId": payload.tenant_id}
+    response.set_cookie(
+        key=auth.CSRF_COOKIE_NAME,
+        value=csrf_tok,
+        max_age=ttl,
+        httponly=False,
+        samesite="lax",
+        secure=secure,
+        path="/",
+    )
+
+
+@app.get("/api/auth/bootstrap/status")
+def auth_bootstrap_status(tenant_id: str = "default") -> dict:
+    return {
+        "bootstrapped": db.has_owner_credential(tenant_id),
+        "apiTokenConfigured": bool(auth._configured_api_token()),
+    }
+
+
+@app.post("/api/auth/bootstrap", status_code=201)
+def auth_bootstrap(payload: BootstrapRequest, request: Request, response: Response) -> dict:
+    passphrase = (payload.passphrase or "").strip()
+    if len(passphrase) < 12:
+        raise HTTPException(400, "Passphrase must be at least 12 characters")
+    if db.has_owner_credential(payload.tenant_id):
+        raise HTTPException(409, "Owner credential is already bootstrapped")
+    pw_hash = auth.hash_passphrase(passphrase)
+    if not db.create_owner_credential(payload.tenant_id, pw_hash):
+        raise HTTPException(409, "Owner credential is already bootstrapped")
+    tok, csrf_tok, ttl = auth.issue_session(payload.tenant_id)
+    _set_session_cookies(response, request, tok, csrf_tok, ttl)
+    return {
+        "bootstrapped": True,
+        "authenticated": True,
+        "sessionToken": tok,
+        "csrfToken": csrf_tok,
+        "expiresIn": ttl,
+        "tenantId": payload.tenant_id,
+    }
+
+
+@app.post("/api/auth/login")
+def auth_login(payload: LoginRequest, request: Request, response: Response) -> dict:
+    rl_key = auth.login_rate_limit_key(request, payload.tenant_id)
+    retry_after = auth.check_login_rate_limit(rl_key)
+    if retry_after is not None:
+        raise HTTPException(
+            429,
+            "Too many failed login attempts. Try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    secret = (payload.passphrase or payload.token or "").strip()
+    stored_hash = db.get_owner_password_hash(payload.tenant_id)
+    configured = auth._configured_api_token()
+
+    valid = False
+    if secret:
+        if stored_hash and auth.verify_passphrase(secret, stored_hash):
+            valid = True
+        elif configured and auth.hmac.compare_digest(secret, configured):
+            valid = True
+
+    if not valid:
+        lockout = auth.record_login_failure(rl_key)
+        if lockout is not None:
+            raise HTTPException(
+                429,
+                "Too many failed login attempts. Try again later.",
+                headers={"Retry-After": str(lockout)},
+            )
+        if not stored_hash and not configured:
+            raise HTTPException(401, "Owner credential not bootstrapped and API_TOKEN not configured")
+        raise HTTPException(401, "Invalid credentials")
+
+    auth.clear_login_failures(rl_key)
+    tok, csrf_tok, ttl = auth.issue_session(payload.tenant_id)
+    _set_session_cookies(response, request, tok, csrf_tok, ttl)
+    return {
+        "authenticated": True,
+        "sessionToken": tok,
+        "csrfToken": csrf_tok,
+        "expiresIn": ttl,
+        "tenantId": payload.tenant_id,
+    }
 
 
 @app.post("/api/auth/logout")
-def auth_logout(response: Response) -> dict:
+def auth_logout(request: Request, response: Response) -> dict:
+    cookie_tok = request.cookies.get(auth.SESSION_COOKIE_NAME)
+    if cookie_tok:
+        auth.revoke_session_token(cookie_tok)
+    bearer_tok = auth._extract_token(request)
+    if bearer_tok:
+        auth.revoke_session_token(bearer_tok)
     response.delete_cookie(key=auth.SESSION_COOKIE_NAME, path="/")
+    response.delete_cookie(key=auth.CSRF_COOKIE_NAME, path="/")
     return {"authenticated": False}
 
 
