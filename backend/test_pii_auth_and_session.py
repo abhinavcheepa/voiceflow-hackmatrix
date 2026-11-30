@@ -106,6 +106,7 @@ def test_dashboard_login_cookie_session_and_logout(pii_client):
     assert contacts.status_code == 200
     assert any(c["id"] == 902 for c in contacts.json())
 
-    # Logout clears session
-    assert pii_client.post("/api/auth/logout").status_code == 200
+    # Logout requires CSRF token when cookie-authenticated and clears session
+    assert pii_client.post("/api/auth/logout").status_code == 403
+    assert pii_client.post("/api/auth/logout", headers={"X-CSRF-Token": body["csrfToken"]}).status_code == 200
     assert pii_client.get("/api/contacts").status_code == 401

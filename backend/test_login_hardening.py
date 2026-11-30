@@ -1,0 +1,151 @@
+"""Tests for F153 login hardening: Argon2id, rate limiting/lockout, cookie flags, CSRF, revocation, bootstrap."""
+
+import time
+import pytest
+from fastapi.testclient import TestClient
+
+import auth
+import db
+import main
+
+
+@pytest.fixture
+def hardened_client(tmp_path, monkeypatch):
+    test_db = str(tmp_path / "hardened.db")
+    monkeypatch.setattr(db, "DB_PATH", test_db)
+    monkeypatch.setenv("ENV", "production")
+    monkeypatch.setattr(auth, "ENV", "production")
+    monkeypatch.setattr(auth, "IS_PROD", True)
+    monkeypatch.delenv("API_TOKEN", raising=False)
+    monkeypatch.setattr(auth, "API_TOKEN", "")
+    auth.reset_login_rate_limits()
+    db.init()
+    return TestClient(main.app)
+
+
+def test_no_default_credential_and_first_owner_bootstrap(hardened_client):
+    c = hardened_client
+    st = c.get("/api/auth/bootstrap/status")
+    assert st.status_code == 200
+    assert st.json()["bootstrapped"] is False
+
+    # No hardcoded default credential allowed
+    for guess in ("admin", "password", "voiceflow", "123456", "default", "vf_master_token_prod_secure"):
+        r = c.post("/api/auth/login", json={"passphrase": guess})
+        assert r.status_code in (401, 429)
+    auth.reset_login_rate_limits()
+
+    # Too-short passphrase rejected
+    bad = c.post("/api/auth/bootstrap", json={"passphrase": "short"})
+    assert bad.status_code == 400
+
+    # Valid first-owner bootstrap
+    ok = c.post("/api/auth/bootstrap", json={"passphrase": "correct-horse-battery-staple"})
+    assert ok.status_code == 201
+    body = ok.json()
+    assert body["bootstrapped"] is True
+    assert body["authenticated"] is True
+    assert body["csrfToken"]
+
+    stored_hash = db.get_owner_password_hash("default")
+    assert stored_hash is not None
+    assert stored_hash.startswith("$argon2id$")
+
+    # Second bootstrap attempt blocked with 409
+    dup = c.post("/api/auth/bootstrap", json={"passphrase": "another-long-passphrase-123"})
+    assert dup.status_code == 409
+
+
+def test_rate_limit_and_lockout_on_failed_logins(hardened_client, monkeypatch):
+    c = hardened_client
+    monkeypatch.setattr(auth, "LOGIN_MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(auth, "LOGIN_LOCKOUT_SECONDS", 60)
+
+    c.post("/api/auth/bootstrap", json={"passphrase": "owner-secret-passphrase-99"})
+    c.cookies.clear()
+
+    assert c.post("/api/auth/login", json={"passphrase": "wrong-1"}).status_code == 401
+    assert c.post("/api/auth/login", json={"passphrase": "wrong-2"}).status_code == 401
+    locked = c.post("/api/auth/login", json={"passphrase": "wrong-3"})
+    assert locked.status_code == 429
+    assert int(locked.headers["Retry-After"]) >= 1
+
+    # Even valid passphrase is blocked while locked out
+    still_locked = c.post("/api/auth/login", json={"passphrase": "owner-secret-passphrase-99"})
+    assert still_locked.status_code == 429
+
+    # Clearing/expiring lockout allows valid login
+    auth.reset_login_rate_limits()
+    ok = c.post("/api/auth/login", json={"passphrase": "owner-secret-passphrase-99"})
+    assert ok.status_code == 200
+    assert ok.json()["authenticated"] is True
+
+
+def test_cookie_flags_secure_on_https(hardened_client):
+    c = hardened_client
+    r = c.post(
+        "/api/auth/bootstrap",
+        json={"passphrase": "https-owner-passphrase-123"},
+        headers={"X-Forwarded-Proto": "https"},
+    )
+    assert r.status_code == 201
+    set_cookies = r.headers.get_list("set-cookie")
+    sess_cookie = [h for h in set_cookies if h.startswith(f"{auth.SESSION_COOKIE_NAME}=")][0]
+    csrf_cookie = [h for h in set_cookies if h.startswith(f"{auth.CSRF_COOKIE_NAME}=")][0]
+    assert "HttpOnly" in sess_cookie
+    assert "SameSite=lax" in sess_cookie or "samesite=lax" in sess_cookie.lower()
+    assert "Secure" in sess_cookie
+    assert "HttpOnly" not in csrf_cookie
+    assert "Secure" in csrf_cookie
+
+
+def test_csrf_protection_and_server_side_revocation(hardened_client):
+    c = hardened_client
+    boot = c.post("/api/auth/bootstrap", json={"passphrase": "csrf-and-revocation-pass-1"})
+    assert boot.status_code == 201
+    sess_tok = boot.json()["sessionToken"]
+    csrf_tok = boot.json()["csrfToken"]
+
+    # Cookie-authenticated state-changing request without CSRF fails 403
+    no_csrf = c.post("/api/agents", json={"name": "A", "prompt": "P", "greeting": "G"})
+    assert no_csrf.status_code == 403
+
+    # Wrong CSRF fails 403
+    bad_csrf = c.post(
+        "/api/agents",
+        json={"name": "A", "prompt": "P", "greeting": "G"},
+        headers={"X-CSRF-Token": "wrong-token"},
+    )
+    assert bad_csrf.status_code == 403
+
+    # Valid CSRF succeeds
+    ok = c.post(
+        "/api/agents",
+        json={"name": "Test Agent", "prompt": "Helpful", "greeting": "Hello"},
+        headers={"X-CSRF-Token": csrf_tok},
+    )
+    assert ok.status_code == 200
+
+    # Logout requires CSRF when cookie-authenticated, and revokes session server-side
+    bad_logout = c.post("/api/auth/logout")
+    assert bad_logout.status_code == 403
+
+    good_logout = c.post("/api/auth/logout", headers={"X-CSRF-Token": csrf_tok})
+    assert good_logout.status_code == 200
+
+    # Replaying revoked session cookie or Bearer session token fails 401
+    replay_cookie = c.get("/api/calls", cookies={auth.SESSION_COOKIE_NAME: sess_tok})
+    assert replay_cookie.status_code == 401
+
+    replay_bearer = c.get("/api/calls", headers={"Authorization": f"Bearer {sess_tok}"})
+    assert replay_bearer.status_code == 401
+
+
+def test_session_expiry_rejected(hardened_client, monkeypatch):
+    c = hardened_client
+    c.post("/api/auth/bootstrap", json={"passphrase": "expiry-test-passphrase-123"})
+    c.cookies.clear()
+    expired_tok, _csrf, _ttl = auth.issue_session("default", ttl_seconds=-10)
+    r = c.get("/api/calls", headers={"Authorization": f"Bearer {expired_tok}"})
+    assert r.status_code == 401
+
