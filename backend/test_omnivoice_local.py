@@ -67,6 +67,20 @@ def test_omnivoice_blocked_in_production(omni_client, monkeypatch):
         assert r.json()["unavailable"]
 
 
+@pytest.mark.parametrize("result,expected", [("", 422), ("I do not consent", 422), (None, 503)])
+def test_enrollment_requires_local_consent(omni_client, monkeypatch, tmp_path, result, expected):
+    def transcribe(audio, language):
+        if result is None:
+            raise RuntimeError("Recognizer offline")
+        return result
+
+    monkeypatch.setattr(brain, "_transcribe_local", transcribe)
+    r = omni_client.post("/api/voice/omnivoice", data={"name": "QA", "language": "en"},
+                         files={"recording": ("consent.wav", _make_sine_wav(), "audio/wav")})
+    assert r.status_code == expected
+    assert not list((tmp_path / "omni_store").rglob("*.pt"))
+
+
 def test_real_omnivoice_cloning_and_multilingual_accents(tmp_path, monkeypatch):
     local_model = Path(tempfile.gettempdir()) / "voiceflow-omni-qa-model"
     if not (local_model / "model.safetensors").is_file():
@@ -96,10 +110,10 @@ def test_real_omnivoice_cloning_and_multilingual_accents(tmp_path, monkeypatch):
         pytest.skip(f"Edge TTS unavailable offline: {exc}")
 
     # Stub STT to return exact consent phrase (network may be offline in tests)
-    async def _fake_transcribe(wav_bytes, filename="consent.wav", language_hint=None):
+    def _fake_transcribe(wav_bytes, language=None):
         return omnivoice_preview.PHRASES["en"]
 
-    monkeypatch.setattr(brain, "transcribe", _fake_transcribe)
+    monkeypatch.setattr(brain, "_transcribe_local", _fake_transcribe)
 
     client = TestClient(main.app)
     en_bytes = ref_mp3.read_bytes()

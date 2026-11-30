@@ -52,3 +52,8 @@ screenshots/
 *.patch
 
 .held_out_eval_lock
+
+# User-recorded own-voice reference fixtures & accent eval outputs (never commit voice samples)
+tests/data/own_voice/*
+!tests/data/own_voice/README.md
+eval_outputs/
