@@ -1,0 +1,5 @@
+# Development-only OmniVoice dependencies (excluded from production backend/Dockerfile)
+# omnivoice code: Apache-2.0 | pretrained weights: CC-BY-NC (non-commercial)
+omnivoice==0.2.1
+# transformers: Apache-2.0
+transformers==5.3.0
