@@ -168,6 +168,7 @@ def test_vad_short_audio_rejected():
 def test_white_noise_stt_segments_dropped(monkeypatch):
     """White noise returns high no_speech_prob/low logprob segments dropped by verbose_json filter."""
     monkeypatch.setattr(brain, "GROQ_KEY", "gsk_dummy_test_key")
+    monkeypatch.setattr(brain, "ALLOW_EXTERNAL_STT", True)
     monkeypatch.setattr(brain, "stt_backend", lambda: "groq")
 
     async def mock_post(client, url, headers=None, files=None, data=None, timeout=None):

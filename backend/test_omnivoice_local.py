@@ -39,6 +39,7 @@ def omni_client(tmp_path, monkeypatch):
     monkeypatch.setenv("API_TOKEN", "omni-test-token-32-chars-minimum")
     monkeypatch.setattr(auth, "API_TOKEN", "omni-test-token-32-chars-minimum")
     monkeypatch.setenv("OMNIVOICE_STORAGE_DIR", str(tmp_path / "omni_store"))
+    monkeypatch.setattr(omnivoice_preview, "find_spec", lambda name: object() if name == "omnivoice" else None)
     db_path = str(tmp_path / "omni_test.db")
     monkeypatch.setattr(db, "DB_PATH", db_path)
     db.init()

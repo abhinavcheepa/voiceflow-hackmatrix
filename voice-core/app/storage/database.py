@@ -98,9 +98,12 @@ async def init_db():
                 session.add(t1)
                 await session.commit()
             key_h = hash_api_key(settings.VOICE_CORE_API_KEY)
-            q_k = select(TenantApiKey).where(TenantApiKey.key_hash == key_h)
+            q_k = select(TenantApiKey).where(
+                (TenantApiKey.key_hash == key_h) | (TenantApiKey.id == "key_test_default")
+            )
             res_k = await session.execute(q_k)
-            if not res_k.scalars().first():
+            existing_k = res_k.scalars().first()
+            if not existing_k:
                 k1 = TenantApiKey(
                     id="key_test_default",
                     tenant_id="test_tenant_01",
@@ -109,6 +112,9 @@ async def init_db():
                     is_active=True
                 )
                 session.add(k1)
+                await session.commit()
+            elif existing_k.key_hash != key_h:
+                existing_k.key_hash = key_h
                 await session.commit()
     await validate_stock_mappings()
 
