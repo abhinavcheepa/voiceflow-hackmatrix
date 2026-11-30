@@ -262,7 +262,7 @@ async def test_voice_cloning_and_consent_lifecycle(monkeypatch):
         # 3. Synthesize with cloned voice - produces real TTS output (tts_<random>.ogg), indexed in audio_assets
         from app.api.v1 import tts as tts_api
         with monkeypatch.context() as m:
-            m.setattr(tts_api.tts_router, "chatterbox", _FakeTTSProvider("chatterbox_local"))
+            m.setattr(tts_api.tts_router, "chatterbox", _FakeTTSProvider("chatterbox_gpu"))
             tts_resp = await client.post(
                 "/v1/tts",
                 headers=AUTH_HEADERS,
