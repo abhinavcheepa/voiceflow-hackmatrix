@@ -75,20 +75,35 @@ def test_omnivoice_tenant_isolation_and_auth(omni_client, monkeypatch, tmp_path)
 
     r = omni_client.get("/api/voice/omnivoice", headers=headers_a)
     assert r.status_code == 200
-    assert r.json()["unavailable"] is None
+    ws = r.json()
+    assert ws["unavailable"] is None
+    ch_id = ws["challenges"]["en"]
+    phrase = ws["phrases"]["en"]
 
-    monkeypatch.setattr(brain, "_transcribe_local", lambda wav, language=None: omnivoice_preview.PHRASES["en"])
+    monkeypatch.setattr(brain, "_transcribe_local", lambda wav, language=None: phrase)
     monkeypatch.setattr(omnivoice_preview, "_enroll_sync", lambda wav, ref, s, p: (s.write_bytes(wav), p.write_bytes(b"pt")))
     monkeypatch.setattr(omnivoice_preview, "_preview_sync", lambda p, text, lang: _make_sine_wav(1.5))
 
     res = omni_client.post(
         "/api/voice/omnivoice",
-        data={"name": "Owner", "language": "en"},
+        data={"name": "Owner", "language": "en", "challenge_id": ch_id},
         files={"recording": ("consent.wav", _make_sine_wav(), "audio/wav")},
         headers=headers_a,
     )
     assert res.status_code == 201
-    vid = res.json()["id"]
+    created = res.json()
+    vid = created["id"]
+    assert len(created["audio_hash"]) == 64
+    assert created["consented_at"]
+
+    # Reusing the same challenge_id must fail
+    reuse = omni_client.post(
+        "/api/voice/omnivoice",
+        data={"name": "Owner2", "language": "en", "challenge_id": ch_id},
+        files={"recording": ("consent.wav", _make_sine_wav(), "audio/wav")},
+        headers=headers_a,
+    )
+    assert reuse.status_code == 422
 
     # Tenant B cannot preview or delete Tenant A's voice (404)
     assert omni_client.post(
@@ -98,13 +113,23 @@ def test_omnivoice_tenant_isolation_and_auth(omni_client, monkeypatch, tmp_path)
     ).status_code == 404
     assert len(omni_client.get("/api/voice/omnivoice", headers=headers_b).json()["voices"]) == 0
 
-    # Tenant A can preview & delete
+    # Tenant A can preview, then revoke (403 on preview + deletes files), then purge
     assert omni_client.post(
         f"/api/voice/omnivoice/{vid}/preview",
         json={"text": "hello", "language": "en"},
         headers=headers_a,
     ).status_code == 200
+    rev = omni_client.post(f"/api/voice/omnivoice/{vid}/revoke", headers=headers_a)
+    assert rev.status_code == 200 and rev.json()["status"] == "revoked"
+    assert omni_client.post(
+        f"/api/voice/omnivoice/{vid}/preview",
+        json={"text": "hello", "language": "en"},
+        headers=headers_a,
+    ).status_code == 403
+    assert not (tmp_path / "omni_store" / "tenant_a" / f"{vid}.wav").exists()
+    assert not (tmp_path / "omni_store" / "tenant_a" / f"{vid}.pt").exists()
     assert omni_client.delete(f"/api/voice/omnivoice/{vid}", headers=headers_a).json()["status"] == "purged"
+    assert not (tmp_path / "omni_store" / "tenant_a" / f"{vid}.json").exists()
 
 
 @pytest.mark.parametrize("result,expected", [("", 422), ("I do not consent", 422), (None, 503)])
@@ -116,9 +141,10 @@ def test_enrollment_requires_local_consent(omni_client, monkeypatch, tmp_path, r
 
     monkeypatch.setattr(brain, "_transcribe_local", transcribe)
     headers = {"Authorization": "Bearer omni-test-token-32-chars-minimum", "X-Tenant-ID": "tenant_a"}
+    ch_id = omni_client.post("/api/voice/omnivoice/challenge", json={"language": "en"}, headers=headers).json()["challenge_id"]
     r = omni_client.post(
         "/api/voice/omnivoice",
-        data={"name": "QA", "language": "en"},
+        data={"name": "QA", "language": "en", "challenge_id": ch_id},
         files={"recording": ("consent.wav", _make_sine_wav(), "audio/wav")},
         headers=headers,
     )
