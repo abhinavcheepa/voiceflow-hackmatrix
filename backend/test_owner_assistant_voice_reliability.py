@@ -31,6 +31,7 @@ def clean_db(tmp_path, monkeypatch):
 
 def test_llm_429_retry_with_backoff_success(monkeypatch):
     """Mock 429 on first call, honoring Retry-After, succeeds on retry."""
+    monkeypatch.setattr(brain, "ALLOW_EXTERNAL_LLM", True)
     monkeypatch.setattr(brain, "CHAT_API_KEY", "test-key")
     attempts = 0
 
@@ -43,6 +44,9 @@ def test_llm_429_retry_with_backoff_success(monkeypatch):
 
         def json(self):
             return self._data
+
+        def raise_for_status(self):
+            pass
 
     async def fake_post(url, headers=None, json=None, timeout=None):
         nonlocal attempts
@@ -70,6 +74,7 @@ def test_llm_429_retry_with_backoff_success(monkeypatch):
 
 def test_llm_413_trimmed_retry_success(monkeypatch):
     """Mock 413 payload too large triggers message trimming and succeeds on retry."""
+    monkeypatch.setattr(brain, "ALLOW_EXTERNAL_LLM", True)
     monkeypatch.setattr(brain, "CHAT_API_KEY", "test-key")
     attempts = 0
     payloads_sent = []
@@ -83,6 +88,9 @@ def test_llm_413_trimmed_retry_success(monkeypatch):
 
         def json(self):
             return self._data
+
+        def raise_for_status(self):
+            pass
 
     async def fake_post(url, headers=None, json=None, timeout=None):
         nonlocal attempts

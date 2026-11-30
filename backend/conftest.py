@@ -86,3 +86,21 @@ def guard_no_prod_db_access():
         raise RuntimeError(
             f"TEST ISOLATION VIOLATION: db.DB_PATH was left pointing to production database '{PROD_DB_PATH}' after test execution!"
         )
+
+
+@pytest.fixture(autouse=True)
+def isolate_auth_and_voice_state(monkeypatch):
+    """Prevent module-level auth or voice circuit-breaker mutations from leaking across tests."""
+    import auth
+    import voice
+
+    orig_cb = voice.circuit_breaker
+    voice.circuit_breaker = voice.TTSCircuitBreaker()
+    orig_token = auth.API_TOKEN
+    orig_env = auth.ENV
+    orig_prod = auth.IS_PROD
+    yield
+    voice.circuit_breaker = orig_cb
+    auth.API_TOKEN = orig_token
+    auth.ENV = orig_env
+    auth.IS_PROD = orig_prod
