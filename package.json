@@ -5,8 +5,10 @@
   "scripts": {
     "dev": "vite",
     "phone": "vite --mode phone",
+    "prebuild": "node --test src/test_no_vite_secret.mjs",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:secrets": "node --test src/test_no_vite_secret.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.469.0",

@@ -26,6 +26,11 @@ calls: dict = {}
 
 def _fake(monkeypatch, convert_ok=True):
     calls.clear()
+    monkeypatch.setenv("VOICE_PROVIDER", "edge")
+    monkeypatch.setenv("ALLOW_EXTERNAL_TTS", "true")
+    monkeypatch.setattr(voice, "PROVIDER", "edge")
+    monkeypatch.setattr(voice, "ALLOW_EXTERNAL_TTS", True)
+    monkeypatch.setattr(voice, "circuit_breaker", voice.TTSCircuitBreaker())
     monkeypatch.setattr(cloning, "missing", lambda: None)
     monkeypatch.setattr(cloning, "enroll", lambda clips: calls.setdefault("enroll", clips) and "abc123")
     monkeypatch.setattr(cloning, "delete", lambda cid: calls.setdefault("deleted", cid))
@@ -38,7 +43,7 @@ def _fake(monkeypatch, convert_ok=True):
 
     monkeypatch.setattr(cloning, "convert", convert)
 
-    async def edge(text, vid, locale):
+    async def edge(text, vid, locale, prosody=None):
         calls["edge"] = vid
         return b"BASE"
 

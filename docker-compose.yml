@@ -5,20 +5,29 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8001:8000"
     env_file:
       - .env
     environment:
-      - ENV=production
+      - ENV=${ENV:-production}
+      - API_TOKEN=${API_TOKEN:-vf_master_token_prod_secure}
+      - WA_BRIDGE_TOKEN=${WA_BRIDGE_TOKEN:?WA_BRIDGE_TOKEN must be set in .env}
       - DB_PATH=/data/voiceflow.db
+      - RECORDINGS_DIR=/data/recordings
       - WA_BRIDGE_URL=http://wa-bridge:8100
+      - TRUSTED_PROXIES=${TRUSTED_PROXIES:-172.16.0.0/12,127.0.0.1/32}
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5174,http://localhost:5173,https://${DOMAIN:-localhost}}
     volumes:
-      # Persistent SQLite database volume - survives container upgrades & restarts
+      # Persistent SQLite database volume
       - voiceflow_data:/data
+      # Persistent audio recordings and cloned voice profiles
+      - recordings_data:/data/recordings
+      - voices_data:/data/clones
+      # Persistent HuggingFace model cache volume
+      - whisper_cache:/home/appuser/.cache/huggingface
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
-      interval: 30s
+      interval: 15s
       timeout: 5s
       retries: 3
       start_period: 10s
@@ -29,14 +38,25 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     ports:
-      - "8100:8100"
+      - "127.0.0.1:8100:8100"
     env_file:
       - .env
     environment:
+      - NODE_ENV=production
+      - BRIDGE_PORT=8100
       - BACKEND_URL=http://backend:8000
+      - WA_BRIDGE_TOKEN=${WA_BRIDGE_TOKEN:?WA_BRIDGE_TOKEN must be set in .env}
+      - BACKEND_API_TOKEN=${API_TOKEN:-vf_master_token_prod_secure}
     volumes:
-      # Persistent WhatsApp Web session - scan QR code once, stays authenticated
+      # Persistent WhatsApp Web session & credentials
       - wa_session:/app/.session
+      - wa_session_auth:/app/.wwebjs_auth
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8100/status"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     depends_on:
       - backend
 
@@ -56,23 +76,18 @@ services:
     depends_on:
       - backend
 
-  # --- Asterisk (Optional Telephony) ---
-  # Asterisk PBX requires network_mode: host so RTP UDP audio ports (10000-20000)
-  # pass through without Docker NAT overhead.
-  # If using a separate bare-metal or cloud Asterisk install, set ASTERISK_ARI_URL
-  # and ASTERISK_SIP_TRUNK in your .env pointing at that machine.
-  #
-  # asterisk:
-  #   image: andrius/asterisk:latest
-  #   network_mode: host
-  #   restart: unless-stopped
-  #   volumes:
-  #     - ./asterisk/etc:/etc/asterisk
-
 volumes:
   voiceflow_data:
     name: voiceflow_data
+  recordings_data:
+    name: voiceflow_recordings_data
+  voices_data:
+    name: voiceflow_voices_data
+  whisper_cache:
+    name: voiceflow_whisper_cache
   wa_session:
     name: voiceflow_wa_session
+  wa_session_auth:
+    name: voiceflow_wa_session_auth
   caddy_data:
   caddy_config:

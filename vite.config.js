@@ -17,7 +17,22 @@ export default defineConfig(({ mode }) => {
   const phone = mode === "phone";
   return {
     plugins: [react(), tailwindcss(), ...(phone ? [basicSsl()] : [])],
-    server: { port: 5174, host: phone, proxy },
+    server: {
+      port: 5174,
+      host: phone ? true : "127.0.0.1",
+      proxy,
+      watch: {
+        ignored: [
+          "**/wa-bridge/**",
+          "**/backend/venv/**",
+          "**/*.db*",
+          "**/*.sqlite*",
+          "**/voiceflow.db*",
+          "**/.session/**",
+          "**/.wwebjs*/**",
+        ],
+      },
+    },
     preview: { proxy },
   };
 });

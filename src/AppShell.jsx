@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { NavLink, Outlet, Link } from "react-router-dom";
 import {
   LayoutDashboard,
@@ -20,12 +20,14 @@ import {
   Pause,
   Play,
   Radio,
-  CheckCircle2,
   XCircle,
   X,
+  Cpu,
+  Database,
+  GitCommit,
 } from "lucide-react";
 import { Logo } from "./ui.jsx";
-import { useApi, post, getApiToken, setApiToken } from "./api.js";
+import { useApi, post, login, logout, getBootstrapStatus, bootstrapOwner } from "./api.js";
 import { connectEvents, disconnectEvents } from "./events.js";
 
 const groups = [
@@ -58,6 +60,7 @@ const groups = [
       { to: "/app/agents", icon: Bot, label: "Agents" },
       { to: "/app/contacts", icon: Users, label: "Contacts" },
       { to: "/app/campaigns", icon: Megaphone, label: "Campaigns" },
+      { to: "/app/models", icon: Cpu, label: "Model Engine" },
       { to: "/app/voice-studio", icon: Mic, label: "Voice Studio" },
       { to: "/app/tests", icon: FlaskConical, label: "Tests" },
     ],
@@ -91,23 +94,95 @@ function VoiceProfile() {
   );
 }
 
-function TokenModal({ open, onClose }) {
-  const [tokenInput, setTokenInput] = useState(getApiToken());
-  const [saved, setSaved] = useState(false);
+function SystemFooter() {
+  const { data: sysInfo } = useApi("/api/system/info", null, 30000);
+  const isDocker = sysInfo?.instance === "docker";
+  const dbName = sysInfo?.db_path ?? "voiceflow.db";
+  const isDirty = sysInfo?.dirty === true;
 
-  if (!open) return null;
+  return (
+    <div className="mt-2.5 rounded-xl border border-line bg-panel-2/60 p-2.5 text-[10px] text-dim space-y-1.5">
+      <div className="flex items-center justify-between">
+        <span className="flex items-center gap-1 font-mono">
+          <Database className="size-3 text-aqua shrink-0" />
+          <span className="truncate max-w-[110px]" title={dbName}>
+            {dbName}
+          </span>
+        </span>
+        <span
+          className={`rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider ${
+            isDocker
+              ? "bg-blue-500/15 text-blue-400 border border-blue-500/30"
+              : "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30"
+          }`}
+          title={`Instance runtime: ${sysInfo?.instance || "local"}`}
+        >
+          {sysInfo?.instance || "local"}
+        </span>
+      </div>
+      <div className="flex items-center justify-between border-t border-line/40 pt-1 text-[9px]">
+        <span className="flex items-center gap-1 font-mono">
+          <GitCommit className="size-3 text-violet-soft shrink-0" />
+          <span className={isDirty ? "text-amber-400" : undefined}>
+            {sysInfo?.commit_hash || "git"}
+          </span>
+          {isDirty && (
+            <span className="rounded bg-amber-500/15 px-1 text-[8px] font-semibold text-amber-400 border border-amber-500/30" title="Uncommitted changes">
+              dirty
+            </span>
+          )}
+        </span>
+        <span className="text-dim/60 font-mono">v{sysInfo?.version || "1.0"}</span>
+      </div>
+    </div>
+  );
+}
+
+function TokenModal({ onClose }) {
+  const [tokenInput, setTokenInput] = useState("");
+  const [signingIn, setSigningIn] = useState(false);
+  const [authError, setAuthError] = useState("");
+  const [needsBootstrap, setNeedsBootstrap] = useState(false);
+
+  useEffect(() => {
+    getBootstrapStatus().then((st) => {
+      if (st && !st.bootstrapped && !st.apiTokenConfigured) {
+        setNeedsBootstrap(true);
+      }
+    }).catch(() => {});
+  }, []);
+
+  async function submit(event) {
+    event.preventDefault();
+    if (!tokenInput.trim() || signingIn) return;
+    setAuthError("");
+    setSigningIn(true);
+    try {
+      if (needsBootstrap) {
+        await bootstrapOwner(tokenInput.trim());
+      } else {
+        await login(tokenInput.trim());
+      }
+      onClose();
+    } catch (err) {
+      setAuthError(err.message || "Login failed");
+    } finally {
+      setSigningIn(false);
+    }
+  }
 
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-md rounded-2xl border border-line bg-panel p-6 shadow-2xl">
+      <form onSubmit={submit} role="dialog" aria-modal="true" aria-labelledby="token-title" className="w-full max-w-md rounded-2xl border border-line bg-panel p-6 shadow-2xl">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2.5">
             <div className="grid size-9 place-items-center rounded-xl bg-violet/15 ring-1 ring-violet/40">
               <Key className="size-4 text-violet-soft" />
             </div>
-            <h3 className="font-semibold text-white">API Authentication Token</h3>
+            <h3 id="token-title" className="font-semibold text-white">API Authentication Token</h3>
           </div>
           <button
+            type="button" aria-label="Close" disabled={signingIn}
             onClick={onClose}
             className="rounded-lg p-1.5 text-dim transition hover:bg-panel-2 hover:text-white"
           >
@@ -116,63 +191,52 @@ function TokenModal({ open, onClose }) {
         </div>
 
         <p className="mt-3 text-xs leading-relaxed text-dim">
-          When <code className="rounded bg-panel-2 px-1 text-violet-soft">API_TOKEN</code> is set in your backend <code className="text-dim">.env</code>, all API routes and live events require this Bearer token.
+          {needsBootstrap
+            ? "First-time setup: create an owner passphrase (12+ characters) to secure your dashboard."
+            : <>Use the <code className="rounded bg-panel-2 px-1 text-violet-soft">API_TOKEN</code> from <code>backend/.env</code> (or your owner passphrase) to sign in.</>}
         </p>
 
         <div className="mt-4">
-          <label className="text-xs font-medium text-dim">Bearer Token</label>
+          <label htmlFor="owner-token" className="text-xs font-medium text-dim">Bearer Token</label>
           <input
+            id="owner-token"
             type="password"
             value={tokenInput}
+            disabled={signingIn}
             onChange={(e) => {
               setTokenInput(e.target.value);
-              setSaved(false);
+              setAuthError("");
             }}
             placeholder="Paste your API_TOKEN here"
             className="mt-1.5 w-full rounded-xl border border-line bg-panel-2 px-3.5 py-2.5 text-sm text-white placeholder-dim/40 outline-none focus:border-violet/50"
           />
         </div>
 
+        {authError && <p role="alert" className="mt-3 text-sm text-saffron">{authError}</p>}
         <div className="mt-5 flex items-center justify-between gap-3">
           <button
-            onClick={() => {
-              setApiToken("");
-              setTokenInput("");
-              setSaved(true);
-              setTimeout(() => {
-                setSaved(false);
-                window.location.reload();
-              }, 400);
+            type="button" disabled={signingIn}
+            onClick={async () => {
+              await logout();
+              window.location.reload();
             }}
             className="rounded-xl border border-line px-3.5 py-2 text-xs text-dim transition hover:bg-panel-2 hover:text-white"
           >
-            Clear Token
+            Sign Out
           </button>
-          <div className="flex items-center gap-2">
-            <button
-              onClick={() => {
-                setApiToken(tokenInput.trim());
-                setSaved(true);
-                setTimeout(() => {
-                  setSaved(false);
-                  onClose();
-                  window.dispatchEvent(new CustomEvent("voiceflow:refresh"));
-                }, 400);
-              }}
-              className="flex items-center gap-1.5 rounded-xl bg-violet px-4 py-2 text-xs font-medium text-white transition hover:bg-violet-soft"
-            >
-              {saved ? <CheckCircle2 className="size-3.5 text-aqua" /> : null}
-              {saved ? "Saved!" : "Save Token"}
-            </button>
-          </div>
+          <button type="submit" disabled={signingIn || !tokenInput.trim()}
+            className="rounded-xl bg-violet px-4 py-2 text-xs font-medium text-white transition hover:bg-violet-soft disabled:opacity-50">
+            {signingIn ? "Signing in…" : "Save Token"}
+          </button>
         </div>
-      </div>
+      </form>
     </div>
   );
 }
 
 export default function AppShell() {
   const [showAuthModal, setShowAuthModal] = useState(false);
+  const authDismissedRef = useRef(false);
   const [sseConnected, setSseConnected] = useState(false);
   const [toggling, setToggling] = useState(false);
 
@@ -186,14 +250,22 @@ export default function AppShell() {
     connectEvents();
 
     const onStatus = (e) => setSseConnected(Boolean(e.detail?.connected));
-    const onUnauthorized = () => setShowAuthModal(true);
+    const onUnauthorized = () => {
+      if (!authDismissedRef.current) setShowAuthModal(true);
+    };
+    const onOpenAuth = () => {
+      authDismissedRef.current = false;
+      setShowAuthModal(true);
+    };
 
     window.addEventListener("voiceflow:sse-status", onStatus);
     window.addEventListener("voiceflow:unauthorized", onUnauthorized);
+    window.addEventListener("voiceflow:open-auth", onOpenAuth);
 
     return () => {
       window.removeEventListener("voiceflow:sse-status", onStatus);
       window.removeEventListener("voiceflow:unauthorized", onUnauthorized);
+      window.removeEventListener("voiceflow:open-auth", onOpenAuth);
       disconnectEvents();
     };
   }, []);
@@ -253,6 +325,7 @@ export default function AppShell() {
         </nav>
 
         <VoiceProfile />
+        <SystemFooter />
 
         <div className="mt-3 flex items-center justify-between border-t border-line/60 pt-3">
           <Link
@@ -356,7 +429,14 @@ export default function AppShell() {
         ))}
       </div>
 
-      <TokenModal open={showAuthModal} onClose={() => setShowAuthModal(false)} />
+      {showAuthModal && (
+        <TokenModal
+          onClose={() => {
+            authDismissedRef.current = true;
+            setShowAuthModal(false);
+          }}
+        />
+      )}
     </div>
   );
 }

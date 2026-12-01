@@ -19,6 +19,7 @@ import Stock from "./pages/Stock.jsx";
 import Bills from "./pages/Bills.jsx";
 import Learning from "./pages/Learning.jsx";
 import Evals from "./pages/Evals.jsx";
+import ModelHub from "./pages/ModelHub.jsx";
 
 createRoot(document.getElementById("root")).render(
   <StrictMode>
@@ -32,10 +33,12 @@ createRoot(document.getElementById("root")).render(
           <Route path="whatsapp" element={<WhatsApp />} />
           <Route path="bookings" element={<Bookings />} />
           <Route path="agents" element={<Agents />} />
+          <Route path="models" element={<ModelHub />} />
           <Route path="contacts" element={<Contacts />} />
           <Route path="campaigns" element={<Campaigns />} />
           <Route path="analytics" element={<Analytics />} />
-          <Route path="voice-studio" element={<VoiceStudio />} />`r`n          <Route path="voice" element={<Navigate to="/app/voice-studio" replace />} />
+          <Route path="voice-studio" element={<VoiceStudio />} />
+          <Route path="voice" element={<Navigate to="/app/voice-studio" replace />} />
           <Route path="stock" element={<Stock />} />
           <Route path="bills" element={<Bills />} />
           <Route path="learning" element={<Learning />} />
@@ -46,4 +49,3 @@ createRoot(document.getElementById("root")).render(
     </BrowserRouter>
   </StrictMode>,
 );
-

@@ -99,10 +99,10 @@ so switching back to `WHATSAPP_PROVIDER=meta` changes nothing else.
 | `GET /qr` | The QR as a PNG. The only route with no token check, so the dashboard can show it before anything is linked. |
 | `POST /send/text` | `{ to, text }` |
 | `POST /send/audio` | `{ to, audio_base64, mime }` — sent as a voice note |
-| `POST /logout` | Unlink the number |
+| `POST /sync` | `{ "full": true }` starts a history scan. Explicit `chats` and `messages` limits return a bounded history snapshot. |
+| `POST /logout` | Disconnect the session |
 
-Every route except `/qr` requires `X-Bridge-Token`. Without it, anything else
-running on the machine could send messages from your number.
+Sending, history sync and session changes require `X-Bridge-Token`.
 
 ## Environment
 
@@ -110,11 +110,15 @@ running on the machine could send messages from your number.
 | -------- | ------- | ------- |
 | `BRIDGE_PORT` | `8100` | Port for this service |
 | `BACKEND_URL` | `http://127.0.0.1:8000` | Where incoming messages are posted |
-| `BRIDGE_TOKEN` | *(empty)* | Shared secret. Empty disables the check — only safe on a laptop. |
+| `WA_BRIDGE_TOKEN` | *(required)* | Shared secret of at least 32 characters. Use the same value in the backend and bridge. |
 | `CHROME_PATH` | *(auto)* | Browser to drive. Auto-detects Chrome, then Edge, then Puppeteer's own. |
 
-## What it deliberately ignores
+## Dashboard history
 
-Group chats, status broadcasts, and our own messages. This agent answers
-one-to-one customer conversations; a bot replying inside a group is how numbers
-get reported.
+Connecting or reconnecting starts a background import of the history available
+to the linked device. Recent messages appear first. The bridge forwards live
+messages as they arrive and checks chat activity every 15 seconds to catch
+missed events. Phone-sent messages appear on the owner's side of the thread.
+Group conversations are read-only. Status updates, broadcasts and channels are
+excluded from the inbox. The backend applies its configured retention period
+and processes history without triggering replies.

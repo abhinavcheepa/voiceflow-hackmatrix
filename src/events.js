@@ -2,9 +2,10 @@ import { API, post } from "./api";
 
 let eventSource = null;
 let reconnectTimer = null;
-let backoffMs = 1000;
+let historyRefresh = null;
+let backoffMs = 500;
 let connecting = false;
-const MAX_BACKOFF = 15000;
+const MAX_BACKOFF = 2000;
 
 export async function connectEvents() {
   if (eventSource || connecting) return;
@@ -46,7 +47,16 @@ export async function connectEvents() {
       try {
         const data = JSON.parse(e.data);
         window.dispatchEvent(new CustomEvent("voiceflow:message_update", { detail: data }));
-        window.dispatchEvent(new CustomEvent("voiceflow:refresh"));
+        if (data.history) {
+          // A backfill can commit many pages per second. Refresh the dashboard
+          // during the import without issuing a GET for every committed page.
+          historyRefresh ??= setTimeout(() => {
+            historyRefresh = null;
+            window.dispatchEvent(new CustomEvent("voiceflow:refresh"));
+          }, 300);
+        } else {
+          window.dispatchEvent(new CustomEvent("voiceflow:refresh"));
+        }
       } catch (err) {
         console.warn("SSE parse error", err);
       }
@@ -88,6 +98,8 @@ function scheduleReconnect() {
 
 export function disconnectEvents() {
   clearTimeout(reconnectTimer);
+  clearTimeout(historyRefresh);
+  historyRefresh = null;
   if (eventSource) {
     eventSource.close();
     eventSource = null;
@@ -96,15 +108,17 @@ export function disconnectEvents() {
 
 // Global visibility listener: if app was backgrounded and woke up,
 // verify SSE connection and trigger fresh load
-if (typeof document !== "undefined") {
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") {
-      if (!eventSource || eventSource.readyState === EventSource.CLOSED) {
-        disconnectEvents();
-        connectEvents();
-      } else {
-        window.dispatchEvent(new CustomEvent("voiceflow:refresh"));
-      }
+if (typeof window !== "undefined") {
+  const triggerReconnect = () => {
+    if (!eventSource || eventSource.readyState === EventSource.CLOSED) {
+      disconnectEvents();
+      connectEvents();
+    } else {
+      window.dispatchEvent(new CustomEvent("voiceflow:refresh"));
     }
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") triggerReconnect();
   });
+  window.addEventListener("focus", triggerReconnect);
 }

@@ -1,0 +1,435 @@
+openapi: 3.0.3
+info:
+  title: VoiceFlow voice-core API
+  description: >
+    Dedicated self-hosted Speech-to-Text (STT), Text-to-Speech (TTS), and
+    consent-verified voice cloning microservice for VoiceFlow AI Indian SMB SaaS.
+  version: 1.0.0
+servers:
+  - url: http://voice-core.internal:8200
+    description: Internal Service Mesh Gateway
+
+security:
+  - ServiceBearerAuth: []
+    TenantHeader: []
+
+paths:
+  /health:
+    get:
+      summary: Microservice Liveness & Readiness Probe
+      operationId: getHealth
+      security: []
+      responses:
+        '200':
+          description: Service healthy and dependencies operational
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthStatus'
+        '503':
+          description: GPU memory exhausted or dependent store unreachable
+
+  /v1/providers:
+    get:
+      summary: List Provider Statuses and Circuit Breaker States
+      operationId: getProviders
+      responses:
+        '200':
+          description: Active provider status and latency metrics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProviderStatusResponse'
+
+  /v1/stt:
+    post:
+      summary: Speech-to-Text Transcription
+      operationId: transcribeAudio
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - file
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: Audio recording file (OGG, WAV, MP3, WebM)
+                language:
+                  type: string
+                  default: auto
+                  example: hi
+                temperature:
+                  type: number
+                  default: 0.0
+                prompt:
+                  type: string
+                  description: Lexical biasing vocabulary prompt
+                provider:
+                  type: string
+                  enum: [auto, faster-whisper, sarvam]
+                  default: auto
+      responses:
+        '200':
+          description: Transcription output
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/STTResponse'
+        '400':
+          $ref: '#/components/responses/ProblemDetailsError'
+        '422':
+          $ref: '#/components/responses/ProblemDetailsError'
+
+  /v1/tts:
+    post:
+      summary: Text-to-Speech Synthesis
+      operationId: synthesizeSpeech
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TTSRequest'
+      responses:
+        '200':
+          description: Audio stream binary
+          headers:
+            X-VoiceCore-Latency-Ms:
+              schema:
+                type: integer
+            X-VoiceCore-Provider:
+              schema:
+                type: string
+            X-VoiceCore-Watermarked:
+              schema:
+                type: boolean
+          content:
+            audio/ogg; codecs=opus:
+              schema:
+                type: string
+                format: binary
+            audio/mpeg:
+              schema:
+                type: string
+                format: binary
+            audio/wav:
+              schema:
+                type: string
+                format: binary
+        '403':
+          description: Unconsented or revoked voice clone usage
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+
+  /v1/voices:
+    get:
+      summary: List Tenant Voice Profiles
+      operationId: listVoices
+      responses:
+        '200':
+          description: Collection of registered voices
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  voices:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/VoiceProfile'
+
+  /v1/voices/clone:
+    post:
+      summary: Initiate Voice Cloning with Recorded Acoustic Consent
+      operationId: cloneVoice
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - name
+                - audio_sample
+                - consent_audio
+                - consent_text
+              properties:
+                name:
+                  type: string
+                  example: Ramesh Ji Kirana Owner
+                audio_sample:
+                  type: string
+                  format: binary
+                  description: 15-60 seconds of clean reference speech
+                consent_audio:
+                  type: string
+                  format: binary
+                  description: Spoken statutory consent declaration
+                consent_text:
+                  type: string
+                  description: Literal transcript of the consent statement
+                target_language:
+                  type: string
+                  default: hi-IN
+      responses:
+        '202':
+          description: Clone job enqueued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CloneJobAccepted'
+
+  /v1/voices/{voice_id}:
+    get:
+      summary: Get Voice Profile Detail
+      operationId: getVoice
+      parameters:
+        - name: voice_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoiceProfile'
+        '404':
+          $ref: '#/components/responses/ProblemDetailsError'
+    delete:
+      summary: Revoke Consent and Permanently Purge Voice
+      operationId: purgeVoice
+      parameters:
+        - name: voice_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Voice purged and consent revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  voice_id:
+                    type: string
+                  status:
+                    type: string
+                    example: purged
+                  embeddings_deleted:
+                    type: boolean
+                  consent_revoked_at:
+                    type: string
+                    format: date-time
+
+components:
+  securitySchemes:
+    ServiceBearerAuth:
+      type: http
+      scheme: bearer
+    TenantHeader:
+      type: apiKey
+      in: header
+      name: X-Tenant-ID
+
+  responses:
+    ProblemDetailsError:
+      description: Error returned in RFC 7807 Problem Details format
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+
+  schemas:
+    ProblemDetails:
+      type: object
+      required:
+        - type
+        - title
+        - status
+        - detail
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        code:
+          type: string
+        correlation_id:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+
+    HealthStatus:
+      type: object
+      properties:
+        status:
+          type: string
+          example: UP
+        version:
+          type: string
+        gpu_available:
+          type: boolean
+        gpu_memory_used_mb:
+          type: integer
+        redis_connected:
+          type: boolean
+        db_connected:
+          type: boolean
+
+    ProviderStatusResponse:
+      type: object
+      properties:
+        providers:
+          type: object
+          properties:
+            stt:
+              type: array
+              items:
+                type: object
+                properties:
+                  name:
+                    type: string
+                  type:
+                    type: string
+                  status:
+                    type: string
+                  circuit:
+                    type: string
+            tts:
+              type: array
+              items:
+                type: object
+                properties:
+                  name:
+                    type: string
+                  type:
+                    type: string
+                  status:
+                    type: string
+                  circuit:
+                    type: string
+
+    STTResponse:
+      type: object
+      required:
+        - text
+        - language
+        - duration_seconds
+        - latency_ms
+      properties:
+        text:
+          type: string
+        language:
+          type: string
+        language_probability:
+          type: number
+        duration_seconds:
+          type: number
+        provider_used:
+          type: string
+        latency_ms:
+          type: integer
+        words:
+          type: array
+          items:
+            type: object
+            properties:
+              word:
+                type: string
+              start:
+                type: number
+              end:
+                type: number
+
+    TTSRequest:
+      type: object
+      required:
+        - text
+        - voice_id
+      properties:
+        text:
+          type: string
+        voice_id:
+          type: string
+        language:
+          type: string
+          default: hi
+        speed:
+          type: number
+          default: 1.0
+        pitch:
+          type: number
+          default: 0.0
+        format:
+          type: string
+          enum: [ogg_opus, mp3, wav]
+          default: ogg_opus
+        sample_rate:
+          type: integer
+          default: 24000
+        watermark:
+          type: boolean
+          default: true
+        provider_preference:
+          type: array
+          items:
+            type: string
+
+    VoiceProfile:
+      type: object
+      properties:
+        voice_id:
+          type: string
+        tenant_id:
+          type: string
+        name:
+          type: string
+        type:
+          type: string
+          enum: [library, cloned]
+        status:
+          type: string
+          enum: [pending, processing, ready, failed, revoked]
+        consent_verified:
+          type: boolean
+        consent_timestamp:
+          type: string
+          format: date-time
+        languages:
+          type: array
+          items:
+            type: string
+        created_at:
+          type: string
+          format: date-time
+
+    CloneJobAccepted:
+      type: object
+      properties:
+        job_id:
+          type: string
+        voice_id:
+          type: string
+        status:
+          type: string
+        check_url:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+

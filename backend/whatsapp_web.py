@@ -14,27 +14,43 @@ import os
 
 import httpx
 
+import logging
+import os
+import hmac
+
+log = logging.getLogger("voiceflow.whatsapp_web")
+
 def get_bridge_url() -> str:
     return (os.getenv("WA_BRIDGE_URL") or "http://127.0.0.1:8100").rstrip("/")
-TOKEN = os.getenv("BRIDGE_SECRET") or os.getenv("WA_BRIDGE_TOKEN") or ""
 
+TOKEN = ""
+
+def get_bridge_token() -> str:
+    tok = os.getenv("WA_BRIDGE_TOKEN")
+    if not tok and os.getenv("BRIDGE_SECRET"):
+        log.warning("[DEPRECATION WARNING] BRIDGE_SECRET is deprecated; please use WA_BRIDGE_TOKEN instead.")
+        tok = os.getenv("BRIDGE_SECRET")
+    if not tok and TOKEN:
+        tok = TOKEN
+    return tok or ""
 
 def configured() -> bool:
     return bool(get_bridge_url())
 
 
 def _headers() -> dict:
-    return {"X-Bridge-Token": TOKEN} if TOKEN else {}
+    tok = get_bridge_token()
+    return {"X-Bridge-Token": tok} if tok else {}
 
 
 async def status() -> dict:
     """Link state: starting | qr | connected | disconnected | auth_failure."""
     try:
-        async with httpx.AsyncClient(timeout=5) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(2.0, connect=2.0)) as client:
             r = await client.get(f"{get_bridge_url()}/status", headers=_headers())
             r.raise_for_status()
             return r.json()
-    except httpx.HTTPError as e:
+    except Exception as e:
         # A bridge that isn't running is a normal state, not an error worth
         # failing the dashboard over.
         return {"status": "offline", "error": str(e), "qr": None, "me": None}
@@ -65,13 +81,20 @@ async def send_voice(to: str, audio: bytes, mime: str = "audio/mpeg") -> dict:
 
 
 async def sync(chats: int = 20, messages: int = 10) -> list[dict]:
-    """Recent one-to-one chats with their latest messages, newest chats first."""
+    """A bounded snapshot of the most recently active WhatsApp chats."""
     async with httpx.AsyncClient(timeout=120) as client:
         r = await client.post(
             f"{get_bridge_url()}/sync", headers=_headers(), json={"chats": chats, "messages": messages}
         )
         r.raise_for_status()
         return r.json().get("threads", [])
+
+
+async def start_sync() -> dict:
+    async with httpx.AsyncClient(timeout=10) as client:
+        r = await client.post(f"{get_bridge_url()}/sync", headers=_headers(), json={"full": True})
+        r.raise_for_status()
+        return r.json()
 
 
 async def logout() -> None:
@@ -88,6 +111,7 @@ def parse(payload: dict) -> dict:
     audio_b64 = payload.get("audio_base64")
     return {
         "id": payload.get("id"),
+        "at": payload.get("at"),
         "from": payload.get("from", ""),
         "name": payload.get("name"),
         "type": payload.get("type", "text"),

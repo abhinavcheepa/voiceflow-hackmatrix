@@ -1,0 +1,22 @@
+services:
+  backend:
+    environment:
+      VOICESTUDIO_URL: http://voicestudio:3900
+      VOICESTUDIO_API_KEY: ${VOICESTUDIO_API_KEY:?Set a dedicated VoiceStudio API key in .env}
+      VOICESTUDIO_PUBLIC_URL: ${VOICESTUDIO_PUBLIC_URL:-http://127.0.0.1:3900}
+
+  voicestudio:
+    image: ghcr.io/debpalash/voicestudio:0.5.8
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3900:3900"
+    environment:
+      OMNIVOICE_SERVER_MODE: "1"
+      OMNIVOICE_API_KEY: ${VOICESTUDIO_API_KEY:?Set a dedicated VoiceStudio API key in .env}
+      OMNIVOICE_DATA_DIR: /app/omnivoice_data
+      HF_HOME: /app/omnivoice_data/huggingface
+    volumes:
+      - studio_data:/app/omnivoice_data
+
+volumes:
+  studio_data:

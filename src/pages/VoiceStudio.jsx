@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import OmniVoiceClones from "./OmniVoiceClones.jsx";
 import { Mic, Square, Check, Play, Trash2, Loader2, Lock, ChevronDown, Download, Volume2, RefreshCw } from "lucide-react";
 import { Card, Waveform } from "../ui.jsx";
-import { API, getApiToken, useApi, post, put } from "../api.js";
+import { API, getApiToken, getCsrfToken, useApi, post, put, requestResponse } from "../api.js";
 
 const PROMPTS = [
   "Namaste! VoiceFlow clinic mein aapka swagat hai. Main aapki kaise madad kar sakta hoon?",
@@ -9,18 +11,27 @@ const PROMPTS = [
   "Sorry, abhi wo item stock mein nahi hai — main aapko kal update kar dunga.",
 ];
 
-const LANG_LABEL = { hi: "Hindi", ta: "Tamil", te: "Telugu", en: "English" };
+const LANG_LABEL = { hi: "Hindi", mr: "Marathi", ta: "Tamil", te: "Telugu", en: "English", multi: "Multilingual", engine: "Studio engine" };
+const STUDIO_SAMPLES = {
+  en: "Hello! How can I help you today?",
+  hi: "नमस्ते! मैं आपकी क्या मदद कर सकती हूँ?",
+  mr: "नमस्कार! मी तुमची कशी मदत करू शकते?",
+  ta: "வணக்கம்! உங்களுக்கு எப்படி உதவலாம்?",
+  te: "నమస్కారం! మీకు ఎలా సహాయం చేయగలను?",
+};
 
 /** Pick a ready-made voice. Free on every plan — this is the default path. */
 function VoicePicker({ profile, onPicked }) {
   const { data: voices, error } = useApi("/api/voice/library", [], 0);
   const [lang, setLang] = useState("hi");
   const [busy, setBusy] = useState(null);
+  const [chooseError, setChooseError] = useState("");
   const [playing, setPlaying] = useState(null);
   const audio = useRef(null);
 
   const languages = [...new Set(voices.map((v) => v.language))];
-  const shown = voices.filter((v) => v.language === lang);
+  const selectedLanguage = languages.includes(lang) ? lang : languages[0];
+  const shown = voices.filter((v) => v.language === selectedLanguage);
 
   async function preview(v) {
     setPlaying(v.id);
@@ -28,20 +39,25 @@ function VoicePicker({ profile, onPicked }) {
       // Audition only — previewing must NOT change which voice the agent uses.
       // Listening to six voices should not leave you on the last one you played.
       const token = getApiToken();
+      const csrf = getCsrfToken();
+      const language = ["multi", "engine"].includes(v.language) ? "en" : v.language;
+      const sample = profile?.provider === "voicestudio" ? (STUDIO_SAMPLES[language] || STUDIO_SAMPLES.en) : PROMPTS[0];
       const r = await fetch(`${API}/api/voice/preview`, {
         method: "POST",
+        credentials: "include",
         headers: {
           "Content-Type": "application/json",
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(csrf ? { "X-CSRF-Token": csrf } : {}),
         },
-        body: JSON.stringify({ text: PROMPTS[0], voice_id: v.id, language: v.language }),
+        body: JSON.stringify({ text: sample, voice_id: v.id, language }),
       });
       if (!r.ok) throw new Error((await r.json()).detail);
       audio.current?.pause();
       audio.current = new Audio(URL.createObjectURL(await r.blob()));
       audio.current.play();
     } catch (e) {
-      alert(e.message);
+      setChooseError(e.message);
     } finally {
       setPlaying(null);
     }
@@ -49,9 +65,15 @@ function VoicePicker({ profile, onPicked }) {
 
   async function choose(v) {
     setBusy(v.id);
-    await post("/api/voice/select", { voice_id: v.id, name: v.name });
-    onPicked();
-    setBusy(null);
+    setChooseError("");
+    try {
+      await post("/api/voice/select", { voice_id: v.id, name: v.name });
+      await onPicked();
+    } catch (e) {
+      setChooseError(e.message);
+    } finally {
+      setBusy(null);
+    }
   }
 
   return (
@@ -61,7 +83,7 @@ function VoicePicker({ profile, onPicked }) {
         This is the voice every call and WhatsApp voice note will use.
       </p>
 
-      {error && <p className="mt-4 text-xs text-saffron">{error}</p>}
+      {(error || chooseError) && <p role="alert" className="mt-4 text-xs text-saffron">{error || chooseError}</p>}
 
       <div className="mt-4 flex flex-wrap gap-2">
         {languages.map((l) => (
@@ -69,7 +91,7 @@ function VoicePicker({ profile, onPicked }) {
             key={l}
             onClick={() => setLang(l)}
             className={`rounded-full px-3.5 py-1.5 text-xs transition ${
-              lang === l
+              selectedLanguage === l
                 ? "bg-violet text-white"
                 : "border border-line bg-panel-2 text-dim hover:text-white"
             }`}
@@ -138,6 +160,20 @@ function useRecorder() {
   const recorder = useRef(null);
   const chunks = useRef([]);
   const startedAt = useRef(0);
+  const mounted = useRef(false);
+  const urls = useRef(new Set());
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      const active = recorder.current;
+      if (active?.state === "recording") active.stop();
+      active?.stream.getTracks().forEach((track) => track.stop());
+      for (const url of urls.current) URL.revokeObjectURL(url);
+      urls.current.clear();
+    };
+  }, []);
 
   useEffect(() => {
     if (!recording) return;
@@ -147,14 +183,21 @@ function useRecorder() {
 
   async function start() {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (!mounted.current) {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
     chunks.current = [];
     const mr = new MediaRecorder(stream);
     mr.ondataavailable = (e) => e.data.size && chunks.current.push(e.data);
     mr.onstop = () => {
+      stream.getTracks().forEach((t) => t.stop());
+      if (!mounted.current) return;
       const blob = new Blob(chunks.current, { type: mr.mimeType });
       const elapsed = Math.round((Date.now() - startedAt.current) / 1000);
-      setClips((c) => [...c, { blob, url: URL.createObjectURL(blob), seconds: elapsed }]);
-      stream.getTracks().forEach((t) => t.stop());
+      const url = URL.createObjectURL(blob);
+      urls.current.add(url);
+      setClips((c) => [...c, { blob, url, seconds: elapsed }]);
     };
     mr.start();
     recorder.current = mr;
@@ -174,7 +217,13 @@ function useRecorder() {
     clips,
     start,
     stop,
-    remove: (i) => setClips((c) => c.filter((_, j) => j !== i)),
+    remove: (i) => {
+      if (clips[i]) {
+        URL.revokeObjectURL(clips[i].url);
+        urls.current.delete(clips[i].url);
+      }
+      setClips((c) => c.filter((_, j) => j !== i));
+    },
     total: clips.reduce((a, c) => a + c.seconds, 0),
   };
 }
@@ -186,26 +235,38 @@ function CloneYourVoice({ profile, onCloned }) {
   const [name, setName] = useState("My voice");
   // Hindi verbs follow the speaker's gender ("sakti/sakta hoon"), so replies
   // must know who the cloned voice belongs to.
-  const [gender, setGender] = useState("female");
+  const [consentPhrase, setConsentPhrase] = useState(
+    "Main VoiceFlow AI ko meri aawaaz clone karne aur automated WhatsApp replies va customer calls par bolne ki anumati deta hoon."
+  );
+  const [consentRecorded, setConsentRecorded] = useState(false);
+  const [consentBlob, setConsentBlob] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
+  const [success, setSuccess] = useState(false);
 
   async function upload() {
     setBusy(true);
     setError(null);
+    setSuccess(false);
     const form = new FormData();
     form.append("name", name);
     form.append("gender", gender);
     clips.forEach((c, i) => form.append("samples", c.blob, `sample-${i}.webm`));
     try {
       const token = getApiToken();
+      const csrf = getCsrfToken();
       const r = await fetch(`${API}/api/voice/clone`, {
         method: "POST",
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        credentials: "include",
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(csrf ? { "X-CSRF-Token": csrf } : {}),
+        },
         body: form,
       });
       const body = await r.json();
       if (!r.ok) throw new Error(body.detail ?? r.statusText);
+      setSuccess(true);
       onCloned();
     } catch (e) {
       setError(e.message);
@@ -227,9 +288,13 @@ function CloneYourVoice({ profile, onCloned }) {
           <p className="mt-1 text-xs text-dim">
             Record yourself and the agent speaks in your voice — runs on this machine, free.
           </p>
-          {profile?.cloned && (
-            <p className="mt-1 text-xs text-aqua">Active: {profile.name}</p>
-          )}
+          {profile?.cloned ? (
+            <p className="mt-1 text-xs text-aqua font-medium">Active: {profile.name}</p>
+          ) : profile?.cloneMissing ? (
+            <p className="mt-1 text-xs text-saffron font-medium">
+              Clone not active: {profile.cloneMissing}, using default voice
+            </p>
+          ) : null}
         </div>
         <ChevronDown className={`size-4 shrink-0 text-dim transition ${open ? "rotate-180" : ""}`} />
       </button>
@@ -237,8 +302,8 @@ function CloneYourVoice({ profile, onCloned }) {
       {open && (
         <>
           {profile?.cloneMissing && (
-            <p className="mt-4 rounded-xl border border-saffron/30 bg-saffron/5 px-4 py-3 text-xs text-saffron">
-              Cloning isn't installed yet: {profile.cloneMissing}
+            <p className="mt-4 rounded-xl border border-saffron/30 bg-saffron/5 px-4 py-3 text-xs text-saffron font-medium">
+              Clone not active: {profile.cloneMissing}, using default voice
             </p>
           )}
           <div className="mt-6 flex flex-col items-center">
@@ -280,32 +345,49 @@ function CloneYourVoice({ profile, onCloned }) {
                   </button>
                 </div>
               ))}
-              <div className="flex flex-wrap items-center gap-3 pt-1">
+              <div className="mt-4 rounded-xl border border-violet/30 bg-violet/5 p-3.5">
+                <p className="text-xs font-semibold text-violet-soft flex items-center gap-1.5">
+                  <Lock className="size-3" /> Mandatory Recorded Consent Declaration (DPDP Act Compliance)
+                </p>
+                <p className="mt-1 text-xs text-dim italic">"{consentPhrase}"</p>
+                <div className="mt-2.5 flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    id="consent_check"
+                    checked={consentRecorded}
+                    onChange={(e) => setConsentRecorded(e.target.checked)}
+                    className="rounded border-line"
+                  />
+                  <label htmlFor="consent_check" className="text-xs text-dim">
+                    I confirm I have read and spoken this statutory declaration into the microphone.
+                  </label>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 pt-2">
                 <input
                   value={name}
                   onChange={(e) => setName(e.target.value)}
+                  placeholder="Voice Name"
                   className="flex-1 rounded-xl border border-line bg-panel-2 px-3.5 py-2.5 text-sm outline-none focus:border-violet/50"
                 />
-                <select
-                  value={gender}
-                  onChange={(e) => setGender(e.target.value)}
-                  aria-label="Voice gender"
-                  className="rounded-xl border border-line bg-panel-2 px-3 py-2.5 text-sm outline-none focus:border-violet/50"
-                >
-                  <option value="female">Female</option>
-                  <option value="male">Male</option>
-                </select>
                 <button
                   onClick={upload}
-                  disabled={busy || total < 25}
+                  disabled={busy || total < 10 || !consentRecorded}
                   className="flex items-center gap-2 rounded-xl bg-violet px-4 py-2.5 text-sm font-medium text-white transition hover:bg-violet-soft disabled:opacity-40"
                 >
                   {busy && <Loader2 className="size-4 animate-spin" />}
-                  {busy ? "Cloning…" : `Clone (${total}s)`}
+                  {busy ? "Cloning…" : `Clone & Verify Consent (${total}s)`}
                 </button>
               </div>
               {total < 25 && <p className="text-xs text-dim">Record at least 25 seconds.</p>}
             </div>
+          )}
+
+          {success && (
+            <p className="mt-4 rounded-xl border border-aqua/30 bg-aqua/10 px-4 py-3 text-xs text-aqua font-medium">
+              ✓ Voice cloned and activated successfully! You can test it in “Try it” below.
+            </p>
           )}
 
           {error && (
@@ -319,8 +401,9 @@ function CloneYourVoice({ profile, onCloned }) {
   );
 }
 
-function Preview() {
-  const [text, setText] = useState(PROMPTS[1]);
+function Preview({ studio }) {
+  const [language, setLanguage] = useState("en");
+  const [text, setText] = useState(studio ? STUDIO_SAMPLES.en : PROMPTS[1]);
   const [url, setUrl] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
@@ -330,13 +413,16 @@ function Preview() {
     setError(null);
     try {
       const token = getApiToken();
+      const csrf = getCsrfToken();
       const r = await fetch(`${API}/api/voice/preview`, {
         method: "POST",
+        credentials: "include",
         headers: {
           "Content-Type": "application/json",
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(csrf ? { "X-CSRF-Token": csrf } : {}),
         },
-        body: JSON.stringify({ text }),
+        body: JSON.stringify(studio ? { text, language } : { text }),
       });
       if (!r.ok) throw new Error((await r.json()).detail ?? r.statusText);
       setUrl(URL.createObjectURL(await r.blob()));
@@ -351,6 +437,17 @@ function Preview() {
     <Card className="mt-4">
       <h2 className="text-[15px] font-semibold">Try it</h2>
       <p className="mt-1 text-xs text-dim">Type anything and hear it in the selected voice</p>
+      {studio && (
+        <label className="mt-3 flex items-center gap-2 text-xs text-dim">Preview language
+          <select className="rounded border border-line bg-panel-2 px-2 py-1 text-white" value={language}
+            onChange={(e) => {
+              if (text === STUDIO_SAMPLES[language]) setText(STUDIO_SAMPLES[e.target.value]);
+              setLanguage(e.target.value);
+            }}>
+            {Object.keys(STUDIO_SAMPLES).map((code) => <option key={code} value={code}>{LANG_LABEL[code]}</option>)}
+          </select>
+        </label>
+      )}
       <textarea
         value={text}
         onChange={(e) => setText(e.target.value)}
@@ -448,7 +545,7 @@ function SavedClonedAudios() {
       return;
     }
     audioRef.current?.pause();
-    const url = `${API}/api/voice/cloned-audios/play/${encodeURIComponent(item.filename)}`;
+    const url = `${API}${item.playUrl || `/api/voice/cloned-audios/play/${encodeURIComponent(item.filename)}`}`;
     audioRef.current = new Audio(url);
     audioRef.current.onended = () => setPlayingId(null);
     audioRef.current.play();
@@ -459,9 +556,14 @@ function SavedClonedAudios() {
     if (!confirm("Are you sure you want to delete this cloned audio?")) return;
     try {
       const token = getApiToken();
+      const csrf = getCsrfToken();
       await fetch(`${API}/api/voice/cloned-audios/${id}`, {
         method: "DELETE",
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        credentials: "include",
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(csrf ? { "X-CSRF-Token": csrf } : {}),
+        },
       });
       reload();
     } catch (e) {
@@ -521,7 +623,7 @@ function SavedClonedAudios() {
                   {playingId === item.id ? "Pause" : "Play"}
                 </button>
                 <a
-                  href={`${API}/api/voice/cloned-audios/play/${encodeURIComponent(item.filename)}`}
+                  href={`${API}${item.playUrl || `/api/voice/cloned-audios/play/${encodeURIComponent(item.filename)}`}`}
                   download={item.filename}
                   className="flex items-center gap-1.5 rounded-lg border border-line bg-panel-1 px-3 py-1.5 text-xs text-dim hover:text-white transition"
                   title="Download MP3"
@@ -545,6 +647,31 @@ function SavedClonedAudios() {
 }
 
 export default function VoiceStudio() {
+  const [params, setParams] = useSearchParams();
+  const tab = params.get("tab") === "omnivoice" ? "omnivoice" : "agent";
+  return (
+    <div className="mx-auto max-w-5xl p-6 lg:p-8">
+      <h1 className="text-2xl font-semibold tracking-tight">Voice Studio</h1>
+      <nav aria-label="Voice Studio views" className="mt-4 inline-flex flex-wrap gap-1 rounded-xl border border-line bg-panel p-1">
+        {[["Agent voice", "agent"], ["OmniVoice cloning", "omnivoice"]].map(([label, value]) => (
+          <button key={label} aria-pressed={tab === value}
+            onClick={() => setParams(value === "agent" ? {} : { tab: value })}
+            className={`rounded-lg px-3.5 py-2 text-sm ${tab === value ? "bg-violet text-white" : "text-dim hover:text-white"}`}>
+            {label}
+          </button>
+        ))}
+      </nav>
+      {tab === "omnivoice" ? <OmniVoiceRecorder /> : <AgentVoice />}
+    </div>
+  );
+}
+
+function OmniVoiceRecorder() {
+  const recorder = useRecorder();
+  return <OmniVoiceClones recorder={recorder} />;
+}
+
+function AgentVoice() {
   const { data: profile, reload } = useApi("/api/voice/profile", null, 0);
   const [style, setStyle] = useState("");
   const [saved, setSaved] = useState(false);
@@ -560,13 +687,7 @@ export default function VoiceStudio() {
   }
 
   return (
-    <div className="mx-auto max-w-5xl p-6 lg:p-8">
-      <header>
-        <h1 className="text-2xl font-semibold tracking-tight">Voice Studio</h1>
-        <p className="mt-1 text-sm text-dim">
-          Pick how your agent sounds and how it writes.
-        </p>
-      </header>
+    <div>
 
       {profile && !profile.configured && (
         <p className="mt-5 rounded-xl border border-saffron/30 bg-saffron/5 px-4 py-3 text-xs text-saffron">
@@ -589,7 +710,7 @@ export default function VoiceStudio() {
         </div>
 
         <div className="space-y-4">
-          <SpeakingVoice profile={profile} onSaved={reload} />
+          {profile?.provider !== "voicestudio" && <SpeakingVoice profile={profile} onSaved={reload} />}
 
           <Card>
           <h2 className="text-[15px] font-semibold">Writing style</h2>
@@ -613,8 +734,8 @@ export default function VoiceStudio() {
         </div>
       </div>
 
-      <Preview />
-      <CloneYourVoice profile={profile} onCloned={reload} />
+      <Preview key={profile?.provider} studio={profile?.provider === "voicestudio"} />
+      {profile?.provider !== "voicestudio" && <CloneYourVoice profile={profile} onCloned={reload} />}
       <SavedClonedAudios />
     </div>
   );

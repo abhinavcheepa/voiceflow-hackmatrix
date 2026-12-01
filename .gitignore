@@ -37,10 +37,23 @@ docs/MITS_FE_Faculty_Database.md
 # call recordings, uploads and patches — customers' voices, files and diffs
 backend/recordings/
 recordings/
+voice-core/tests/data/*.mp3
+voice-core/tests/data/*.wav
+voice-core/tests/data/*.ogg
+voice-core/storage_data/
+voice-core/.coverage
 backend/uploads/
 uploads/
 screenshots/
 *.bak
+*.backup_*
 *.db-wal
 *.db-shm
 *.patch
+
+.held_out_eval_lock
+
+# User-recorded own-voice reference fixtures & accent eval outputs (never commit voice samples)
+tests/data/own_voice/*
+!tests/data/own_voice/README.md
+eval_outputs/

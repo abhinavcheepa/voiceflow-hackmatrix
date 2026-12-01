@@ -221,19 +221,101 @@ def _escalate_to_human(args: dict, ctx: dict) -> str:
 def _create_bill(args: dict, ctx: dict) -> str:
     name = (args.get("customer_name") or ctx.get("name") or "").strip()
     phone = (args.get("customer_phone") or ctx.get("phone") or "").strip()
+    total = float(args.get("total") or args.get("amount") or 0)
+    item_name = (args.get("item_name") or args.get("description") or "").strip()
+
+    # Rule (a): Do not create a bill until an amount or items exist.
+    if total <= 0 and not item_name and not name:
+        return "Amount missing. Ask the owner 'Kitne ka bill hai?' before creating the bill."
+
+    # Customer name resolution first
+    if name and not phone:
+        hits = find_contacts(name)
+        if hits:
+            name, phone = hits[0][1], hits[0][2]
+
     bill = db.create_bill(
         customer_name=name or None,
         customer_phone=phone or None,
         agent_id=ctx.get("agent_id"),
         channel=ctx.get("channel", "call"),
     )
-    # Store the bill id in ctx so subsequent add_bill_item calls find it.
     ctx["_active_bill_id"] = bill["id"]
+
+    # Rule (b): A spoken total is enough: creates or updates draft with total and one line item.
+    if total > 0:
+        desc = item_name or ("Stationery included" if "stationery" in item_name.lower() else "Bill item")
+        db.add_bill_item(bill["id"], desc, quantity=1, rate=total, gst_percent=0)
+        db.finalize_bill(bill["id"])
+        return f"Bill {bill['billNumber']} created for ₹{total:.0f} ({desc})" + (f" for {name}" if name else "") + "."
+
     return (
         f"Bill {bill['billNumber']} started"
         + (f" for {name}" if name else "")
         + ". Now ask the customer what items to add. For each item, ask name, quantity, and rate."
     )
+
+
+def _update_bill(args: dict, ctx: dict) -> str:
+    """Rule (c): Edit the pending or latest draft instead of creating a new bill."""
+    wanted = (args.get("bill_number") or "").strip().upper()
+    bill_id = None
+    if wanted:
+        match = next((b for b in db.get_bills(200) if b["billNumber"].upper() == wanted), None)
+        if match:
+            bill_id = match["id"]
+    if not bill_id:
+        bill_id = ctx.get("_active_bill_id")
+    if not bill_id:
+        drafts = [b for b in db.get_bills(10) if b.get("status") in ("draft", "final")]
+        if drafts:
+            bill_id = drafts[0]["id"]
+    if not bill_id:
+        return "No bill found to update. Ask 'Kitne ka bill hai?' first."
+
+    total = args.get("total") or args.get("amount")
+    item_name = (args.get("item_name") or args.get("description") or "").strip()
+    cust_name = (args.get("customer_name") or "").strip()
+    cust_phone = (args.get("customer_phone") or "").strip()
+
+    # Resolve customer by name if name given without phone
+    if cust_name and not cust_phone:
+        hits = find_contacts(cust_name)
+        if hits:
+            cust_name, cust_phone = hits[0][1], hits[0][2]
+        else:
+            return (f"{cust_name} naam ka contact nahi mila, number bataiye ya contact add karein. "
+                    f"No saved contact matches '{cust_name}'.")
+
+    # Mismatch check: when total != sum(items) on multiple items
+    bill = db.get_bill(bill_id)
+    if bill and total is not None:
+        items = bill.get("items") or []
+        items_sum = sum(float(i.get("amount") or (i.get("rate", 0) * i.get("quantity", 1))) for i in items)
+        float_total = float(total)
+        if items_sum > 0 and len(items) >= 2 and abs(float_total - items_sum) > 0.01:
+            diff = float_total - items_sum
+            other_reason = args.get("reason") or args.get("other_charges")
+            if other_reason or "other charges" in item_name.lower():
+                charge_name = other_reason or (item_name if item_name else "Other charges")
+                db.add_bill_item(bill_id, charge_name, quantity=1, rate=abs(diff), gst_percent=0)
+                db.finalize_bill(bill_id)
+                return f"Bill {bill['billNumber']} finalized: Total ₹{float_total:.0f} (including {charge_name} ₹{abs(diff):.0f})."
+            return f"Items ka jod {int(items_sum):,} hai, total {int(float_total):,} — {int(abs(diff)):,} aur kis cheez ke?"
+
+    updated = db.update_bill(
+        bill_id=bill_id,
+        total=float(total) if total is not None else None,
+        item_name=item_name or None,
+        customer_name=cust_name or None,
+        customer_phone=cust_phone or None,
+    )
+    if not updated:
+        return "Could not update bill."
+
+    ctx["_active_bill_id"] = updated["id"]
+    desc = item_name or ("Stationery included" if (item_name and "stationery" in item_name.lower()) else "updated")
+    return f"Bill {updated['billNumber']} updated: Total ₹{updated['total']:.0f} ({desc})."
 
 
 def _add_bill_item(args: dict, ctx: dict) -> str:
@@ -484,13 +566,39 @@ def _transfer_schema(squad: list[dict]) -> dict:
     }
 
 
-def schemas(ctx: dict | None) -> list[dict]:
+def owner_schemas_for_turn(heard: str = "") -> list[dict]:
+    all_schemas = _owner_schemas()
+    if not heard:
+        return all_schemas
+    h = heard.lower()
+    is_bill = bool(re.search(r"bill|banao|rupaye|rupees|amount|total|item|invoice|stationery|cement|kharcha", h))
+    is_stock = bool(re.search(r"stock|maal|inventory", h))
+    is_msg = bool(re.search(r"send|bhej|message|msg|whatsapp|wa|chat", h))
+    is_contact = bool(re.search(r"contact|number|phone|naam|name", h))
+
+    needed = set()
+    if is_bill:
+        needed |= {"create_bill", "update_bill", "add_bill_item", "finalize_bill", "send_bill", "find_contact"}
+    if is_stock:
+        needed |= {"add_stock_entry", "check_stock"}
+    if is_msg:
+        needed |= {"send_whatsapp", "start_whatsapp_chat", "find_contact", "auto_reply_settings"}
+    if is_contact:
+        needed |= {"find_contact"}
+
+    if not needed:
+        return all_schemas
+    return [s for s in all_schemas if s["function"]["name"] in needed]
+
+
+def schemas(ctx: dict | None, heard: str = "") -> list[dict]:
     """Tools offered on this turn. Transfer appears only when there is someone
     to transfer to — a tool that can never work just invites the model to try."""
     ctx = ctx or {}
     squad = ctx.get("squad")
+    heard_text = heard or ctx.get("_heard_text", "")
     return (SCHEMAS + ([_transfer_schema(squad)] if squad else [])
-            + (_owner_schemas() if ctx.get("owner") else []))
+            + (owner_schemas_for_turn(heard_text) if ctx.get("owner") else []))
 
 
 def _transfer_to_agent(args: dict, ctx: dict) -> str:
@@ -538,10 +646,11 @@ def _owner_schemas() -> list[dict]:
             "agent_name": {"type": "string", "enum": agents, "description": "Which agent talks. Default: the default agent"}},
            ["phone", "goal", "opening_message"]),
         fn("auto_reply_settings",
-           "Control which WhatsApp numbers the agent answers automatically. allow = the agent "
-           "replies to this person; block = stop replying to them; status = what is set; "
+           "Control which WhatsApp numbers the agent answers automatically. allow = add to allowlist; "
+           "remove/block = remove from allowlist / stop replying; status = view current allowlist; "
            "all_on/all_off = master switch. Changes settings only — sends nothing.",
-           {"action": {"type": "string", "enum": ["allow", "block", "status", "all_on", "all_off"]},
+           {"action": {"type": "string", "enum": ["allow", "remove", "block", "status", "all_on", "all_off"]},
+            "name": person,
             "phone": phone},
            ["action"]),
         fn("find_contact", "Look up a saved person's WhatsApp number by name.",
@@ -550,12 +659,29 @@ def _owner_schemas() -> list[dict]:
            "calls (with summaries), WhatsApp chats, or low stock.",
            {"kind": {"type": "string", "enum": ["bookings", "bills", "calls", "whatsapp", "low_stock"]}},
            ["kind"]),
+        fn("update_bill", "Update the pending or latest draft bill: change total amount, item name, or customer.",
+           {"bill_number": {"type": "string", "description": "e.g. BILL-0002; omit for latest/active draft"},
+            "total": {"type": "number", "description": "New total amount in rupees (e.g. 1000)"},
+            "item_name": {"type": "string", "description": "New item name or description (e.g. 'Stationery included')"},
+            "customer_name": person,
+            "customer_phone": phone},
+           []),
     ]
 
 
 def _spoken(phone: str) -> str:
     """Grouped for reading aloud: 919812345678 -> '91 98123 45678'."""
     return f"{phone[:-10]} {phone[-10:-5]} {phone[-5:]}".strip()
+
+
+def _mask_phone(phone: str) -> str:
+    """Masked for reading aloud and display: first 2 + last 4 digits (e.g. 98****3210)."""
+    digits = db._digits(phone)
+    if len(digits) >= 10:
+        return f"{digits[-10:-8]}****{digits[-4:]}"
+    elif len(digits) >= 6:
+        return f"{digits[:2]}****{digits[-4:]}"
+    return phone
 
 
 def _confirm(ctx: dict, name: str, args: dict, key: str, ask: str) -> str | None:
@@ -599,7 +725,8 @@ async def approve_pending(ctx: dict) -> str | None:
     result = run(pending["name"], pending["args"], ctx)
     if inspect.isawaitable(result):
         result = await result
-    ctx.pop("_pending", None)
+    if ctx.get("_pending") == pending:
+        ctx.pop("_pending", None)
     ctx.pop("_approved", None)
     return result
 
@@ -729,7 +856,8 @@ def _resolve(args: dict, ctx: dict) -> tuple[str, str, str | None]:
         return "", "", "Ask the owner who it is for — a name or a number."
     hits = find_contacts(who)
     if not hits:
-        return "", "", (f"No saved contact matches '{who}'. Ask the owner for the number, then "
+        return "", "", (f"{who} naam ka contact nahi mila, number bataiye ya contact add karein. "
+                        f"No saved contact matches '{who}'. Ask the owner for the number, then "
                         f"call again with the number AND name='{who}' — it gets saved for next time.")
     if len(hits) > 1 and hits[0][0] - hits[1][0] < 0.05:
         options = "; ".join(f"{n} ({_spoken(p)})" for _, n, p in hits)
@@ -739,8 +867,16 @@ def _resolve(args: dict, ctx: dict) -> tuple[str, str, str | None]:
 
 
 def _find_contact(args: dict, ctx: dict) -> str:
-    hits = find_contacts(args.get("name") or "")
-    return "\n".join(f"{n}: {_spoken(p)}" for _, n, p in hits) or "No saved contact by that name."
+    name = (args.get("name") or "").strip()
+    hits = find_contacts(name)
+    if not hits:
+        return f"{name} naam ka contact nahi mila, number bataiye ya contact add karein. No saved contact by that name."
+    lines = []
+    for _, n, p in hits:
+        digits = db._digits(p)
+        last4 = digits[-4:] if len(digits) >= 4 else digits
+        lines.append(f"{n} ka number 91 XXXXX {last4} par khatam hota hai, poora number dashboard mein hai.")
+    return "\n".join(lines)
 
 
 def _whatsapp_ready() -> str | None:
@@ -753,16 +889,18 @@ def _whatsapp_ready() -> str | None:
 async def _deliver(phone: str, text: str, ctx: dict, name: str | None = None) -> None:
     import whatsapp
 
-    await whatsapp.send_text(phone, text)
+    receipt = await whatsapp.send_text(phone, text)
     # Storing the message with the owner's name for this person also saves the
     # contact, so next time "Lavish bhai ko bhejo" works without the number.
-    db.add_message(phone, "us", "text", text, name=name or None)
+    db.add_message(phone, "us", "text", text, name=name or None, wa_id=whatsapp.receipt_id(receipt))
     # The call loop checks this before letting the agent say "bhej diya".
     ctx["_delivered_turn"] = ctx.get("_turn", 0)
 
 
 async def _send_whatsapp(args: dict, ctx: dict) -> str:
     phone, who, bad = _resolve(args, ctx)
+    if phone and db.is_opted_out(phone):
+        return f"Cannot send WhatsApp message to {who}: recipient has opted out (suppression list)."
     text = (args.get("message") or "").strip()
     if bad or not text:
         return bad or "What should the message say? Ask the owner."
@@ -772,6 +910,19 @@ async def _send_whatsapp(args: dict, ctx: dict) -> str:
                         f'{who} ko ye message bhejun: "{text}"?'):
         return gate
     await _deliver(phone, text, ctx, args.get("name"))
+    import time
+    contact_name = args.get("name")
+    if contact_name and not db.allowed(phone):
+        ask = f"Allow auto-reply for {contact_name} too?"
+        ctx["_pending"] = {
+            "key": f"allowlist:allow:{phone}",
+            "turn": ctx.get("_turn", 0),
+            "name": "auto_reply_settings",
+            "args": {"action": "allow", "phone": phone, "name": contact_name},
+            "ask": ask,
+            "ts": time.time(),
+        }
+        return f"Bhej diya — {who} ko message chala gaya. {ask}"
     return f"Bhej diya — {who} ko message chala gaya."
 
 
@@ -796,17 +947,25 @@ async def _send_bill(args: dict, ctx: dict) -> str:
         match = next((b for b in db.get_bills(200) if b["billNumber"].upper() == wanted), None)
         bill = db.get_bill(match["id"]) if match else None
     else:
-        bill_id = ctx.get("_active_bill_id") or next(iter(b["id"] for b in db.get_bills(1)), None)
+        bill_id = ctx.get("_active_bill_id")
         bill = db.get_bill(bill_id) if bill_id else None
     if not bill:
-        return "No such bill. Make one first (create_bill, add_bill_item, finalize_bill)."
+        return "No bill has been created yet. Ask the owner 'Kitne ka bill hai?' first."
     if bill["status"] == "draft":
         return "That bill is still open — call finalize_bill first, then send it."
     if err := _whatsapp_ready():
         return err
+
+    # Read-back: 'Bill BILL-000X, 1000 rupaye, Shivam Gupta ko bhejun?' with phone shown masked (first 2 + last 4)
+    masked_phone = _mask_phone(phone)
+    target_desc = who
+    if who and masked_phone not in who:
+        target_desc = f"{who} ({masked_phone})"
+    ask_msg = f"Bill {bill['billNumber']}, {int(bill['total'])} rupaye, {target_desc} ko bhejun?"
+
     if gate := _confirm(ctx, "send_bill", {**args, "bill_number": bill["billNumber"]},
                         f"bill:{phone}:{bill['billNumber']}",
-                        f"Bill {bill['billNumber']}, ₹{bill['total']:.0f}, {who} ko bhejun?"):
+                        ask_msg):
         return gate
     await _deliver(phone, _bill_text(bill), ctx, args.get("name"))
     return f"Bhej diya — bill {bill['billNumber']} (₹{bill['total']:.0f}) {who} ko."
@@ -814,6 +973,8 @@ async def _send_bill(args: dict, ctx: dict) -> str:
 
 async def _start_whatsapp_chat(args: dict, ctx: dict) -> str:
     phone, who, bad = _resolve(args, ctx)
+    if phone and db.is_opted_out(phone):
+        return f"Cannot start WhatsApp chat with {who}: recipient has opted out (suppression list)."
     goal = (args.get("goal") or "").strip()
     opening = (args.get("opening_message") or "").strip()
     if bad or not goal or not opening:
@@ -829,6 +990,19 @@ async def _start_whatsapp_chat(args: dict, ctx: dict) -> str:
         return gate
     db.assign_conversation(phone, agent.get("id"), goal, args.get("name"))
     await _deliver(phone, opening, ctx, args.get("name"))
+    import time
+    if not db.allowed(phone):
+        ask = f"Allow auto-reply for {who} too?"
+        ctx["_pending"] = {
+            "key": f"allowlist:allow:{phone}",
+            "turn": ctx.get("_turn", 0),
+            "name": "auto_reply_settings",
+            "args": {"action": "allow", "phone": phone, "name": who},
+            "ask": ask,
+            "ts": time.time(),
+        }
+        return (f"Ho gaya — {agent.get('name', 'agent')} ne {who} se WhatsApp par baat "
+                f"shuru kar di. {ask}")
     note = "" if db.auto_reply_global() else (
         " Dhyan dein: auto-reply abhi band hai, isliye unke jawab aapke liye rukenge.")
     return (f"Ho gaya — {agent.get('name', 'agent')} ne {who} se WhatsApp par baat "
@@ -856,34 +1030,37 @@ def _recent_activity(args: dict, ctx: dict) -> str:
 
 
 def _auto_reply_settings(args: dict, ctx: dict) -> str:
-    """Who the agent answers on WhatsApp. Pure settings — nothing is sent.
-
-    The owner once asked to "allow this number" and, with no tool for it, the
-    model "set it up" by messaging that number instead.
-    """
+    """Who the agent answers on WhatsApp. Pure settings — nothing is sent."""
+    import os
     action = args.get("action") or "status"
     if action == "status":
         allow = db.get_allowlist()
-        return ("Auto-reply is " + ("ON" if db.auto_reply_global() else "OFF") + " overall. "
+        mode = os.getenv("AUTO_REPLY_MODE", "allowlist").strip().lower()
+        return ("Auto-reply is " + ("ON" if db.auto_reply_global() else "OFF") + f" overall (mode: {mode}). "
                 + (f"Only these numbers get replies: {', '.join(_spoken(db.normalize_phone(a)) for a in allow)}."
-                   if allow else "Every number gets replies (no allowlist)."))
+                   if allow else ("No numbers in allowlist (nobody gets replies)." if mode == "allowlist" else "Every number gets replies (no allowlist).")))
     if action in ("all_on", "all_off"):
         db.set_auto_reply_global(action == "all_on")
         return "Ho gaya — auto-reply ab sabke liye " + ("chalu" if action == "all_on" else "band") + " hai."
     phone, who, bad = _resolve(args, ctx)
     if bad:
         return bad
-    if action == "allow":
-        allow = db.get_allowlist()
-        if allow and not db.allowed(phone):
-            db.set_allowlist([*allow, phone])
-        db.set_thread_auto_reply(phone, True)
+    if action in ("allow", "add"):
+        ask = f"{who} ko allowlist mein jodna hai — pakka?"
+        if gate := _confirm(ctx, "auto_reply_settings", args, f"allowlist:allow:{phone}", ask):
+            return gate
+        db.add_to_allowlist(phone)
+        db.set_auto_reply_for(phone, True)
         note = "" if db.auto_reply_global() else " Lekin auto-reply abhi sabke liye band hai — chalu karna ho to boliye."
         return f"Ho gaya — {who} ke messages ka jawab ab agent khud dega.{note}"
-    # "block": switch this thread off. The allowlist is left alone on purpose —
-    # removing its last number would empty it, and an empty list means EVERYONE.
-    db.set_thread_auto_reply(phone, False)
-    return f"Ho gaya — {who} ko ab agent jawab nahi dega; wo aapke liye rukega."
+    if action in ("remove", "block", "hatao"):
+        ask = f"{who} ko allowlist se hatana hai — pakka?"
+        if gate := _confirm(ctx, "auto_reply_settings", args, f"allowlist:remove:{phone}", ask):
+            return gate
+        db.remove_from_allowlist(phone)
+        db.set_auto_reply_for(phone, False)
+        return f"Ho gaya — {who} ko ab agent jawab nahi dega; wo aapke liye rukega."
+    return f"Unknown action '{action}'." 
 
 
 _OWNER_HANDLERS = {
@@ -893,6 +1070,7 @@ _OWNER_HANDLERS = {
     "recent_activity": _recent_activity,
     "find_contact": _find_contact,
     "auto_reply_settings": _auto_reply_settings,
+    "update_bill": _update_bill,
 }
 
 
@@ -913,7 +1091,7 @@ _HANDLERS = {
 # Tools that change real records. In a dry run (evals/simulations) they are
 # described, not executed — a test conversation must never create a booking.
 MUTATING = {"book_appointment", "escalate_to_human", "create_bill", "add_bill_item",
-            "finalize_bill", "add_stock_entry"}
+            "finalize_bill", "add_stock_entry", "update_bill"}
 
 
 def run(name: str, args: dict, ctx: dict) -> str:

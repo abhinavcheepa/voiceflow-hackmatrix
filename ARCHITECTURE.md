@@ -71,3 +71,34 @@ The backend and frontend ([WebCall.jsx](file:///c:/Users/PC/Desktop/all%20hacath
   - `DAILY_WEBCALL_MINUTES_BUDGET`: 120.0 -> 300.0 global minutes.
   - `PER_IP_DAILY_MINUTES`: 15.0 -> 30.0 minutes per IP (strictly below the global 300m limit).
   - `RATE_LIMIT_PER_IP`: 5 -> 50 calls per 10 minutes.
+
+---
+
+## 6. NVIDIA NIM Integration & Multimodal Vision Architecture
+
+### LLM Provider Failover Layer (`backend/brain.py`)
+- **Architecture**: OpenAI-compatible REST endpoints configured in priority order:
+  1. Primary Provider (e.g., Groq `openai/gpt-oss-20b`).
+  2. Groq secondary model (same key, handles model retirement / per-minute rate limits).
+  3. Optional NVIDIA NIM Layer (active when `NVIDIA_ENABLED=1`):
+     - `NVIDIA_KEY_LLM_1` (Primary Nemotron `nvidia/nemotron-3.5-lightning-30b-a3b`).
+     - `NVIDIA_KEY_LLM_2` (Failover Nemotron slot).
+     - Strict low-latency constraint: For voice turns, thinking deliberation is strictly OFF via `chat_template_kwargs={"enable_thinking": False}`.
+  4. General Fallback Provider (`FALLBACK_BASE_URL`, `FALLBACK_API_KEY`).
+- **Resilience**:
+  - `429` Rate limits trigger exponential backoff honoring `Retry-After`.
+  - Timeouts and `5xx` errors fall through cleanly to the next provider.
+  - Zero API keys in logs: `_rate_limit_reason` masks all `nvapi-*` patterns before logging.
+
+### WhatsApp Multimodal Vision & Privacy Boundary (`backend/vision.py`)
+- **Scope**: Exclusively handles inbound customer images (receipts, bills, product photos) over WhatsApp. **Strictly forbidden on voice turns**.
+- **Model**: `deepseek-ai/deepseek-v4.1-flash` via `https://integrate.api.nvidia.com/v1`.
+- **Privacy & Security Constraints**:
+  - **Opt-in per agent**: Disabled by default (`WHATSAPP_VISION_ENABLED=0`). When disabled, no image data ever leaves the local machine.
+  - **EXIF Stripping**: All JPEG/PNG EXIF metadata (GPS coordinates, camera models, device serials) is stripped via Pillow in-memory before transmission.
+  - **Payload Capping**: Images are capped at 2MB and resized to a maximum dimension of 1920px.
+  - **Grounded Pipeline**: Image OCR text is injected into the standard WhatsApp pipeline and strictly checked against the Knowledge Base (KB). Business facts cannot be hallucinated from image text alone.
+
+### Audio Model Catalog Verification (Part N2 & N3 Findings)
+- Live `/v1/models` catalog probes confirmed that `whisper-large-v3` and `magpie-tts-multilingual` are **Downloadable NIM containers** requiring local or private Kubernetes/Riva gRPC deployment, rather than public REST endpoints on `integrate.api.nvidia.com/v1`.
+- Production setup maintains **Groq Whisper** (`whisper-large-v3-turbo`) for low-latency STT and **Edge TTS / Cartesia** for voice playback.
