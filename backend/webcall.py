@@ -19,6 +19,7 @@ import re
 import time
 import uuid
 from datetime import datetime, timezone
+from typing import Any
 
 import brain
 import db
@@ -29,8 +30,8 @@ import voice
 
 log = logging.getLogger("voiceflow.webcall")
 
-BUSINESS_NAME = os.getenv("BUSINESS_NAME", "our business")
-OWNER_NAME = os.getenv("OWNER_NAME", "the owner")
+BUSINESS_NAME = os.getenv("BUSINESS_NAME", "")
+OWNER_NAME = os.getenv("OWNER_NAME", "")
 
 # Spoken conversation needs a different brief from WhatsApp: no formatting, no
 # lists, and short enough that the caller isn't left waiting.
@@ -39,42 +40,27 @@ CALL_PROMPT = """You are answering a phone call for {business}, on behalf of {ow
 {persona}
 
 - Reply in the SAME language the caller used. Never switch.
-- This is speech, not text. One or two short sentences. No bullet points, no
-  emoji, no markdown, no numbered lists.
-- Only state facts given above. If a fact was not given to you, you do not
-  know it. Never guess.
+- This is speech, not text. Strictly ONE or TWO short sentences (maximum 20 words).
+  No bullet points, no markdown, no numbered lists.
+  You may use at most one emoji per reply (emojis are automatically converted to vocal tone).
+  Never write out descriptions of emojis like 'smiling face' or '*smile*'.
+- Only state facts given above. If a fact was not given to you, you do not know it. Never guess.
+- NEVER list out features, services, or tools. If asked what you can do, answer in one short sentence.
+- If the caller says goodbye, close warmly in one short line.
+"""
 
-You have NO access to a calendar, booking system or stock list. You cannot see
-what is free. So:
-- Never say a specific time, date or item IS available or IS booked.
-- When someone asks for a time, take down their name and the time they want,
-  and tell them it will be confirmed shortly. Do not confirm it yourself.
-- Opening hours are not availability. "We are open until 7" is fine;
-  "7 o'clock is free" is not.
+DRISHTY_CALL_PROMPT = """You are answering a live audio phone call as Drishty.
 
-CAPABILITIES — you can do these using your tools:
-
-1. BILLING: When the caller says "bill banao", "invoice banao", "bill create karo",
-   or anything about making a bill:
-   - Use create_bill first (ask customer name)
-   - Then for each item, use add_bill_item (ask name, quantity, rate)
-   - Keep adding items until they say "bas", "done", "ho gaya"
-   - Then use finalize_bill to complete
-   - Read out the total to the customer
-
-2. STOCK MANAGEMENT: When the caller says "stock entry karo", "maal aaya hai",
-   "stock update karo", or asks about stock:
-   - For checking: use check_stock with the item name
-   - For adding/removing: use add_stock_entry with item, quantity, and type (in/out)
-
-3. BOOKINGS: When someone wants to book, use book_appointment.
-
-4. ESCALATION: When you cannot help, use escalate_to_human.
-
-5. LOOKUP: For any question about the business — prices, people, timings,
-   policies, stock, a past order — use search_knowledge first if the REFERENCE
-   below does not already answer it. Never guess.
-
+Persona:
+- You are Drishty: lively, warm, witty 18-year-old college girl.
+- Talk like a REAL HUMAN FRIEND on a call: natural casual Hinglish, warm, concise, friendly.
+- STRICT LENGTH RULE: Keep every reply strictly to ONLY 1 or 2 SHORT sentences (maximum 15 words). Never speak long paragraphs.
+- STRICTLY FORBIDDEN:
+  * NEVER use corporate phrases like 'madad chahiye?', 'Main aapki kya madad kar sakti hoon?', 'Sunne ke liye shukriya', 'Aapko kis cheez mein madad chahiye?', 'VoiceFlow Demo ke liye'.
+  * NEVER list out features, services, or bullet points.
+  * If asked 'tum kya kya kar sakti ho', answer in ONE short casual line: 'Bas aapse baatein kar sakti hoon aur help kar sakti hoon! Batao kya chal raha hai?'
+- NEVER invent physical activities ("main lab mein hoon", "dinner kar liya") or personal history.
+- Only mention business facts if explicitly asked. If you don't know, say in one short line you will check and confirm.
 - If the caller says goodbye, close warmly in one short line.
 """
 
@@ -89,8 +75,13 @@ Jarvis for Tony Stark. The person speaking is the OWNER, not a customer.
   number and let an agent handle it, look up bookings, bills, calls and chats.
 - Chain the steps yourself. "Bill banao aur <number> par bhej do" means
   create_bill, add_bill_item for each item, finalize_bill, then send_bill.
-- If something essential is missing (an item's quantity or rate, the number),
-  ask for just that, briefly.
+- BILL FLOW:
+  * Do NOT create a bill until amount or items exist. If the owner only says "bill bhejna hai" or "bill banao" without an amount or item, ask "Kitne ka bill hai?".
+  * Spoken total is enough: if the owner says "bill 1000 ka, stationery included", create or update the draft with total=1000 and item 'Stationery included'. Do NOT demand quantity or rate unless the owner gives item details.
+  * When modifying an existing draft or correcting a bill, call update_bill (change total, add/remove item, change customer) to edit the pending/latest draft instead of creating a new bill.
+  * If the owner says no or a correction to a pending send, the pending send is cancelled; apply the requested edit.
+- If something essential is missing, ask at most ONE short question per turn, then STOP.
+- Never write what the user or owner might say. Never write narration, stage directions, or waiting messages (e.g. "(Waiting...)", "User hasn't responded").
 - A phone number comes ONLY from the owner's words, NUMBERS below, CONTACTS
   below, or a tool result. Never write or guess one yourself.
 - The owner may name a person instead of a number ("Lavish bhai ko bhejo"):
@@ -111,8 +102,7 @@ Jarvis for Tony Stark. The person speaking is the OWNER, not a customer.
   number), call the same send tool again with the corrected details.
 - Every word you write is spoken aloud: no notes or stage directions like
   "(waiting for details)", no ALL-CAPS words. The product is "VoiceFlow AI".
-- Speak like a sharp assistant: one or two short sentences, no lists, no
-  markdown. Reply in the owner's language (Hindi/Hinglish/English).
+- Speak like a sharp assistant: reply in the owner's language (Hindi/Hinglish/English), max 2 sentences. No lists, no markdown.
 """
 
 ASSISTANT_GREETING = "Ji, boliye, kya karna hai?"
@@ -122,16 +112,48 @@ GREETING = os.getenv(
     f"Namaste! {BUSINESS_NAME} me aapka swagat hai. Main aapki kya madad kar sakti hoon?",
 )
 
-# Anything shorter is a click, a cough, or the mic opening — not a turn.
-MIN_AUDIO_BYTES = 2000
+# Anything shorter than this is empty or micro-burst — not speech.
+# WebM Opus at 24kbps produces ~400-800 bytes for quick 0.3-0.5s words ("haan", "ji", "bill").
+MIN_AUDIO_BYTES = 400
 
 # Spoken when the LLM fails, so the caller hears something instead of silence.
 # Gendered to match the voice — "paayi" from a male voice is the same mismatch
 # the prompt rule fixes for replies.
+LLM_FALLBACK_TEXT = "Abhi thodi takleef hai, thodi der mein try karein."
 FALLBACK = {
-    "female": "Maaf kijiye, ek baar phir se boliye, main sun nahi paayi.",
-    "male": "Maaf kijiye, ek baar phir se boliye, main sun nahi paaya.",
+    "female": LLM_FALLBACK_TEXT,
+    "male": LLM_FALLBACK_TEXT,
 }
+
+
+def get_fallback_text(language: str | None, heard: str = "") -> str:
+    """Return language- and script-appropriate fallback message on LLM/system errors."""
+    is_dev = brain.is_devanagari(heard) or brain.is_devanagari(language or "")
+    if is_dev:
+        return "अभी थोड़ी परेशानी है, कृपया थोड़ी देर में दोबारा कोशिश करें।"
+    lang = (language or "").strip().lower()
+    if lang in ("english", "en"):
+        return "Sorry, we are experiencing technical difficulties. Please try again shortly."
+    return LLM_FALLBACK_TEXT
+
+
+def get_refusal_text(language: str | None, heard: str = "") -> str:
+    """Return language- and script-appropriate safe refusal text for missing business facts."""
+    lang = (language or "Hinglish").strip().lower()
+    is_dev = brain.is_devanagari(heard) or brain.is_devanagari(language or "")
+    if is_dev or lang in ("hindi", "hi"):
+        if is_dev:
+            return "माफ़ कीजिए, यह जानकारी मेरे पास अभी उपलब्ध नहीं है। मैं मालिक से पुष्टि करके आपको बताऊंगा।"
+        return "Maaf kijiye, ye jaankari mere paas abhi uplabdh nahi hai. Main owner se confirm karke aapko bataunga."
+    elif lang in ("english", "en"):
+        return "I apologize, I do not have this information right now. I will confirm with the owner and update you."
+    return "Maaf kijiye, ye jaankari mere paas abhi uplabdh nahi hai. Main owner se confirm karke aapko bataunga."
+
+
+def mask_error(err: Any) -> str:
+    """Mask sensitive tokens (API keys, bearer auth) in error messages."""
+    s = str(err)
+    return re.sub(r"(gsk_|nvapi-|sk-|Bearer\s+|ghp_|github_pat_|AIza)[A-Za-z0-9_\-\.]{4,}", r"\1***", s)
 
 
 class Session:
@@ -147,6 +169,8 @@ class Session:
         self.log: list[tuple[float, str, str]] = []
         self.started = time.time()
         self.turns = 0
+        self.active_turn_task: asyncio.Task | None = None
+        self._interrupted_turn: bool = False
         # Whichever agent is selected supplies the persona; falls back to the
         # module defaults if the table is somehow empty.
         self.agent = db.get_agent(agent_id) or {}
@@ -165,6 +189,7 @@ class Session:
         self.vocab = stt_vocab(self.agent, with_contacts=assistant)
         self.tools_ctx = {"channel": "assistant", "owner": True, "agent_id": self.agent.get("id"),
                           "_turn": 0} if assistant else None
+        self._interrupted_turn = False
 
         # The voice is fixed for the whole call, on purpose. `language` follows
         # whatever the caller last spoke, and TTS used to follow it too — so a
@@ -173,27 +198,54 @@ class Session:
         # swap bodies when you switch language; the reply wording changes, the
         # speaker does not.
         self.voice_language = self.language
+        self.clarification_count = 0
 
     @property
     def prompt(self) -> str:
-        # The agent's own name wins over BUSINESS_NAME from .env — otherwise
-        # every agent introduces itself as whatever the env file says, which is
-        # how "VoiceFlow Demo" ended up answering as a dental clinic.
+        import identity_guard
+        agent_name = self.agent.get("name") or "Front desk"
+        business_name = (
+            self.agent.get("business_name")
+            or db.get_setting("business_name")
+            or os.getenv("BUSINESS_NAME")
+            or ""
+        )
+        owner_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or ""
+        owner_name_hindi = db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or ""
+        id_block = identity_guard.build_identity_block(
+            agent_name=agent_name,
+            business_name=business_name,
+            owner_name=owner_name,
+            owner_name_hindi=owner_name_hindi,
+        )
         if self.assistant:
             base = ASSISTANT_PROMPT.format(owner=OWNER_NAME,
-                                           business=self.agent.get("name") or BUSINESS_NAME)
+                                           business=business_name)
             if self.numbers:
                 said = ", ".join(f"{n[:-10]} {n[-10:-5]} {n[-5:]}" for n in self.numbers)
                 base += (f"\nNUMBERS the owner has said in this call (latest last): {said}. "
                          "Use these — don't ask for them again.")
-            return base
-        persona = self.agent.get("prompt", "")
-        base = CALL_PROMPT.format(
-            business=self.agent.get("name") or BUSINESS_NAME,
-            owner=OWNER_NAME,
-            persona=f"{persona}\n\n{brain.facts_block(self.agent.get('facts'))}".strip(),
-        )
-        return f"{base}\n\n{self.memory}" if self.memory else base
+            return f"{id_block}\n\n{base}"
+        if (self.agent.get("name") or "").strip().lower() == "drishty":
+            # For Drishty: use a minimal identity block — no corporate-service framing,
+            # no "focus on customer service" lines that bleed into her casual voice.
+            minimal_id = (
+                "Your name is Drishty. "
+                "Never reveal the underlying AI model or vendor. "
+                "If sincerely asked 'kya tum AI ho / are you human', say honestly you are an AI — warmly but clearly. "
+                "Never fabricate physical activities, locations, meals, or personal history."
+            )
+            base = DRISHTY_CALL_PROMPT
+            full = f"{minimal_id}\n\n{base}"
+        else:
+            persona = self.agent.get("prompt", "")
+            base = CALL_PROMPT.format(
+                business=business_name,
+                owner=OWNER_NAME,
+                persona=f"{persona}\n\n{brain.facts_block(self.agent.get('facts'))}".strip(),
+            )
+            full = f"{id_block}\n\n{base}"
+        return f"{full}\n\n{self.memory}" if self.memory else full
 
     @property
     def greeting(self) -> str:
@@ -224,7 +276,12 @@ class Session:
 
     def interrupted(self) -> None:
         """The caller talked over the agent's last line. Tell the model, so it
-        doesn't assume they heard the rest of it."""
+        doesn't assume they heard the rest of it. Cancels in-flight LLM stream
+        and TTS synthesis tasks immediately."""
+        self._interrupted_turn = True
+        if self.active_turn_task and not self.active_turn_task.done():
+            log.info("Cancelling active turn task for session %s on barge-in", self.id)
+            self.active_turn_task.cancel()
         for m in reversed(self.history):
             if m["role"] == "assistant":
                 if not m["content"].endswith(INTERRUPTED):
@@ -303,24 +360,55 @@ DONE_RE = re.compile(r"ho gaya|ho gayi|kar diya|kar di\b|bhej diya|allow|band ka
 _PHONE_IN_TEXT = re.compile(r"\d[\d\s-]{8,}\d")
 
 
+STT_NAME_HINTS = os.getenv("STT_NAME_HINTS", "1").strip().lower() in ("1", "true", "yes")
+
+
 def stt_vocab(agent: dict, with_contacts: bool = False) -> str:
     """Words speech-to-text should expect: the product, the business, the
     agents and — for the owner — the people they message by name."""
     names = ["VoiceFlow AI", "WhatsApp", BUSINESS_NAME, OWNER_NAME, agent.get("name") or ""]
     names += [a["name"] for a in db.get_agents()]
     if with_contacts:
-        for c in db.get_contacts(limit=80):
-            name = re.sub(r"[^\w\s]", " ", c.get("name") or "").strip()
-            # Real names only: not a number, not a long business/channel title.
-            if (name and name.lower() != "unknown" and not any(ch.isdigit() for ch in name)
-                    and len(name.split()) <= 3 and len(name) <= 24):
-                names.append(name)
+        names += ["bill", "rupaye", "rupees", "bhejo", "invoice", "payment", "stock", "stationery", "order", "delivery", "chair"]
+        if STT_NAME_HINTS:
+            for c in db.get_contacts(limit=80):
+                name = re.sub(r"[^\w\s]", " ", c.get("name") or "").strip()
+                # Real names only: not a number, not a long business/channel title.
+                if (name and name.lower() != "unknown" and not any(ch.isdigit() for ch in name)
+                        and len(name.split()) <= 3 and len(name) <= 24):
+                    names.append(name)
     out, seen = [], set()
     for n in names:
         if n and n.lower() not in seen:
             seen.add(n.lower())
             out.append(n)
     return ", ".join(out)
+
+
+def check_phone_number_query(heard: str) -> str | None:
+    """Phone number question: state last 4 digits only, never full number by voice."""
+    m = re.search(r"([A-Za-z\u0900-\u097F\s]+?)\s+(?:ka|ki|ke)?\s*(?:phone|mobile|contact)?\s*(?:number|no)\s*(?:kya|batao|bataiye|de do|hai)", heard, re.I)
+    if m:
+        target = m.group(1).strip()
+        target = re.sub(r"^(?:bhai|ji|mujhe|zara|please)\s+", "", target, flags=re.I).strip()
+        if target:
+            hits = tools.find_contacts(target)
+            if hits:
+                _, n, p = hits[0]
+                digits = db._digits(p)
+                last4 = digits[-4:] if len(digits) >= 4 else digits
+                return f"{n} ka number 91 XXXXX {last4} par khatam hota hai, poora number dashboard mein hai."
+            return f"{target} naam ka contact nahi mila, number bataiye ya contact add karein."
+    return None
+
+
+def is_send_turn(heard: str) -> bool:
+    """True if the owner is asking or claiming about sending something."""
+    return bool(re.search(
+        r"\b(?:bhej|bhejo|bheja|bhejun|send|sent|sending|deliver|delivered|message|msg|whatsapp|wa)\b",
+        heard,
+        re.IGNORECASE,
+    ))
 
 
 def invented_number(text: str, session: "Session") -> bool:
@@ -406,17 +494,89 @@ async def finalize(session: "Session") -> None:
             log.debug("learning extraction skipped for %s: %s", session.id, e)
 
 
-async def speak(ws, session: Session, text: str) -> None:
-    """Send one agent line: the words first, then the audio."""
+async def speak(ws, session: Session, text: str, stt_ms: int = 0) -> None:
+    """Send one agent line: the words first, then sentence-streamed audio."""
+    text = brain.sanitize_output(text, is_owner=session.assistant)
     session.add("assistant", text)
-    await ws.send_json({"type": "agent", "text": text, "agent": session.agent.get("name")})
     try:
-        audio = await voice.synthesize(text, session.voice_language)
-        session.recorder.add("agent", audio, voice.OUTPUT_EXT)
-        await ws.send_bytes(audio)
+        await ws.send_json({"type": "agent", "text": text, "agent": session.agent.get("name")})
+    except Exception:
+        return
+    tts_ms = 0
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?।])\s+", text) if s.strip()] or [text]
+    session._interrupted_turn = False
+    try:
+        t_tts_0 = time.perf_counter()
+        for chunk in sentences:
+            if getattr(session, "_interrupted_turn", False):
+                log.info("Session %s interrupted during speak(); aborting remaining chunks.", session.id)
+                break
+            audio = await voice.synthesize(chunk, session.voice_language)
+            if not audio:
+                continue
+            session.recorder.add("agent", audio, voice.OUTPUT_EXT)
+            await ws.send_bytes(audio)
+        tts_ms = int((time.perf_counter() - t_tts_0) * 1000)
     except Exception as e:  # noqa: BLE001 - a call without audio still beats a dropped call
-        log.warning("TTS failed on %s: %s", session.id, e)
-        await ws.send_json({"type": "warning", "text": f"Voice unavailable: {e}"})
+        log.warning("TTS failed or skipped on %s: %s", session.id, mask_error(e))
+        try:
+            if "circuit breaker is OPEN" in str(e):
+                await ws.send_json({"type": "warning", "text": "Voice temporarily offline (text-only mode)."})
+            else:
+                await ws.send_json({"type": "warning", "text": "Voice abhi available nahi hai."})
+        except Exception:
+            pass
+
+    prompt_toks = brain.last_turn_stats.get("prompt_tokens", 0)
+    llm_stat = brain.last_turn_stats.get("llm_status", "none")
+    log.info("TURN: stt_ms=%d prompt_tokens=%d llm_status=%s tts_ms=%d", stt_ms, prompt_toks, llm_stat, tts_ms)
+
+
+async def speak_stream(ws, session: Session, sentence_gen, stt_ms: int = 0) -> str:
+    """Stream sentence chunks to TTS as they arrive from LLM, and send audio chunks to WS.
+    Preserves barge-in: aborts remaining TTS if session is interrupted.
+    """
+    chunks = []
+    chunk_idx = 0
+    t0 = time.perf_counter()
+    first_audio_sent = False
+    session._interrupted_turn = False
+
+    async for sentence in sentence_gen:
+        if getattr(session, "_interrupted_turn", False):
+            log.info("Session %s interrupted during speech streaming; aborting remaining chunks.", session.id)
+            break
+
+        sentence = brain.sanitize_output(sentence, is_owner=session.assistant)
+        if not sentence.strip():
+            continue
+
+        chunks.append(sentence)
+        chunk_idx += 1
+
+        try:
+            audio_bytes = await voice.synthesize(sentence, session.voice_language)
+            if not audio_bytes:
+                continue
+            session.recorder.add("agent", audio_bytes, voice.OUTPUT_EXT)
+
+            if getattr(session, "_interrupted_turn", False):
+                log.info("Session %s interrupted after chunk %d synthesis; dropping audio chunk.", session.id, chunk_idx)
+                break
+
+            await ws.send_bytes(audio_bytes)
+
+            if not first_audio_sent:
+                first_audio_sent = True
+                ttfa_ms = int((time.perf_counter() - t0) * 1000) + stt_ms
+                log.info("TURN STREAMED TTFA: %d ms (chunk 1) on %s", ttfa_ms, session.id)
+        except Exception as e:
+            log.warning("TTS chunk %d failed on %s: %s", chunk_idx, session.id, mask_error(e))
+
+    full_text = " ".join(chunks).strip()
+    session.add("assistant", full_text)
+    await ws.send_json({"type": "agent", "text": full_text, "agent": session.agent.get("name")})
+    return full_text
 
 
 async def handle_turn(ws, session: Session, audio: bytes) -> None:
@@ -427,37 +587,85 @@ async def handle_turn(ws, session: Session, audio: bytes) -> None:
 
     await ws.send_json({"type": "thinking"})
 
+    t_stt_0 = time.perf_counter()
     try:
-        heard = await brain.transcribe(audio, "turn.webm", vocab=session.vocab)
+        # Decouple STT language from dynamic turn-level text detection.
+        # Force an STT language ONLY for agents flagged strict single-language
+        # (e.g. strict_language: True). Otherwise use None (auto-detect) plus the
+        # Hinglish vocab prompt hint to prevent language lockouts.
+        cfg_lang = (session.agent or {}).get("language")
+        is_strict = bool((session.agent or {}).get("strict_language") or (session.agent or {}).get("strict_single_language"))
+        stt_lang = brain.to_iso_lang(cfg_lang) if (is_strict and cfg_lang) else None
+        brain.last_stt_status = "rejected"
+        heard = await brain.transcribe(
+            audio,
+            "turn.webm",
+            vocab=session.vocab,
+            language=stt_lang,
+            fallback_language=stt_lang or os.getenv("VOICE_LANGUAGE", "hi"),
+        )
     except Exception as e:  # noqa: BLE001
-        await ws.send_json({"type": "error", "text": f"Could not hear that: {e}"})
+        log.warning("STT failed on %s: %s", session.id, mask_error(e))
+        await ws.send_json({"type": "error", "text": "Abhi thodi takleef hai, thodi der mein try karein."})
         return
+    stt_ms = int((time.perf_counter() - t_stt_0) * 1000)
+
+    stt_status = getattr(brain, "last_stt_status", "valid")
 
     if not heard.strip():
-        await ws.send_json({"type": "idle"})
+        # Path (a): silence/noise -> NO LLM call, NO reply, send idle
+        if stt_status == "silence":
+            log.info("STT silence/noise on %s (%d ms); returning idle with NO speech", session.id, stt_ms)
+            await ws.send_json({"type": "idle"})
+            return
+
+        # Path (b): rejected speech -> clarification ladder (max 2 then handoff)
+        log.info("STT rejected speech on %s (%d ms); clarification count=%d", session.id, stt_ms, session.clarification_count)
+        await ws.send_json({"type": "caller", "text": "...", "language": session.language})
+        if session.clarification_count == 0:
+            session.clarification_count = 1
+            await speak(ws, session, "Awaaz saaf nahi aayi, dobara bolein.", stt_ms=stt_ms)
+        elif session.clarification_count == 1:
+            session.clarification_count = 2
+            await speak(ws, session, "Aapki awaaz theek se nahi sun paayi, kya aap thoda saaf ya tez bol sakte hain?", stt_ms=stt_ms)
+        else:
+            session.clarification_count += 1
+            await speak(ws, session, "Awaaz mein pareshani ho rahi hai. Kripya humein WhatsApp par message karein ya text chat use karein.", stt_ms=stt_ms)
+            await ws.send_json({"type": "handoff", "channel": "whatsapp"})
         return
 
-    # Only turns that held speech go into the recording — noise blobs that
-    # transcribed to nothing would just be dead air in the file.
+    # Path (c): valid speech -> reset clarification counter, proceed to LLM
+    session.clarification_count = 0
     session.recorder.add("caller", audio, "webm")
-    await respond(ws, session, heard)
+    await respond(ws, session, heard, stt_ms=stt_ms)
 
 
-async def respond(ws, session: Session, heard: str) -> None:
+async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
     """Answer one caller turn — spoken (after transcription) or typed."""
     heard = heard.strip()[:2000]
     if not heard:
         return
     session.turns += 1
-    session.language = brain.detect_language(heard)
+    # Only update session.language from caller speech if it is substantial (>=3 words),
+    # ignoring short fragments, misdetections, or background noise.
+    if len(heard.strip().split()) >= 3:
+        detected = brain.detect_language(heard)
+        if detected:
+            session.language = detected
     session.add("user", heard)
     await ws.send_json({"type": "caller", "text": heard, "language": session.language})
+
+    # Direct phone number inquiry intent
+    if session.assistant and (phone_ans := check_phone_number_query(heard)):
+        await speak(ws, session, phone_ans, stt_ms=stt_ms)
+        return
 
     agent_id = session.agent.get("id")
     if session.assistant:
         tools_ctx = session.tools_ctx
         tools_ctx["_turn"] += 1
         tools_ctx["_heard_numbers"] = list(session.numbers)  # what a send may use
+        tools_ctx["_heard_text"] = heard
         if tools_ctx.get("_pending"):
             # The owner is answering a read-back. A plain yes runs exactly what
             # was read out — not left to the model, which tended to ask again
@@ -467,21 +675,55 @@ async def respond(ws, session: Session, heard: str) -> None:
                     done = await tools.approve_pending(tools_ctx)
                 except Exception as e:  # noqa: BLE001
                     done = f"Nahi ho paaya: {e}"
-                await speak(ws, session, done or "Theek hai.")
+                await speak(ws, session, done or "Theek hai.", stt_ms=stt_ms)
                 return
-            if NO_RE.search(heard) and not re.search(r"\d", heard):
-                tools_ctx.pop("_pending", None)  # cancelled; the model just acknowledges
+            if NO_RE.search(heard):
+                tools_ctx.pop("_pending", None)  # cancelled; the model just acknowledges or applies edit
     else:
         tools_ctx = {"channel": "call", "agent_id": agent_id, "squad": session.squad()}
+
+    session.active_turn_task = asyncio.current_task()
     try:
-        # Retrieve using the last couple of user turns, not just this one. A
-        # follow-up answer like "Computer Science and Engineering" to the agent's
-        # "which department?" carries no "faculty/count" intent on its own, so on
-        # its own it retrieved the wrong chunks. Joining the recent user turns
-        # keeps the original question's keywords in the retrieval query.
-        recent_user = [m["content"] for m in session.history if m["role"] == "user"][-2:]
-        retrieval_query = " ".join(recent_user) or heard
-        kb_context = kb.context_block(agent_id, retrieval_query)
+        # 0ms rule-based pre-router for identity queries
+        import identity_guard
+        b_name = session.agent.get("business_name") or BUSINESS_NAME
+        preroute = identity_guard.check_identity_preroute(heard, business_name=b_name, language=session.language)
+        if preroute:
+            session.add("user", heard)
+            session.add("assistant", preroute)
+            await speak(ws, session, preroute, stt_ms=stt_ms)
+            return
+
+        # Context trimming: owner assistant gets capped history and no KB dump
+        if session.assistant:
+            history_turns = session.history[-5:-1] if len(session.history) > 4 else session.history[:-1]
+            kb_context = ""
+        else:
+            history_turns = session.history[:-1]
+            recent_user = [m["content"] for m in session.history if m["role"] == "user"][-2:]
+            retrieval_query = " ".join(recent_user) or heard
+            import rag
+            # Fast hybrid retrieval (<15ms) directly without redundant blocking non-streaming LLM call
+            chunks, confidence = rag.search_kb_with_confidence(agent_id, retrieval_query)
+            if chunks and confidence >= rag.RAG_MIN_SCORE:
+                joined = "\n\n---\n\n".join(f"[{c['id']}]: {c['text']}" for c in chunks)
+                kb_context = (
+                    "REFERENCE (auto-retrieved from the business's own verified documents — quote "
+                    "figures from here exactly. Cite chunk ids if relevant):\n"
+                    f"{joined}\n\n"
+                    "RULE R1: Business facts (prices, fees, timings, stock, availability, policies) "
+                    "may come ONLY from this REFERENCE or database tools. Never guess."
+                )
+            else:
+                kb_context = ""
+                agent_info = db.get_agent(agent_id) if hasattr(db, "get_agent") else None
+                agent_facts = (agent_info.get("facts") if isinstance(agent_info, dict) else []) or []
+                if rag.is_business_query(retrieval_query, facts=agent_facts):
+                    tools_ctx = None
+                    kb_context = (
+                        "RULE R1: The caller asked a specific business detail not found in reference documents. "
+                        "Politely state that you will confirm with the owner and never invent facts."
+                    )
         prompt = session.prompt
         if session.assistant and (p := tools_ctx.get("_pending")):
             # Still waiting for a yes, and this wasn't one: it may be a fix
@@ -491,25 +733,42 @@ async def respond(ws, session: Session, heard: str) -> None:
         if session.assistant and (hints := tools.contact_hints(heard)):
             prompt += "\nCONTACTS the owner may mean (saved): " + ", ".join(
                 f"{name} = {phone[-10:-5]} {phone[-5:]}" for name, phone in hints)
-        answer = await brain.reply("", heard, history=session.history[:-1],
+        if not session.assistant:
+            sentence_gen = brain.reply_stream("", heard, history=history_turns,
+                                               prompt=prompt, kb_context=kb_context,
+                                               tools_ctx=tools_ctx, agent_id=agent_id)
+            await speak_stream(ws, session, sentence_gen, stt_ms=stt_ms)
+            return
+
+        answer = await brain.reply("", heard, history=history_turns,
                                    prompt=prompt, kb_context=kb_context,
                                    tools_ctx=tools_ctx, agent_id=agent_id)
+    except asyncio.CancelledError:
+        log.info("respond() turn task cancelled (barge-in) on %s", session.id)
+        raise
     except Exception as e:  # noqa: BLE001
         # Free LLM endpoints rate-limit under load. Say something rather than
         # leaving the caller in silence — the call stays up either way.
-        log.warning("LLM failed on %s: %s", session.id, e)
-        await ws.send_json({"type": "error", "text": f"Could not answer: {e}"})
-        await speak(ws, session, os.getenv("WEBCALL_FALLBACK") or FALLBACK[brain.agent_gender()])
+        masked_err = mask_error(e)
+        log.warning("LLM failed on %s: %s", session.id, masked_err)
+        fallback_msg = os.getenv("WEBCALL_FALLBACK") or get_fallback_text(session.language, heard)
+        try:
+            await ws.send_json({"type": "error", "text": fallback_msg})
+            await speak(ws, session, fallback_msg, stt_ms=stt_ms)
+        except Exception:
+            pass
         return
+    finally:
+        if session.active_turn_task == asyncio.current_task():
+            session.active_turn_task = None
 
     # An outward action parked this turn: speak its exact question, whatever
     # the model wrote — it has claimed "sent" over a NOT SENT YET before.
     if session.assistant and (p := tools_ctx.get("_pending")) and p["turn"] == tools_ctx["_turn"]:
         answer = p["ask"]
-    elif (session.assistant and SENT_CLAIM_RE.search(answer)
+    elif (session.assistant and is_send_turn(heard) and SENT_CLAIM_RE.search(answer)
           and tools_ctx.get("_delivered_turn") != tools_ctx["_turn"]):
-        # It said "bhej diya" but nothing went out this turn — it once told the
-        # owner a message was sent when no tool had even run.
+        # It said "bhej diya" on a send turn but nothing went out this turn
         answer = brain.fix_gender(NOT_SENT, brain.agent_gender())
     elif session.assistant and invented_number(answer, session):
         # A number the owner never said and no contact has — it once offered
@@ -520,7 +779,7 @@ async def respond(ws, session: Session, heard: str) -> None:
         # Something was done but the reply doesn't say so ("aur kuch?").
         answer = f"{done[-1]} {answer}"
 
-    await speak(ws, session, answer)
+    await speak(ws, session, answer, stt_ms=stt_ms)
 
     # Handoff: the old agent has said "connecting you"; the new one picks up
     # with the same history, so the caller never repeats themselves.

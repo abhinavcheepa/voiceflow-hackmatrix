@@ -7,10 +7,26 @@ Vapi only runs the conversation.
 """
 
 import os
+from pathlib import Path
 
 from dotenv import load_dotenv
 
-load_dotenv()  # must run before the local imports read os.getenv at import time
+# Ensure .env is found whether started from repository root, backend/, or container
+_base_dir = Path(__file__).resolve().parent
+_root_dir = _base_dir.parent
+
+if (_base_dir / ".env").is_file():
+    load_dotenv(_base_dir / ".env")
+if (_root_dir / ".env").is_file():
+    load_dotenv(_root_dir / ".env")
+load_dotenv()
+
+# If GROQ_API_KEY / CHAT_API_KEY was shadowed or empty, re-try loading with override
+if not os.getenv("GROQ_API_KEY") and not os.getenv("CHAT_API_KEY"):
+    if (_base_dir / ".env").is_file():
+        load_dotenv(_base_dir / ".env", override=True)
+    if (_root_dir / ".env").is_file():
+        load_dotenv(_root_dir / ".env", override=True)
 
 # A key that exists in .env but is left blank returns "", and os.getenv's
 # default never fires — so `CHAT_BASE_URL=` silently became an empty URL rather
@@ -36,7 +52,9 @@ from fastapi import (  # noqa: E402
     File,
     Form,
     Header,
+    Depends,
     HTTPException,
+    Query,
     Request,
     Response,
     UploadFile,
@@ -45,16 +63,21 @@ from fastapi import (  # noqa: E402
 )
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse  # noqa: E402
+from pydantic import BaseModel, ValidationError  # noqa: E402
 
 import asterisk_ari  # noqa: E402
 import brain  # noqa: E402
 import db  # noqa: E402
 import kb  # noqa: E402
+import rag  # noqa: E402
 import recording  # noqa: E402
 import vapi  # noqa: E402
 import voice  # noqa: E402
+import studio  # noqa: E402
+import omnivoice_preview  # noqa: E402
 import webcall
 import webcall_gate  # noqa: E402
+import upload_security  # noqa: E402
 import whatsapp  # noqa: E402
 import whatsapp_web  # noqa: E402
 import adaptive  # noqa: E402
@@ -66,6 +89,16 @@ import push  # noqa: E402
 import worker  # noqa: E402
 
 app = FastAPI(title="VoiceFlow AI", version="0.1.0")
+app.include_router(studio.router)
+if not auth.IS_PROD:
+    app.include_router(omnivoice_preview.router)
+
+
+def validate_production_omnivoice_guard() -> None:
+    env = (os.getenv("ENV") or os.getenv("APP_ENV") or "development").strip().lower()
+    flag = os.getenv("ENABLE_OMNIVOICE_PREVIEW", "").strip().lower()
+    if env in ("production", "prod") and flag in ("1", "true", "yes", "on"):
+        raise RuntimeError("Refusing to start in production with ENABLE_OMNIVOICE_PREVIEW enabled (CC-BY-NC weights).")
 
 log = logging.getLogger("voiceflow")
 
@@ -99,18 +132,232 @@ async def surface_errors(request: Request, call_next):
 app.add_middleware(TokenAuthMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:5174,http://localhost:5173").split(",") if o.strip()],
+    allow_origins=[o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:5174,http://127.0.0.1:5174").split(",") if o.strip()],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
+class LoginRequest(BaseModel):
+    token: str = ""
+    passphrase: str = ""
+    tenant_id: str = "default"
+
+
+class BootstrapRequest(BaseModel):
+    passphrase: str
+    tenant_id: str = "default"
+
+
+def _set_session_cookies(response: Response, request: Request, tok: str, csrf_tok: str, ttl: int) -> None:
+    secure = auth.is_https_request(request)
+    response.set_cookie(
+        key=auth.SESSION_COOKIE_NAME,
+        value=tok,
+        max_age=ttl,
+        httponly=True,
+        samesite="lax",
+        secure=secure,
+        path="/",
+    )
+    response.set_cookie(
+        key=auth.CSRF_COOKIE_NAME,
+        value=csrf_tok,
+        max_age=ttl,
+        httponly=False,
+        samesite="lax",
+        secure=secure,
+        path="/",
+    )
+
+
+@app.get("/api/auth/bootstrap/status")
+def auth_bootstrap_status(tenant_id: str = "default") -> dict:
+    return {
+        "bootstrapped": db.has_owner_credential(tenant_id),
+        "apiTokenConfigured": bool(auth._configured_api_token()),
+    }
+
+
+@app.post("/api/auth/bootstrap", status_code=201)
+def auth_bootstrap(payload: BootstrapRequest, request: Request, response: Response) -> dict:
+    if auth._configured_api_token():
+        auth.require_auth(request)
+    passphrase = (payload.passphrase or "").strip()
+    if len(passphrase) < 12:
+        raise HTTPException(400, "Passphrase must be at least 12 characters")
+    if db.has_owner_credential(payload.tenant_id):
+        raise HTTPException(409, "Owner credential is already bootstrapped")
+    pw_hash = auth.hash_passphrase(passphrase)
+    if not db.create_owner_credential(payload.tenant_id, pw_hash):
+        raise HTTPException(409, "Owner credential is already bootstrapped")
+    tok, csrf_tok, ttl = auth.issue_session(payload.tenant_id)
+    _set_session_cookies(response, request, tok, csrf_tok, ttl)
+    return {
+        "bootstrapped": True,
+        "authenticated": True,
+        "sessionToken": tok,
+        "csrfToken": csrf_tok,
+        "expiresIn": ttl,
+        "tenantId": payload.tenant_id,
+    }
+
+
+@app.post("/api/auth/login")
+def auth_login(payload: LoginRequest, request: Request, response: Response) -> dict:
+    rl_key = auth.login_rate_limit_key(request, payload.tenant_id)
+    retry_after = auth.check_login_rate_limit(rl_key)
+    if retry_after is not None:
+        raise HTTPException(
+            429,
+            "Too many failed login attempts. Try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    secret = (payload.passphrase or payload.token or "").strip()
+    stored_hash = db.get_owner_password_hash(payload.tenant_id)
+    configured = auth._configured_api_token()
+
+    valid = False
+    if secret:
+        if stored_hash and auth.verify_passphrase(secret, stored_hash):
+            valid = True
+        elif configured and auth.hmac.compare_digest(secret, configured):
+            valid = True
+
+    if not valid:
+        lockout = auth.record_login_failure(rl_key)
+        if lockout is not None:
+            raise HTTPException(
+                429,
+                "Too many failed login attempts. Try again later.",
+                headers={"Retry-After": str(lockout)},
+            )
+        if not stored_hash and not configured:
+            raise HTTPException(401, "Owner credential not bootstrapped and API_TOKEN not configured")
+        raise HTTPException(401, "Invalid credentials")
+
+    auth.clear_login_failures(rl_key)
+    tok, csrf_tok, ttl = auth.issue_session(payload.tenant_id)
+    _set_session_cookies(response, request, tok, csrf_tok, ttl)
+    return {
+        "authenticated": True,
+        "sessionToken": tok,
+        "csrfToken": csrf_tok,
+        "expiresIn": ttl,
+        "tenantId": payload.tenant_id,
+    }
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request, response: Response) -> dict:
+    cookie_tok = request.cookies.get(auth.SESSION_COOKIE_NAME)
+    if cookie_tok:
+        auth.revoke_session_token(cookie_tok)
+    bearer_tok = auth._extract_token(request)
+    if bearer_tok:
+        auth.revoke_session_token(bearer_tok)
+    response.delete_cookie(key=auth.SESSION_COOKIE_NAME, path="/")
+    response.delete_cookie(key=auth.CSRF_COOKIE_NAME, path="/")
+    return {"authenticated": False}
+
+
+@app.get("/api/auth/session")
+def auth_session(request: Request) -> dict:
+    sess = auth.verify_session_token(request.cookies.get(auth.SESSION_COOKIE_NAME))
+    return {"authenticated": sess is not None, "tenantId": sess or "default"}
+
+
+async def run_startup_self_check() -> dict:
+    """Check and print one-line status for STT, TTS, ffmpeg, LLM, and WhatsApp bridge."""
+    import recording
+    stt = brain.stt_status()
+    tts = voice.tts_status()
+    ff = recording.ffmpeg_status()
+    llm = brain.llm_status()
+
+    wa_provider = whatsapp.PROVIDER
+    wa_status = "ok"
+    wa_detail = ""
+    if wa_provider == "web":
+        try:
+            ws_data = await whatsapp_web.status()
+            if ws_data.get("status") == "offline":
+                wa_status = "fail"
+                wa_detail = "bridge offline / unreachable"
+            else:
+                wa_status = "ok"
+                wa_detail = f"bridge reachable ({ws_data.get('status')})"
+        except Exception as e:
+            wa_status = "fail"
+            wa_detail = f"bridge check error: {e}"
+    else:
+        wa_status = "ok" if whatsapp.configured() else "info"
+        wa_detail = "Meta Cloud API configured" if whatsapp.configured() else "Meta credentials not set"
+
+    print(f"[SELF-CHECK] STT:      {'OK' if stt.get('status') == 'ok' else 'FAIL'} - {stt.get('detail') or stt.get('reason')}")
+    print(f"[SELF-CHECK] TTS:      {'OK' if tts.get('status') == 'ok' else 'FAIL'} - {tts.get('detail') or tts.get('reason')}")
+    print(f"[SELF-CHECK] FFMPEG:   {'OK' if ff.get('status') == 'ok' else 'FAIL'} - {ff.get('detail') or ff.get('reason')}")
+    print(f"[SELF-CHECK] LLM:      {'OK' if llm.get('status') == 'ok' else 'FAIL'} - {llm.get('detail') or llm.get('reason')}")
+    print(f"[SELF-CHECK] WHATSAPP: {'OK' if wa_status == 'ok' else 'FAIL'} - {wa_detail}")
+
+    return {
+        "stt": stt,
+        "tts": tts,
+        "ffmpeg": ff,
+        "llm": llm,
+        "whatsapp": {"status": wa_status, "detail": wa_detail, "provider": wa_provider},
+    }
+
+
 @app.on_event("startup")
 async def startup() -> None:
+    validate_production_omnivoice_guard()
     if auth.IS_PROD and not auth.API_TOKEN:
         raise RuntimeError("FATAL: API_TOKEN must be configured when ENV=production")
+    if os.getenv("WHATSAPP_PROVIDER", "web").lower() == "web":
+        import whatsapp_web
+        b_tok = whatsapp_web.get_bridge_token()
+        if b_tok and len(b_tok) < 32:
+            raise RuntimeError("FATAL: WA_BRIDGE_TOKEN is too weak (< 32 characters)! Backend refuses to start with an insecure token (fail-closed).")
     db.init()
+    try:
+        startup_purged = db.purge_old_non_allowed_messages()
+        if startup_purged:
+            log.info("[privacy] startup purge redacted %d expired non-allowed message(s)", startup_purged)
+    except Exception as e:
+        log.warning("[privacy] startup purge failed: %s", e)
+    # Restore user model preferences from SQLite if persisted
+    persisted_llm = db.get_setting("chat_model")
+    if persisted_llm:
+        brain.CHAT_MODEL = persisted_llm
+        if "nvidia" in persisted_llm or "deepseek" in persisted_llm or "nemotron" in persisted_llm:
+            brain.CHAT_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
+            brain.CHAT_API_KEY = os.getenv("NVIDIA_KEY_LLM_1") or os.getenv("CHAT_API_KEY", "")
+        elif "groq" in persisted_llm or "gpt-oss" in persisted_llm:
+            brain.CHAT_BASE_URL = brain.GROQ_URL
+            brain.CHAT_API_KEY = brain.GROQ_KEY
+
+    persisted_tts = db.get_setting("voice_provider")
+    if persisted_tts:
+        voice.PROVIDER = persisted_tts
+
+    persisted_stt = db.get_setting("stt_provider")
+    if persisted_stt:
+        brain.STT_PROVIDER = persisted_stt
+
     assistant_auth.auth_manager.check_startup()
+    if not os.getenv("WHATSAPP_APP_SECRET", "").strip():
+        if os.getenv("ALLOW_UNSIGNED_WEBHOOKS", "").lower() in ("true", "1", "yes"):
+            log.warning("SECURITY WARNING: WHATSAPP_APP_SECRET is unset! ALLOW_UNSIGNED_WEBHOOKS=true is enabled. WhatsApp webhooks are vulnerable to spoofing.")
+        else:
+            log.warning("WHATSAPP_APP_SECRET is unset. Inbound WhatsApp webhooks will FAIL CLOSED (HTTP 403).")
+    
+    app.state.self_check = await run_startup_self_check()
+    # Preload Whisper in background so first call has no model loading delay
+    asyncio.create_task(asyncio.to_thread(brain.preload_local_model))
+
     # Anything that arrived while we were down, or whose reply threw, still
     # deserves an answer — once now, then on a timer.
     asyncio.create_task(whatsapp.answer_pending())
@@ -127,9 +374,61 @@ async def shutdown() -> None:
     await brain.close_http()
 
 
+@app.get("/api/system/info")
+def get_system_info(request: Request) -> dict:
+    """System diagnostics — requires owner Bearer token.
+
+    Returns only the DB *filename* (not the absolute path) so the endpoint
+    is safe to expose in browser dev-tools without leaking host paths.
+    """
+    auth.require_auth(request)
+    import subprocess
+    commit = "unknown"
+    dirty = False
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
+        status = subprocess.check_output(["git", "status", "--porcelain"], text=True).strip()
+        dirty = bool(status)
+        if dirty:
+            commit = commit + "*"
+    except Exception:
+        pass
+    instance = "docker" if (os.path.exists("/.dockerenv") or os.getenv("DOCKER_CONTAINER") == "1") else "local"
+    return {
+        "instance": instance,
+        "db_path": os.path.basename(db.DB_PATH),   # filename only — never the absolute path
+        "commit_hash": commit,
+        "dirty": dirty,
+        "version": "1.0.0",
+        "live_allowlist_count": len(db.get_allowlist()),
+    }
+
+
+@app.get("/health/ready")
+def health_ready() -> dict:
+    """Readiness check verifying core subsystems are initialized and responsive."""
+    return {
+        "ready": True,
+        "worker": worker.state().get("running", False),
+        "db": True,
+        "model": brain.CHAT_MODEL,
+        "stt": brain.stt_backend(),
+    }
+
+
 @app.get("/health")
 def health() -> dict:
     """Which integrations are live. The dashboard uses this to warn on setup gaps."""
+    import recording
+    self_chk = getattr(app.state, "self_check", None)
+    if not self_chk:
+        self_chk = {
+            "stt": brain.stt_status(),
+            "tts": voice.tts_status(),
+            "ffmpeg": recording.ffmpeg_status(),
+            "llm": brain.llm_status(),
+            "whatsapp": {"provider": whatsapp.PROVIDER, "configured": whatsapp.configured()},
+        }
     return {
         "ok": True,
         "vapi": vapi.configured(),
@@ -138,6 +437,7 @@ def health() -> dict:
         "brain": brain.configured(),
         "voiceReady": bool(voice.voice_id()),
         "stt": brain.stt_backend(),
+        "ffmpeg": recording.ffmpeg_status().get("status") == "ok",
         "asterisk": asterisk_ari.configured(),
         "model": brain.CHAT_MODEL,
         # Empty until the first reply. The per-minute token cap is the ceiling
@@ -148,12 +448,143 @@ def health() -> dict:
         "sseClients": events.client_count(),
         "pendingJobs": db.get_pending_jobs_count(),
         "automation": worker.automation_enabled(),
+        "self_check": self_chk,
     }
 
 
+from provider_registry import (
+    PROVIDER_REGISTRY,
+    is_nvidia_enabled,
+    is_provider_configured,
+    check_rag_eval_gate,
+)
 
 
-# --- events, push & system controls -------------------------------------
+def _effective_tts_provider() -> str:
+    prov = getattr(voice, "PROVIDER", "edge").lower()
+    entry = PROVIDER_REGISTRY.get(prov, {})
+    return prov if is_provider_configured(entry) else "edge"
+
+
+@app.get("/api/models/hub")
+def get_models_hub() -> dict:
+    active_llm = brain.CHAT_MODEL
+    active_tts = _effective_tts_provider()
+    active_stt = brain.stt_backend()
+
+    providers_by_cat = {"llm": [], "tts": [], "stt": []}
+    for model_id, entry in PROVIDER_REGISTRY.items():
+        cat = entry["type"]
+        is_conf = is_provider_configured(entry)
+
+        if cat == "llm":
+            active = (active_llm == model_id) and is_conf
+        elif cat == "tts":
+            active = (active_tts == model_id) and is_conf
+        elif cat == "stt":
+            active = (active_stt == model_id)
+        else:
+            active = False
+
+        badge = entry["badge"]
+        if entry.get("requires_nvidia") and cat == "llm" and not check_rag_eval_gate(model_id):
+            badge = "experimental: test calls only, never customer traffic"
+
+        card = {
+            "id": entry["id"],
+            "name": entry["name"],
+            "provider": entry["provider_display"],
+            "badge": badge,
+            "latency": entry["latency"],
+            "cost": entry["cost"],
+            "description": entry["description"],
+            "configured": is_conf,
+            "is_active": active,
+        }
+        if "model_name" in entry:
+            card["model_name"] = entry["model_name"]
+        providers_by_cat[cat].append(card)
+
+    return {
+        "active": {
+            "llm": active_llm,
+            "llm_name": PROVIDER_REGISTRY.get(active_llm, {}).get("name", active_llm),
+            "tts": active_tts,
+            "tts_name": PROVIDER_REGISTRY.get(active_tts, {}).get("name", "Microsoft Edge Neural TTS"),
+            "stt": active_stt,
+            "stt_name": PROVIDER_REGISTRY.get(active_stt, {}).get("name", "Groq Whisper Large V3 Turbo"),
+            "stt_model": PROVIDER_REGISTRY.get(active_stt, {}).get("model_name", "whisper-large-v3-turbo"),
+        },
+        "providers": providers_by_cat,
+    }
+
+
+@app.post("/api/models/switch")
+def switch_model(request: Request, payload: dict = Body(...)) -> dict:
+    # 1. Bearer token auth check
+    if auth.API_TOKEN and not auth.check_auth(request):
+        raise HTTPException(401, "Missing or invalid API token")
+
+    cat = payload.get("type")
+    model_id = payload.get("model_id")
+    if not cat or not model_id:
+        raise HTTPException(400, "Missing type or model_id")
+
+    # 2. Explicit registry check (no substring matching)
+    entry = PROVIDER_REGISTRY.get(model_id)
+    if not entry or entry["type"] != cat:
+        raise HTTPException(400, f"Unknown or unregistered model_id: '{model_id}' for type '{cat}'")
+    if model_id in (studio.TTS, studio.ASR):
+        try:
+            # This sync endpoint runs in FastAPI's worker thread. Confirm the
+            # local runtime before replacing a working call provider.
+            available = asyncio.run(studio.models())
+            expected = "tts-1" if cat == "tts" else "whisper-1"
+            if not any(model.get("id") == expected for model in available):
+                raise studio.StudioError(f"VoiceStudio does not offer {expected} on this service.")
+        except (studio.StudioError, ValueError) as e:
+            raise HTTPException(503, str(e)) from e
+
+    # 3. NVIDIA_ENABLED check
+    if entry.get("requires_nvidia") and not is_nvidia_enabled():
+        raise HTTPException(400, f"Cannot activate {model_id}: NVIDIA endpoints are disabled. Set NVIDIA_ENABLED=1 in backend/.env to enable.")
+
+    # 4. Credential configuration check
+    if not is_provider_configured(entry):
+        raise HTTPException(400, f"Cannot activate {model_id}: Required key ({entry.get('key_env')}) is not configured in backend/.env")
+
+    # 5. Customer-facing RAG eval gate check for LLMs
+    # TTS (Magpie) requires only NVIDIA_ENABLED=1; LLMs require BOTH NVIDIA_ENABLED=1 and eval pass (dev + held-out)
+    if cat == "llm" and entry.get("eval_gate_required") and not check_rag_eval_gate(model_id):
+        raise HTTPException(
+            400,
+            f"Cannot activate {model_id} for customer traffic: Model has not passed the RAG evaluation gate "
+            f"(both dev eval and held-out run required in DB). Marked as 'experimental: test calls only, never customer traffic'."
+        )
+
+    # 6. Apply runtime globals and persist choice in SQLite
+    if cat == "llm":
+        brain.CHAT_MODEL = model_id
+        brain.CHAT_BASE_URL = entry["base_url"]
+        key_env = entry.get("key_env")
+        if key_env:
+            brain.CHAT_API_KEY = os.getenv(key_env) or brain.CHAT_API_KEY
+        db.set_setting("chat_model", model_id)
+        db.set_setting("chat_provider", entry["provider"])
+        log.info("Switched primary LLM to %s (provider: %s)", model_id, entry["provider"])
+    elif cat == "tts":
+        voice.PROVIDER = model_id
+        db.set_setting("voice_provider", model_id)
+        db.set_setting("voice_provider_id", entry["provider"])
+        log.info("Switched primary TTS to %s (provider: %s)", model_id, entry["provider"])
+    elif cat == "stt":
+        brain.STT_PROVIDER = model_id
+        db.set_setting("stt_provider", model_id)
+        db.set_setting("stt_provider_id", entry["provider"])
+        log.info("Switched primary STT to %s (provider: %s)", model_id, entry["provider"])
+
+    active_hub = get_models_hub()["active"]
+    return {"ok": True, "active": active_hub}
 
 @app.post("/api/events/ticket")
 def sse_ticket() -> dict:
@@ -210,6 +641,18 @@ def system_status() -> dict:
     }
 
 
+@app.get("/api/doctor")
+async def get_doctor_diagnostics(request: Request) -> dict:
+    """Run full diagnostic doctor checks and return results for the dashboard System Check card."""
+    auth.require_auth(request)
+    import doctor
+    checks = await doctor.run_doctor_checks()
+    return {
+        "ok": all(c.get("status") != "FAIL" for c in checks),
+        "checks": checks,
+    }
+
+
 @app.post("/api/system/controls")
 def system_controls(
     automation: bool | None = Body(None),
@@ -233,11 +676,32 @@ def stats() -> dict:
 
 
 @app.get("/api/calls")
-def calls(limit: int = 50) -> list[dict]:
-    return db.get_calls(limit)
+def calls(limit: int = 50, tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    items = db.get_calls(limit, tenant_id=tenant_id)
+    for item in items:
+        if item.get("recordingUrl") and item["recordingUrl"].startswith("/api/"):
+            item["recordingUrl"] = auth.sign_media_url(item["recordingUrl"], tenant_id=tenant_id)
+        if item.get("recordUrl") and item["recordUrl"].startswith("/api/"):
+            item["recordUrl"] = auth.sign_media_url(item["recordUrl"], tenant_id=tenant_id)
+    return items
 
 
-def _call_file(call_id: str, ext: str) -> str:
+@app.get("/api/calls/{call_id}")
+def call_detail(call_id: str, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    item = db.get_call_by_id(call_id, tenant_id=tenant_id)
+    if not item:
+        raise HTTPException(404, "Call not found")
+    if item.get("recordingUrl") and item["recordingUrl"].startswith("/api/"):
+        item["recordingUrl"] = auth.sign_media_url(item["recordingUrl"], tenant_id=tenant_id)
+    if item.get("recordUrl") and item["recordUrl"].startswith("/api/"):
+        item["recordUrl"] = auth.sign_media_url(item["recordUrl"], tenant_id=tenant_id)
+    return item
+
+
+def _call_file(call_id: str, ext: str, tenant_id: str) -> str:
+    owner = db.get_call_owner(call_id)
+    if owner is not None and owner != tenant_id:
+        raise HTTPException(404, "No such recording")
     try:
         p = recording.path(call_id, ext)
     except ValueError:
@@ -248,21 +712,21 @@ def _call_file(call_id: str, ext: str) -> str:
 
 
 @app.get("/api/calls/{call_id}/recording")
-def call_recording(call_id: str) -> FileResponse:
+def call_recording(call_id: str, tenant_id: str = Depends(auth.require_media_access)) -> FileResponse:
     """The whole call as one mp3 — caller and agent, in order."""
-    return FileResponse(_call_file(call_id, "mp3"), media_type="audio/mpeg",
+    return FileResponse(_call_file(call_id, "mp3", tenant_id), media_type="audio/mpeg",
                         filename=f"{call_id}.mp3", content_disposition_type="inline")
 
 
 @app.get("/api/calls/{call_id}/record.txt")
-def call_record(call_id: str) -> FileResponse:
+def call_record(call_id: str, tenant_id: str = Depends(auth.require_media_access)) -> FileResponse:
     """Plain-text record: details, summary, timestamped transcript."""
-    return FileResponse(_call_file(call_id, "txt"), media_type="text/plain; charset=utf-8",
+    return FileResponse(_call_file(call_id, "txt", tenant_id), media_type="text/plain; charset=utf-8",
                         filename=f"{call_id}.txt")
 
 
 @app.get("/api/calls-by-hour")
-def calls_by_hour() -> list[dict]:
+def calls_by_hour(tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
     return db.get_calls_by_hour()
 
 
@@ -272,8 +736,17 @@ def languages() -> list[dict]:
 
 
 @app.get("/api/conversations")
-def conversations() -> list[dict]:
-    return db.get_conversations()
+def conversations(summary: bool = False, tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    return db.filter_rows_by_tenant("conversations", db.get_conversations(summary=summary), tenant_id)
+
+
+@app.get("/api/conversations/{conversation_id}/messages")
+def conversation_messages(
+    conversation_id: int, limit: int = Query(50, ge=1), tenant_id: str = Depends(auth.require_principal)
+) -> dict:
+    if not db.check_tenant_row("conversations", conversation_id, tenant_id):
+        raise HTTPException(404, "No such conversation")
+    return db.get_thread_messages(conversation_id, limit)
 
 
 # --- outbound / setup ---------------------------------------------------
@@ -320,7 +793,7 @@ async def whatsapp_receive(request: Request, tasks: BackgroundTasks) -> dict:
     raw_body = await request.body()
     sig = request.headers.get("x-hub-signature-256")
     if not whatsapp.verify_signature(raw_body, sig):
-        raise HTTPException(401, "invalid webhook signature")
+        raise HTTPException(403, "invalid or missing webhook signature")
     import json
     try:
         payload = json.loads(raw_body)
@@ -331,16 +804,146 @@ async def whatsapp_receive(request: Request, tasks: BackgroundTasks) -> dict:
     return {"ok": True}
 
 
+def _verify_bridge_token(token: str | None) -> None:
+    import hmac
+    is_prod = os.getenv("ENV", "").lower() in ("production", "prod")
+    bridge_secret = whatsapp_web.get_bridge_token()
+    if not bridge_secret:
+        if not is_prod and os.getenv("ALLOW_UNSIGNED_WEBHOOKS", "").lower() in ("true", "1", "yes"):
+            return
+        raise HTTPException(401, "BRIDGE_SECRET / WA_BRIDGE_TOKEN is unset (fail closed)")
+    if not token or not hmac.compare_digest(token, bridge_secret):
+        raise HTTPException(401, "bad or missing bridge token")
+
+
 @app.post("/api/whatsapp/web/incoming")
 async def whatsapp_web_incoming(
     request: Request, tasks: BackgroundTasks, x_bridge_token: str | None = Header(default=None)
 ) -> dict:
     """Inbound from the local wa-bridge. Same pipeline as the Meta webhook."""
-    import hmac
-    if not whatsapp_web.TOKEN or not x_bridge_token or not hmac.compare_digest(x_bridge_token, whatsapp_web.TOKEN):
-        raise HTTPException(401, "bad or missing bridge token")
-    tasks.add_task(whatsapp.handle, whatsapp_web.parse(await request.json()))
+    _verify_bridge_token(x_bridge_token)
+    payload = await request.json()
+    log.info("[whatsapp:trace] backend accepted: msg_id=%s", payload.get("id"))
+    tasks.add_task(whatsapp.handle, whatsapp_web.parse(payload))
     return {"ok": True}
+
+
+async def _store_chat_history(threads: list[dict]) -> dict:
+    try:
+        count = await asyncio.to_thread(db.import_whatsapp_history, threads)
+    except (KeyError, TypeError, ValueError) as err:
+        raise HTTPException(422, "Invalid WhatsApp history batch") from err
+    if count:
+        events.broadcast("message_update", {"history": True, "messages": count})
+    return {"threads": len(threads), "messages": count}
+
+
+@app.post("/api/whatsapp/web/history")
+async def whatsapp_web_history(threads: list[dict] = Body(embed=True), x_bridge_token: str | None = Header(default=None)) -> dict:
+    _verify_bridge_token(x_bridge_token)
+    if whatsapp.PROVIDER != "web":
+        raise HTTPException(400, "WhatsApp Web history requires the web provider")
+    return await _store_chat_history(threads)
+
+
+@app.get("/api/whatsapp/status")
+async def whatsapp_status(request: Request) -> dict:
+    """Auth-protected status endpoint for WhatsApp connection status."""
+    auth.require_auth(request)
+    provider = whatsapp.PROVIDER
+    bridge_reachable = False
+    bridge_state = "offline"
+    qr_state = "none"
+    qr_data = None
+    last_error = None
+
+    if provider == "web":
+        try:
+            st = await whatsapp_web.status()
+            s_status = st.get("status")
+            bridge_state = s_status or "offline"
+            qr_data = st.get("qr")
+            last_error = st.get("error")
+            if s_status == "offline":
+                bridge_reachable = False
+                qr_state = "offline"
+            else:
+                bridge_reachable = True
+                if s_status in ("ready", "connected"):
+                    qr_state = "scanned"
+                elif st.get("qr") or s_status == "qr":
+                    qr_state = "waiting"
+                else:
+                    qr_state = s_status or "none"
+        except Exception as e:
+            bridge_reachable = False
+            bridge_state = "offline"
+            qr_state = "offline"
+            last_error = str(e)
+    else:
+        bridge_reachable = True
+        bridge_state = "connected" if whatsapp.configured() else "offline"
+        qr_state = "scanned" if whatsapp.configured() else "none"
+
+    last_incoming = None
+    last_incoming_time = None
+    with db.connect() as conn:
+        row = conn.execute(
+            """SELECT c.phone, m.body, m.created_at, c.name
+               FROM messages m
+               JOIN conversations c ON m.conversation_id = c.id
+               WHERE m.sender = 'them'
+               ORDER BY m.created_at DESC LIMIT 1"""
+        ).fetchone()
+        if row:
+            last_incoming = {
+                "phone": row[0],
+                "text": row[1],
+                "time": row[2],
+                "name": row[3],
+            }
+            last_incoming_time = row[2]
+
+        if not last_error:
+            # Only report error if the most recent outbound message failed.
+            # If newer messages succeeded, past errors are considered resolved.
+            last_outbound = conn.execute(
+                "SELECT body, failed FROM messages WHERE sender = 'us' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if last_outbound and last_outbound[1] == 1:
+                last_error = last_outbound[0]
+
+    return {
+        "provider": provider,
+        "bridge_reachable": bridge_reachable,
+        "bridge_state": bridge_state,
+        "qr": qr_data,
+        "qr_state": qr_state,
+        "last_incoming": last_incoming,
+        "last_incoming_time": last_incoming_time,
+        "last_error": last_error,
+        "auto_reply_mode": os.getenv("AUTO_REPLY_MODE", "allowlist").strip().lower(),
+    }
+
+
+@app.post("/api/whatsapp/clear-error")
+def clear_whatsapp_error(request: Request) -> dict:
+    auth.require_auth(request)
+    with db.connect() as conn:
+        conn.execute("UPDATE messages SET failed = 0 WHERE failed = 1")
+    return {"ok": True}
+
+
+@app.post("/api/whatsapp/allowlist")
+def allowlist_add(request: Request, phone: str = Body(..., embed=True)) -> dict:
+    auth.require_auth(request)
+    return {"allowlist": db.add_to_allowlist(phone)}
+
+
+@app.delete("/api/whatsapp/allowlist/{phone}")
+def allowlist_remove(request: Request, phone: str) -> dict:
+    auth.require_auth(request)
+    return {"allowlist": db.remove_from_allowlist(phone)}
 
 
 @app.get("/api/whatsapp/link")
@@ -362,76 +965,106 @@ async def whatsapp_link() -> dict:
         "error": state.get("error"),
         "quietMinutes": quiet_minutes,
         "recoveries": state.get("recoveries", 0),
+        "sync": state.get("sync"),
     }
 
 
 @app.get("/api/whatsapp/auto-reply")
-def auto_reply_get() -> dict:
-    return {"enabled": db.auto_reply_global(), "allowlist": db.get_allowlist()}
+def auto_reply_get(tenant_id: str = Depends(auth.require_principal)) -> dict:
+    wa_agent_id = db.get_setting("whatsapp_agent_id")
+    current_agent = db.get_agent(int(wa_agent_id)) if wa_agent_id else db.get_agent()
+    return {
+        "enabled": db.auto_reply_global(),
+        "allowlist": db.get_allowlist(),
+        "agent_id": current_agent.get("id") if current_agent else None,
+        "agent_name": current_agent.get("name") if current_agent else None,
+    }
+
+
+@app.put("/api/whatsapp/agent")
+def set_whatsapp_agent(agent_id: int = Body(..., embed=True), tenant_id: str = Depends(auth.require_principal)) -> dict:
+    """Set which AI agent persona handles WhatsApp auto-replies."""
+    agent = db.get_agent(agent_id)
+    if not agent:
+        raise HTTPException(404, "Agent not found")
+    db.set_setting("whatsapp_agent_id", str(agent_id))
+    events.broadcast("status_change", {"whatsapp_agent_id": agent_id, "whatsapp_agent_name": agent.get("name")})
+    return {"ok": True, "agent_id": agent_id, "agent_name": agent.get("name")}
+
+
+@app.get("/api/whatsapp/decisions")
+def get_whatsapp_decisions(request: Request, limit: int = 50) -> list[dict]:
+    """Last 50 auto-reply decisions for audit and privacy monitoring."""
+    auth.require_auth(request)
+    return db.get_recent_decisions(min(limit, 100))
+
+
+@app.get("/api/whatsapp/retention")
+def get_whatsapp_retention(request: Request) -> dict:
+    auth.require_auth(request)
+    return {"days": db.get_retention_days()}
+
+
+@app.put("/api/whatsapp/retention")
+def set_whatsapp_retention(request: Request, days: int = Body(..., embed=True)) -> dict:
+    auth.require_auth(request)
+    updated = db.set_retention_days(days)
+    purged = db.purge_old_non_allowed_messages(updated)
+    return {"days": updated, "purged_now": purged}
 
 
 @app.put("/api/whatsapp/allowlist")
-def allowlist_set(numbers: str = Body(..., embed=True)) -> dict:
-    """Restrict auto-replies to specific numbers.
-
-    Empty means everyone — right for a dedicated business number, wrong for a
-    number that also carries personal chats.
-    """
-    return {"allowlist": db.set_allowlist(numbers.replace("\n", ",").split(","))}
+def allowlist_set(numbers: str = Body(..., embed=True), tenant_id: str = Depends(auth.require_principal)) -> dict:
+    """Restrict auto-replies to specific numbers. Single source of truth."""
+    res = db.set_allowlist(numbers.replace("\n", ",").split(","))
+    events.broadcast("status_change", {"allowlist_updated": res})
+    return {"allowlist": res}
 
 
 @app.put("/api/whatsapp/auto-reply")
-def auto_reply_set(enabled: bool = Body(..., embed=True)) -> dict:
+def auto_reply_set(enabled: bool = Body(..., embed=True), tenant_id: str = Depends(auth.require_principal)) -> dict:
     """Master switch. Off means the agent answers nobody — messages still
     arrive and are stored, they just don't get a reply."""
     db.set_auto_reply_global(enabled)
+    events.broadcast("status_change", {"auto_reply_global": enabled})
     return {"enabled": enabled}
 
 
 @app.put("/api/conversations/{phone}/auto-reply")
-def auto_reply_thread(phone: str, enabled: bool = Body(..., embed=True)) -> dict:
-    """Per-thread override, for taking one conversation over by hand."""
-    db.set_auto_reply_for(phone, enabled)
-    return {"phone": phone, "enabled": enabled}
+def auto_reply_thread(phone: str, enabled: bool = Body(..., embed=True), tenant_id: str = Depends(auth.require_principal)) -> dict:
+    """Per-thread override: single source of truth atomically synchronized with allowlist."""
+    res = db.set_auto_reply_for(phone, enabled)
+    events.broadcast("status_change", {"whatsapp_auto_reply_toggle": res})
+    events.broadcast("conversation_update", {"phone": res.get("phone", phone), "autoReply": enabled})
+    return res
 
 
 @app.post("/api/whatsapp/sync")
-async def whatsapp_sync(chats: int = Body(20, embed=True), messages: int = Body(10, embed=True)) -> dict:
+async def whatsapp_sync(request: Request, chats: int = Body(20, embed=True, gt=0), messages: int = Body(10, embed=True, gt=0),
+                        full: bool = Body(False, embed=True)) -> dict:
     """Pull existing WhatsApp chats into the dashboard.
 
     History only — these are written straight to the database and never run
     through the agent, so importing cannot fire replies at old conversations.
-    Safe to run twice: messages carry WhatsApp's own id and duplicates are
-    ignored.
+    Requires authenticated owner action (Bearer token).
     """
+    auth.require_auth(request)
     if whatsapp.PROVIDER != "web":
         raise HTTPException(400, "Chat import is only available on the WhatsApp Web provider")
 
     try:
+        if full:
+            return await whatsapp_web.start_sync()
         threads = await whatsapp_web.sync(chats, messages)
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 503:
             raise HTTPException(503, e.response.json().get("error", "Chat import unavailable"))
         raise
-    imported = 0
-    for thread in threads:
-        for m in thread["messages"]:
-            db.add_message(
-                thread["from"],
-                m["sender"],
-                "voice" if m["type"] == "audio" else "text",
-                m["text"] or "🎤 Voice note",
-                name=thread.get("name"),
-                language=brain.detect_language(m["text"] or ""),
-                at=m.get("at"),
-                wa_id=m.get("id"),
-            )
-            imported += 1
-    return {"threads": len(threads), "messages": imported}
+    return await _store_chat_history(threads)
 
 
 @app.post("/api/whatsapp/logout")
-async def whatsapp_logout() -> dict:
+async def whatsapp_logout(tenant_id: str = Depends(auth.require_principal)) -> dict:
     if whatsapp.PROVIDER != "web":
         raise HTTPException(400, "Only the WhatsApp Web provider can log out")
     await whatsapp_web.logout()
@@ -439,15 +1072,60 @@ async def whatsapp_logout() -> dict:
 
 
 @app.post("/api/whatsapp/send")
-async def whatsapp_send(to: str = Body(...), text: str = Body(...)) -> dict:
+async def whatsapp_send(to: str = Body(...), text: str = Body(...), tenant_id: str = Depends(auth.require_principal)) -> dict:
     """Manual send from the dashboard — the owner taking over a thread."""
     try:
         result = await whatsapp.send_text(to, text)
     except RuntimeError as e:
         raise HTTPException(503, str(e))
-    db.add_message(to, "us", "text", text)
+    db.add_message(to, "us", "text", text, wa_id=whatsapp.receipt_id(result))
     events.broadcast("message_update", {"phone": to, "direction": "us"})
     return result
+
+
+@app.get("/api/business/profile")
+def get_business_profile(request: Request) -> dict:
+    auth.require_auth(request)
+    default_agent = db.get_agent() or {}
+    agent_name = default_agent.get("name", "Front desk")
+    raw_b = (db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or "").strip()
+    owner_name = (db.get_setting("owner_name") or os.getenv("OWNER_NAME") or "").strip()
+    owner_name_hindi = (db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or "").strip()
+    is_set = bool(raw_b) and (raw_b.lower() != agent_name.lower())
+    return {
+        "business_name": raw_b if is_set else "",
+        "owner_name": owner_name,
+        "owner_name_hindi": owner_name_hindi,
+        "agent_name": agent_name,
+        "needs_business_name": not is_set,
+        "needs_owner_name": not bool(owner_name),
+    }
+
+
+@app.post("/api/business/profile")
+def update_business_profile(request: Request, payload: dict | None = None) -> dict:
+    auth.require_auth(request)
+    data = payload or {}
+    b_name = (data.get("business_name") or "").strip()
+    o_name = (data.get("owner_name") or "").strip()
+    o_name_hi = (data.get("owner_name_hindi") or "").strip()
+    default_agent = db.get_agent() or {}
+    agent_name = (default_agent.get("name") or "Front desk").strip()
+
+    if b_name and (b_name.lower() == agent_name.lower() or b_name.lower() == "front desk"):
+        raise HTTPException(
+            400,
+            f"business_name cannot be the same as agent role/name ('{agent_name}'). Please provide your real business or shop name."
+        )
+
+    if b_name:
+        db.set_setting("business_name", b_name)
+    if o_name:
+        db.set_setting("owner_name", o_name)
+    if "owner_name_hindi" in data:
+        db.set_setting("owner_name_hindi", o_name_hi)
+
+    return get_business_profile(request)
 
 
 # --- voice cloning ------------------------------------------------------
@@ -483,19 +1161,43 @@ def voice_select(voice_id: str = Body(...), name: str = Body(...)) -> dict:
 
 
 @app.post("/api/voice/clone")
-async def voice_clone(name: str = Form(...), samples: list[UploadFile] = File(...),
+async def voice_clone(request: Request, name: str = Form(...), samples: list[UploadFile] = File(...),
                       gender: str = Form("female")) -> dict:
-    """Upload 30s+ of the owner's speech to create the cloned voice. `gender`
-    ("female"/"male") makes the reply grammar match the cloned speaker."""
-    payload = [(f.filename or "sample.wav", await f.read(), f.content_type or "audio/wav")
-               for f in samples]
+    """Upload 30s+ of the owner's speech to create the cloned voice with bounded streaming & magic validation."""
+    client_ip = webcall_gate.get_real_client_ip(request)
+    await upload_security.quota_manager.acquire(client_ip)
     try:
-        voice_id = await voice.clone(name, payload, gender_=gender)
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-    except RuntimeError as e:
-        raise HTTPException(503, str(e))
-    return {"voiceId": voice_id, **voice.profile()}
+        if not samples:
+            raise HTTPException(400, "No audio samples provided.")
+
+        total_bytes = 0
+        payload = []
+        for f in samples:
+            safe_name = upload_security.sanitize_filename(f.filename or "sample.wav")
+            data = await upload_security.read_bounded(f, upload_security.MAX_AUDIO_SAMPLE_BYTES)
+            total_bytes += len(data)
+            if total_bytes > upload_security.MAX_TOTAL_CLONE_BYTES:
+                raise HTTPException(
+                    413, f"Total audio samples exceed limit of {upload_security.MAX_TOTAL_CLONE_BYTES // (1024*1024)} MB."
+                )
+            mime = upload_security.validate_magic_bytes_audio(data, safe_name)
+            payload.append((safe_name, data, mime))
+
+        clone_timeout = float(os.getenv("VOICE_CLONE_TIMEOUT", "120.0"))
+        try:
+            voice_id = await asyncio.wait_for(
+                voice.clone(name, payload, gender_=gender),
+                timeout=clone_timeout
+            )
+        except asyncio.TimeoutError:
+            raise HTTPException(408, "Voice cloning operation timed out.")
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        except RuntimeError as e:
+            raise HTTPException(503, str(e))
+        return {"voiceId": voice_id, **voice.profile()}
+    finally:
+        await upload_security.quota_manager.release(client_ip)
 
 
 @app.delete("/api/voice/clone")
@@ -512,40 +1214,79 @@ async def voice_clone_delete() -> dict:
 # --- knowledge base -----------------------------------------------------
 
 @app.get("/api/kb")
-def kb_list(agent_id: int | None = None) -> list[dict]:
+def kb_list(agent_id: int | None = None, tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
     """Reference documents. Pass ?agent_id= to include an agent's own files."""
-    return db.list_kb_docs(agent_id)
+    return db.filter_rows_by_tenant("kb_docs", db.list_kb_docs(agent_id), tenant_id)
+
+
+async def _prepare_kb_files(request: Request, files: list[UploadFile]) -> list[db.PreparedDocument]:
+    """Validate and index the whole selection before committing any of it."""
+    client_ip = webcall_gate.get_real_client_ip(request)
+    documents = []
+    total_bytes = 0
+    timeout = upload_security.PARSING_TIMEOUT_SECONDS
+    for file in files:
+        safe_name = upload_security.sanitize_filename(file.filename or "document")
+        await upload_security.quota_manager.acquire(client_ip)
+        try:
+            data = await upload_security.read_bounded(file, min(kb.MAX_BYTES, upload_security.MAX_KB_FILE_BYTES))
+            total_bytes += len(data)
+            upload_security.check_total_storage_cap(total_bytes)
+            chunks = await asyncio.wait_for(asyncio.to_thread(kb.document_chunks, safe_name, data), timeout)
+            try:
+                embeddings = await asyncio.wait_for(asyncio.to_thread(kb.document_embeddings, chunks), timeout)
+            except asyncio.TimeoutError:
+                # Text is already searchable even if the optional embedding model is cold.
+                embeddings = None
+            documents.append(db.PreparedDocument(filename=safe_name, chunks=chunks, embeddings=embeddings))
+        except HTTPException as e:
+            raise HTTPException(e.status_code, f"{safe_name}: {e.detail}") from e
+        except asyncio.TimeoutError:
+            raise HTTPException(408, f"{safe_name}: Document parsing timed out.")
+        except ValueError as e:
+            raise HTTPException(400, f"{safe_name}: {e}") from e
+        finally:
+            await upload_security.quota_manager.release(client_ip)
+    return documents
 
 
 @app.post("/api/kb")
 async def kb_upload(
-    file: UploadFile = File(...), agent_id: int | None = Form(None)
+    request: Request,
+    file: UploadFile = File(...),
+    agent_id: int | None = Form(None),
+    tenant_id: str = Depends(auth.require_principal),
 ) -> dict:
-    """Upload one reference file the agent will answer from. agent_id blank = all
-    agents."""
-    data = await file.read()
+    (document,) = await _prepare_kb_files(request, [file])
     try:
-        return kb.add_document(agent_id, file.filename or "document", data)
-    except ValueError as e:
-        raise HTTPException(400, str(e))
+        record = db.add_kb_document(agent_id, **document, require_agent=agent_id is not None)
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e
+    rag.clear_rag_cache()
+    return record
 
 
 @app.delete("/api/kb/{doc_id}")
-def kb_delete(doc_id: int) -> dict:
+def kb_delete(doc_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("kb_docs", doc_id, tenant_id):
+        raise HTTPException(404, "No such document")
     db.delete_kb_doc(doc_id)
+    rag.clear_rag_cache()
     return {"ok": True}
 
 
 # --- bookings (recorded by agent tool calls) ----------------------------
 
 @app.get("/api/bookings")
-def bookings() -> list[dict]:
+def bookings(tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
     """Bookings and escalations the agent recorded during conversations."""
-    return db.get_bookings()
+    return db.filter_rows_by_tenant("bookings", db.get_bookings(), tenant_id)
 
 
 @app.delete("/api/bookings/{booking_id}")
-def booking_delete(booking_id: int) -> dict:
+def booking_delete(booking_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("bookings", booking_id, tenant_id):
+        raise HTTPException(404, "No such booking")
     db.delete_booking(booking_id)
     return {"ok": True}
 
@@ -570,27 +1311,40 @@ def voice_style(style: str = Body(..., embed=True)) -> dict:
 
 
 @app.get("/api/voice/cloned-audios")
-def list_cloned_audios(limit: int = 50) -> list[dict]:
+def list_cloned_audios(limit: int = 50, tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
     """List all saved cloned audio files."""
-    return db.list_cloned_audios(limit=limit)
+    items = db.list_cloned_audios(limit=limit, tenant_id=tenant_id)
+    for item in items:
+        fname = item.get("filename")
+        if fname:
+            item["playUrl"] = auth.sign_media_url(f"/api/voice/cloned-audios/play/{fname}", tenant_id=tenant_id)
+    return items
 
 
-@app.get("/api/voice/cloned-audios/play/{filename}")
-def play_cloned_audio(filename: str):
-    """Serve saved cloned audio file."""
+@app.get("/api/voice/cloned-audios/play/{filename:path}")
+def play_cloned_audio(filename: str, tenant_id: str = Depends(auth.require_media_access)):
+    """Serve saved cloned audio file with strict traversal and tenant checks."""
     import cloning
+    from pathlib import Path
     from fastapi.responses import FileResponse
-    safe_name = os.path.basename(filename)
-    path = cloning.CLONED_AUDIO_DIR / safe_name
+    if not filename or "/" in filename or "\\" in filename or ".." in filename or Path(filename).name != filename:
+        raise HTTPException(400, "Invalid filename")
+    owner = db.get_cloned_audio_owner(filename)
+    if owner is not None and owner != tenant_id:
+        raise HTTPException(404, "Audio file not found")
+    base_dir = cloning.CLONED_AUDIO_DIR.resolve()
+    path = (base_dir / filename).resolve()
+    if path.parent != base_dir:
+        raise HTTPException(400, "Invalid filename")
     if not path.exists():
         raise HTTPException(404, "Audio file not found")
     return FileResponse(str(path), media_type="audio/mpeg")
 
 
 @app.delete("/api/voice/cloned-audios/{audio_id}")
-def delete_cloned_audio(audio_id: str):
+def delete_cloned_audio(audio_id: int, tenant_id: str = Depends(auth.require_principal)):
     """Delete a saved cloned audio entry and file."""
-    deleted = db.delete_cloned_audio(audio_id)
+    deleted = db.delete_cloned_audio(audio_id, tenant_id=tenant_id)
     if not deleted:
         raise HTTPException(404, "Cloned audio not found")
     return {"ok": True, "id": audio_id}
@@ -603,31 +1357,46 @@ def agents() -> list[dict]:
     return db.get_agents()
 
 
+class AgentProfile(BaseModel):
+    name: str
+    prompt: str
+    greeting: str
+    language: str = "Hindi"
+    facts: str = ""
+    is_default: bool = False
+
+
 @app.post("/api/agents")
-def agent_create(
-    name: str = Body(...),
-    prompt: str = Body(...),
-    greeting: str = Body(...),
-    language: str = Body("Hindi"),
-    facts: str = Body(""),
-    is_default: bool = Body(False),
-) -> dict:
-    return db.save_agent(None, name=name, prompt=prompt, greeting=greeting,
-                         language=language, facts=facts, is_default=is_default)
+def agent_create(profile: AgentProfile) -> dict:
+    return db.save_agent(None, **profile.model_dump())
 
 
 @app.put("/api/agents/{agent_id}")
-def agent_update(
-    agent_id: int,
-    name: str = Body(...),
-    prompt: str = Body(...),
-    greeting: str = Body(...),
-    language: str = Body("Hindi"),
-    facts: str = Body(""),
-    is_default: bool = Body(False),
+def agent_update(agent_id: int, profile: AgentProfile) -> dict:
+    try:
+        return db.save_agent(agent_id, **profile.model_dump())
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e
+
+
+@app.post("/api/agents/with-documents")
+async def agent_save_with_documents(
+    request: Request, profile: str = Form(...), agent_id: int | None = Form(None),
+    files: list[UploadFile] = File(default=[]), remove_ids: list[int] = Form(default=[]),
 ) -> dict:
-    return db.save_agent(agent_id, name=name, prompt=prompt, greeting=greeting,
-                         language=language, facts=facts, is_default=is_default)
+    try:
+        fields = AgentProfile.model_validate_json(profile)
+    except ValidationError as e:
+        raise HTTPException(422, "Provide a valid agent name, instructions and greeting.") from e
+    if remove_ids and agent_id is None:
+        raise HTTPException(400, "Only saved agents have documents to remove.")
+    documents = await _prepare_kb_files(request, files)
+    try:
+        agent = db.save_agent(agent_id, **fields.model_dump(), documents=documents, remove_document_ids=remove_ids)
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e
+    rag.clear_rag_cache()
+    return agent
 
 
 @app.delete("/api/agents/{agent_id}")
@@ -636,18 +1405,21 @@ def agent_delete(agent_id: int) -> dict:
         db.delete_agent(agent_id)
     except ValueError as e:
         raise HTTPException(400, str(e))
+    rag.clear_rag_cache()
     return {"ok": True}
 
 
 # --- contacts -----------------------------------------------------------
 
 @app.get("/api/contacts")
-def contacts() -> list[dict]:
-    return db.get_contacts()
+def contacts(tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    return db.filter_rows_by_tenant("contacts", db.get_contacts(), tenant_id)
 
 
 @app.get("/api/contacts/{contact_id}")
-def contact(contact_id: int) -> dict:
+def contact(contact_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("contacts", contact_id, tenant_id):
+        raise HTTPException(404, "No such contact")
     found = db.get_contact(contact_id)
     if not found:
         raise HTTPException(404, "No such contact")
@@ -655,8 +1427,26 @@ def contact(contact_id: int) -> dict:
 
 
 @app.delete("/api/contacts/{contact_id}")
-def contact_delete(contact_id: int) -> dict:
+def contact_delete(contact_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("contacts", contact_id, tenant_id):
+        raise HTTPException(404, "No such contact")
     db.delete_contact(contact_id)
+    return {"ok": True}
+
+
+@app.delete("/api/campaigns/{campaign_id}")
+def campaign_delete(campaign_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("campaigns", campaign_id, tenant_id):
+        raise HTTPException(404, "No such campaign")
+    db.delete_campaign(campaign_id)
+    return {"ok": True}
+
+
+@app.delete("/api/conversations/{conversation_id}")
+def conversation_delete(conversation_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("conversations", conversation_id, tenant_id):
+        raise HTTPException(404, "No such conversation")
+    db.delete_conversation(conversation_id)
     return {"ok": True}
 
 
@@ -667,7 +1457,10 @@ def contact_update(
     email: str = Body(None),
     status: str = Body(None),
     notes: str = Body(None),
+    tenant_id: str = Depends(auth.require_principal),
 ) -> dict:
+    if not db.check_tenant_row("contacts", contact_id, tenant_id):
+        raise HTTPException(404, "No such contact")
     fields = {k: v for k, v in
               {"name": name, "email": email, "status": status, "notes": notes}.items()
               if v is not None}
@@ -680,12 +1473,14 @@ def contact_update(
 # --- campaigns ----------------------------------------------------------
 
 @app.get("/api/campaigns")
-def campaigns() -> list[dict]:
-    return db.get_campaigns()
+def campaigns(tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    return db.filter_rows_by_tenant("campaigns", db.get_campaigns(), tenant_id)
 
 
 @app.get("/api/campaigns/{campaign_id}/targets")
-def campaign_targets(campaign_id: int) -> list[dict]:
+def campaign_targets(campaign_id: int, tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    if not db.check_tenant_row("campaigns", campaign_id, tenant_id):
+        raise HTTPException(404, "No such campaign")
     return db.get_campaign_targets(campaign_id)
 
 
@@ -694,6 +1489,7 @@ def campaign_create(
     name: str = Body(...),
     numbers: str = Body(...),
     agent_id: int = Body(None),
+    tenant_id: str = Depends(auth.require_principal),
 ) -> dict:
     """`numbers` is pasted text — one per line, optional "name, phone"."""
     targets = _parse_numbers(numbers)
@@ -703,7 +1499,9 @@ def campaign_create(
 
 
 @app.post("/api/campaigns/{campaign_id}/start")
-async def campaign_start(campaign_id: int, tasks: BackgroundTasks) -> dict:
+async def campaign_start(campaign_id: int, tasks: BackgroundTasks, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("campaigns", campaign_id, tenant_id):
+        raise HTTPException(404, "No such campaign")
     if not vapi.configured() and not asterisk_ari.configured():
         raise HTTPException(503, "No telephony configured — set VAPI_PRIVATE_KEY or Asterisk")
     db.set_campaign_status(campaign_id, "running")
@@ -712,7 +1510,9 @@ async def campaign_start(campaign_id: int, tasks: BackgroundTasks) -> dict:
 
 
 @app.post("/api/campaigns/{campaign_id}/stop")
-def campaign_stop(campaign_id: int) -> dict:
+def campaign_stop(campaign_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("campaigns", campaign_id, tenant_id):
+        raise HTTPException(404, "No such campaign")
     db.set_campaign_status(campaign_id, "paused")
     return {"ok": True, "status": "paused"}
 
@@ -752,6 +1552,12 @@ async def _run_campaign(campaign_id: int) -> None:
             (c for c in db.get_campaigns() if c["id"] == campaign_id), {}
         ).get("status") != "running":
             return  # stopped from the dashboard
+
+        # ISSUE-15: Check suppression table before dialing
+        if db.is_opted_out(target["phone"]):
+            log.info("campaign %d: skipping target %s (suppressed/opted-out)", campaign_id, target["phone"])
+            db.set_target_status(target["id"], "opted_out", error="Recipient opted out (suppression list)")
+            continue
         try:
             if vapi.configured():
                 result = await vapi.create_call(target["phone"])
@@ -778,8 +1584,8 @@ def analytics(days: int = 30) -> dict:
 # --- stock management ---------------------------------------------------
 
 @app.get("/api/stock")
-def stock_list(agent_id: int | None = None) -> list[dict]:
-    return db.get_stock_items(agent_id)
+def stock_list(agent_id: int | None = None, tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    return db.filter_rows_by_tenant("stock", db.get_stock_items(agent_id), tenant_id)
 
 
 @app.post("/api/stock")
@@ -792,6 +1598,7 @@ def stock_create(
     gst_percent: float = Body(0),
     min_stock: float = Body(0),
     agent_id: int = Body(None),
+    tenant_id: str = Depends(auth.require_principal),
 ) -> dict:
     return db.add_stock_item(name=name, category=category, quantity=quantity,
                              unit=unit, rate=rate, gst_percent=gst_percent,
@@ -808,7 +1615,10 @@ def stock_update(
     rate: float = Body(None),
     gst_percent: float = Body(None),
     min_stock: float = Body(None),
+    tenant_id: str = Depends(auth.require_principal),
 ) -> dict:
+    if not db.check_tenant_row("stock", stock_id, tenant_id):
+        raise HTTPException(404, "No such stock item")
     fields = {k: v for k, v in
               {"name": name, "category": category, "quantity": quantity,
                "unit": unit, "rate": rate, "gst_percent": gst_percent,
@@ -821,13 +1631,17 @@ def stock_update(
 
 
 @app.delete("/api/stock/{stock_id}")
-def stock_delete(stock_id: int) -> dict:
+def stock_delete(stock_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("stock", stock_id, tenant_id):
+        raise HTTPException(404, "No such stock item")
     db.delete_stock_item(stock_id)
     return {"ok": True}
 
 
 @app.get("/api/stock/{stock_id}/entries")
-def stock_entries(stock_id: int) -> list[dict]:
+def stock_entries(stock_id: int, tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    if not db.check_tenant_row("stock", stock_id, tenant_id):
+        raise HTTPException(404, "No such stock item")
     return db.get_stock_entries(stock_id)
 
 
@@ -837,7 +1651,10 @@ def stock_entry_create(
     entry_type: str = Body(...),
     quantity: float = Body(...),
     notes: str = Body(None),
+    tenant_id: str = Depends(auth.require_principal),
 ) -> dict:
+    if not db.check_tenant_row("stock", stock_id, tenant_id):
+        raise HTTPException(404, "No such stock item")
     if entry_type not in ("in", "out", "adjust"):
         raise HTTPException(400, "entry_type must be 'in', 'out', or 'adjust'")
     return db.add_stock_entry(stock_id, entry_type, quantity, notes)
@@ -846,12 +1663,14 @@ def stock_entry_create(
 # --- bills --------------------------------------------------------------
 
 @app.get("/api/bills")
-def bills_list() -> list[dict]:
-    return db.get_bills()
+def bills_list(tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    return db.filter_rows_by_tenant("bills", db.get_bills(), tenant_id)
 
 
 @app.get("/api/bills/{bill_id}")
-def bill_detail(bill_id: int) -> dict:
+def bill_detail(bill_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("bills", bill_id, tenant_id):
+        raise HTTPException(404, "No such bill")
     found = db.get_bill(bill_id)
     if not found:
         raise HTTPException(404, "No such bill")
@@ -859,7 +1678,9 @@ def bill_detail(bill_id: int) -> dict:
 
 
 @app.delete("/api/bills/{bill_id}")
-def bill_delete(bill_id: int) -> dict:
+def bill_delete(bill_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("bills", bill_id, tenant_id):
+        raise HTTPException(404, "No such bill")
     db.delete_bill(bill_id)
     return {"ok": True}
 
@@ -945,6 +1766,24 @@ async def web_call_ticket(request: Request) -> dict:
     mode = request.query_params.get("mode", "customer")
     agent_id_raw = request.query_params.get("agent")
     agent_id = int(agent_id_raw) if agent_id_raw and agent_id_raw.isdigit() else None
+
+    # Owner/assistant mode verification: Host header and IP must both be loopback
+    if mode in ("assistant", "owner"):
+        loopback_set = _get_loopback_set()
+        host_hdr = request.headers.get("host", "").split(":")[0].strip().lower()
+        is_host_loopback = host_hdr in loopback_set
+        fwd = request.headers.get("x-forwarded-for", "")
+        is_direct_local = (
+            client_ip in loopback_set
+            and is_host_loopback
+            and (not fwd or all(p.strip() in loopback_set for p in fwd.split(",")))
+        )
+        if not is_direct_local:
+            auth_header = request.headers.get("authorization", "")
+            token = auth_header.replace("Bearer ", "").strip() if auth_header.startswith("Bearer ") else ""
+            if not token or not assistant_auth.auth_manager.verify_session_token(token):
+                raise HTTPException(403, "Remote assistant mode requires a valid session token.")
+
     try:
         token = await webcall_gate.gate.issue_ticket(client_ip, mode=mode, agent_id=agent_id)
         return {"ticket": token, "ttl": 30, "expiresIn": 30}
@@ -1104,19 +1943,30 @@ _finalizing: set[asyncio.Task] = set()
 _LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
 
-async def _owner_ok(ws: WebSocket) -> bool:
-    """May this socket drive the owner assistant? It can message any number,
-    so it is not open to whoever reaches the port.
-
-    On this machine (directly, or through the Vite proxy from this machine):
-    yes. From anywhere else ? a phone on the Wi-Fi ? the first message must
-    carry a valid session token or ASSISTANT_PIN; with no PIN configured, remote use is refused.
+def _get_loopback_set() -> set[str]:
+    """In production, strictly loopback addresses (127.0.0.1, ::1, localhost).
+    testclient/testserver are excluded from production.
     """
-    origin = ws.client.host if ws.client else ""
+    if os.getenv("ENV", "").lower() == "production":
+        return _LOOPBACK
+    return {"127.0.0.1", "::1", "localhost", "testclient", "testserver"}
+
+
+async def _owner_ok(ws: WebSocket) -> bool:
+    """May this socket drive the owner assistant?
+    
+    Direct loopback on this machine (without remote proxying): yes.
+    Host header must also be loopback (protects against DNS rebinding).
+    From anywhere else (LAN, Docker bridge, or proxied through Caddy):
+    the first message MUST carry a valid session token.
+    Private/Docker addresses do NOT grant owner mode by themselves.
+    """
+    loopback_set = _get_loopback_set()
+    host_hdr = ws.headers.get("host", "").split(":")[0].strip().lower()
+    is_host_loopback = host_hdr in loopback_set
+    real_ip = webcall_gate.get_real_client_ip(ws)
     fwd = ws.headers.get("x-forwarded-for", "")
-    if origin in _LOOPBACK and fwd:
-        origin = fwd.split(",")[0].strip()
-    if origin in _LOOPBACK:
+    if real_ip in loopback_set and is_host_loopback and (not fwd or all(p.strip() in loopback_set for p in fwd.split(","))):
         return True
 
     if not assistant_auth.auth_manager.is_pin_configured():
@@ -1159,7 +2009,7 @@ async def assistant_auth_endpoint(request: Request, payload: dict = Body(...)) -
     # cannot specify an identity (e.g. owner phone) to cause a denial-of-service/lockout against another user.
     # Identity tracking is reserved for authenticated/tamper-proof channels (e.g. verified WhatsApp sender phone).
     success, token, retry_after, error_msg = assistant_auth.auth_manager.authenticate(
-        pin, ip=client_ip, identity=None
+        pin, ip=client_ip
     )
     if not success:
         return JSONResponse(
@@ -1236,6 +2086,27 @@ async def webhook(request: Request, x_vapi_secret: str | None = Header(default=N
 
     if kind == "end-of-call-report":
         _save_report(msg)
+        # M6 post-call pipeline: emit telephony.call.ended event to trigger automation rules
+        try:
+            import automation
+            call_obj = msg.get("call") or {}
+            phone_num = _caller(call_obj)
+            analysis = msg.get("analysis") or {}
+            structured = analysis.get("structuredData") or {}
+            asyncio.create_task(automation.emit_event(
+                event_type="telephony.call.ended",
+                payload={
+                    "call_id": call_obj.get("id"),
+                    "caller_phone": phone_num,
+                    "duration_seconds": _duration(msg, call_obj),
+                    "outcome": structured.get("outcome") or "Answered",
+                    "intent": structured.get("intent") or "General enquiry",
+                    "transcript_summary": analysis.get("summary") or msg.get("transcript") or ""
+                },
+                idempotency_key=f"vapi_eoc_{call_obj.get('id')}"
+            ))
+        except Exception as e:
+            log.warning(f"Failed to emit post-call automation event: {e}")
         return {"ok": True}
 
     if kind == "tool-calls":

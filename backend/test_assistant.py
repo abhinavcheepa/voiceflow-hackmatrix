@@ -10,11 +10,15 @@ import asyncio
 import os
 import tempfile
 
-os.environ["DATABASE_PATH"] = os.path.join(tempfile.mkdtemp(), "test.db")
+_test_db_dir = tempfile.mkdtemp()
+_test_db_file = os.path.join(_test_db_dir, "test_assistant.db")
+os.environ["DB_PATH"] = _test_db_file
+os.environ["DATABASE_PATH"] = _test_db_file
 os.environ.pop("ASSISTANT_PIN", None)
 
 import brain  # noqa: E402
 import db  # noqa: E402
+db.DB_PATH = _test_db_file
 import main  # noqa: E402
 import tools  # noqa: E402
 import whatsapp  # noqa: E402
@@ -116,15 +120,15 @@ def test_started_chat_is_answered_by_the_chosen_agent_with_its_goal(monkeypatch)
                               greeting="Namaste", language="Hindi")
     db.set_allowlist(["9000000001"])  # an allowlist that does NOT include the target
     ctx = {"owner": True, "_turn": 1}
-    args = {"phone": "98765 43210", "agent_name": "Collections",
+    args = {"phone": "99999 00001", "agent_name": "Collections",
             "goal": "collect the pending Rs 4800", "opening_message": "Namaste, payment ke baare mein"}
     assert "NOT SENT YET" in _run("start_whatsapp_chat", args, ctx)
     ctx["_turn"] = 2
     assert "Ho gaya" in _run("start_whatsapp_chat", args, ctx)
-    assert sent == [("919876543210", "Namaste, payment ke baare mein")]
-    assert db.conversation_brief("919876543210") == {"agent_id": collector["id"],
+    assert sent == [("919999900001", "Namaste, payment ke baare mein")]
+    assert db.conversation_brief("919999900001") == {"agent_id": collector["id"],
                                                      "goal": "collect the pending Rs 4800"}
-    assert db.auto_reply_block("919876543210") is None  # allowlist was extended
+    assert db.auto_reply_block("919999900001") is not None  # outbound-by-name does NOT extend allowlist
 
     # Their reply is answered by Collections, steering toward the goal.
     seen = {}
@@ -134,10 +138,11 @@ def test_started_chat_is_answered_by_the_chosen_agent_with_its_goal(monkeypatch)
         return "Ji, aap payment kab tak kar denge?"
 
     monkeypatch.setattr(brain, "reply", fake_reply)
-    asyncio.run(whatsapp.reply_to("919876543210", "Haan boliye", "Haan boliye", False, "Hinglish"))
+    db.add_to_allowlist("919999900001")
+    asyncio.run(whatsapp.reply_to("919999900001", "Haan boliye", "Haan boliye", False, "Hinglish"))
     assert "Polite payment follow-ups" in seen["prompt"]
     assert "collect the pending Rs 4800" in seen["prompt"]
-    assert sent[-1] == ("919876543210", "Ji, aap payment kab tak kar denge?")
+    assert sent[-1] == ("919999900001", "Ji, aap payment kab tak kar denge?")
     db.set_allowlist([])
 
 
@@ -149,7 +154,10 @@ def test_recent_activity_reads_the_business():
 class FakeWS:
     def __init__(self, host, headers=None, first=None):
         self.client = type("C", (), {"host": host})()
-        self.headers = headers or {}
+        h = {"host": host}
+        if headers:
+            h.update(headers)
+        self.headers = h
         self._first = first
 
     async def receive_json(self):
@@ -178,18 +186,18 @@ def test_assistant_access(monkeypatch):
 def test_send_by_name_finds_the_saved_contact(monkeypatch):
     """'लाविम भय' is how speech-to-text heard 'Lavish bhai'."""
     _wa(monkeypatch)
-    db.touch_contact("919301012363", "Lavish")
-    db.touch_contact("919300000000", "Ramesh")
-    assert tools.find_contacts("लाविम भय")[0][1:] == ("Lavish", "919301012363")
-    assert tools.find_contacts("Lavish bhai")[0][2] == "919301012363"
+    db.touch_contact("919999900004", "Lavish")
+    db.touch_contact("919999900005", "Ramesh")
+    assert tools.find_contacts("लाविम भय")[0][1:] == ("Lavish", "919999900004")
+    assert tools.find_contacts("Lavish bhai")[0][2] == "919999900004"
     assert tools.find_contacts("Zubair") == []
 
     ctx = {"owner": True, "_turn": 1}
     ask = _run("send_whatsapp", {"phone": "लाविम भय", "message": "Test message"}, ctx)
-    assert "NOT SENT YET" in ask and "Lavish (91 93010 12363)" in ctx["_pending"]["ask"]
+    assert "NOT SENT YET" in ask and "Lavish (91 99999 00004)" in ctx["_pending"]["ask"]
     ctx["_turn"] = 2
     assert "Bhej diya" in asyncio.run(tools.approve_pending(ctx))
-    assert sent == [("919301012363", "Test message")]
+    assert sent == [("919999900004", "Test message")]
 
 
 def test_unknown_name_asks_for_the_number_then_remembers_it(monkeypatch):
@@ -257,10 +265,22 @@ def test_auto_reply_settings_change_settings_and_send_nothing(monkeypatch):
     _wa(monkeypatch)
     db.set_allowlist(["9000000001"])
     ctx = {"owner": True, "_turn": 1}
+    # Turn 1: confirmation guard prompts the owner
     out = _run("auto_reply_settings", {"action": "allow", "phone": "99999 00001"}, ctx)
-    assert "Ho gaya" in out and not sent
+    assert "NOT SENT YET" in out or "pakka" in out
+    # Turn 2: owner says yes -> applied
+    ctx["_turn"] = 2
+    out2 = _run("auto_reply_settings", {"action": "allow", "phone": "99999 00001"}, ctx)
+    assert "Ho gaya" in out2 and not sent
     assert db.auto_reply_block("919999900001") is None
-    _run("auto_reply_settings", {"action": "block", "phone": "99999 00001"}, ctx)
+
+    # Block also uses confirmation guard
+    ctx["_turn"] = 3
+    out3 = _run("auto_reply_settings", {"action": "block", "phone": "99999 00001"}, ctx)
+    assert "NOT SENT YET" in out3 or "pakka" in out3
+    ctx["_turn"] = 4
+    out4 = _run("auto_reply_settings", {"action": "block", "phone": "99999 00001"}, ctx)
+    assert "Ho gaya" in out4
     assert db.auto_reply_block("919999900001") is not None
     assert db.get_allowlist()  # never emptied — empty would mean "reply to everyone"
     assert "Only these numbers" in _run("auto_reply_settings", {"action": "status"}, ctx)

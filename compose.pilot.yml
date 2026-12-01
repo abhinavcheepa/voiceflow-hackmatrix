@@ -1,0 +1,95 @@
+name: voiceflow-pilot
+
+x-logging: &logging
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    logging: *logging
+    env_file: .env
+    environment:
+      ENV: production
+      API_TOKEN: ${API_TOKEN:?Set a random owner token}
+      WA_BRIDGE_TOKEN: ${WA_BRIDGE_TOKEN:?Set a separate random bridge token}
+      WA_BRIDGE_URL: http://127.0.0.1:8100
+      PUBLIC_URL: https://${DOMAIN:?Set your DNS hostname}
+      CORS_ORIGINS: https://${DOMAIN:?Set your DNS hostname}
+      FORWARDED_ALLOW_IPS: 172.29.87.2
+      TRUSTED_PROXIES: 172.29.87.2/32
+      DB_PATH: /data/voiceflow.db
+      RECORDINGS_DIR: /data/recordings
+      CLONED_AUDIO_DIR: /data/recordings/cloned
+      ENABLE_OMNIVOICE_PREVIEW: "false"
+    volumes:
+      - app_data:/data
+      - clone_profiles:/app/clones
+      - model_cache:/home/appuser/.cache
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 60s
+
+  wa-bridge:
+    build: ./wa-bridge
+    restart: unless-stopped
+    logging: *logging
+    network_mode: service:backend
+    depends_on:
+      backend:
+        condition: service_healthy
+        restart: true
+    environment:
+      NODE_ENV: production
+      BRIDGE_PORT: "8100"
+      BACKEND_URL: http://127.0.0.1:8000
+      WA_BRIDGE_TOKEN: ${WA_BRIDGE_TOKEN:?Set a separate random bridge token}
+      BRIDGE_SESSION_DIR: /app/.session
+    volumes:
+      - wa_session:/app/.session
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8100/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      DOMAIN: ${DOMAIN:?Set your DNS hostname}
+    networks:
+      default:
+        ipv4_address: 172.29.87.2
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./dist:/srv/voiceflow:ro
+      - tls_data:/data
+      - tls_config:/config
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  app_data:
+  clone_profiles:
+  model_cache:
+  wa_session:
+  tls_data:
+  tls_config:
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.29.87.0/24

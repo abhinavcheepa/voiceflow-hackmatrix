@@ -126,7 +126,8 @@ def test_pending_replies_ignores_old_messages():
     assert not [r for r in db.pending_replies() if r["phone"] == phone]
 
 
-def test_reply_needs_all_three_switches():
+def test_reply_needs_all_three_switches(monkeypatch):
+    monkeypatch.setenv('AUTO_REPLY_MODE', 'all')
     """Global, allowlist and per-thread must all agree before the agent speaks —
     this is what keeps a personal number from answering friends."""
     db.init()
@@ -194,7 +195,8 @@ def test_a_call_can_be_ended_after_it_was_opened():
     assert row["started_at"] == "2026-01-01T00:00:00+00:00", row
 
 
-def test_blocked_reply_says_which_switch_stopped_it():
+def test_blocked_reply_says_which_switch_stopped_it(monkeypatch):
+    monkeypatch.setenv('AUTO_REPLY_MODE', 'all')
     """Three switches can each stop a reply. Silence about which one is the bug.
 
     "WhatsApp isn't replying" cost hours more than once because nothing in the
@@ -247,12 +249,13 @@ def _stub_client(responses):
     return httpx.AsyncClient(transport=httpx.MockTransport(lambda _req: next(queue)))
 
 
-def test_rate_limit_is_waited_out_not_given_up_on():
+def test_rate_limit_is_waited_out_not_given_up_on(monkeypatch):
     """A Groq 429 clears in seconds. Losing a customer's reply to it is a bug.
 
     This happened live: one 429 during a burst turned into '[auto-reply failed]'
     and the customer waited two minutes for the sweep to try again.
     """
+    monkeypatch.setattr(brain, "ALLOW_EXTERNAL_LLM", True)
     responses = [
         httpx.Response(429, headers={"retry-after": "0"},
                        json={"error": {"message": "Rate limit reached."}}),
@@ -267,8 +270,9 @@ def test_rate_limit_is_waited_out_not_given_up_on():
     assert asyncio.run(go())["choices"][0]["message"]["content"] == "hi"
 
 
-def test_rate_limit_error_names_the_actual_limit():
+def test_rate_limit_error_names_the_actual_limit(monkeypatch):
     """A bare '429 Too Many Requests' says nothing. Keep the provider's reason."""
+    monkeypatch.setattr(brain, "ALLOW_EXTERNAL_LLM", True)
     reason = "Rate limit reached for model `llama-3.3-70b-versatile` on tokens per minute"
     responses = [
         httpx.Response(429, headers={"retry-after": "0"}, json={"error": {"message": reason}})
@@ -298,37 +302,34 @@ def test_rate_limit_wait_comes_from_the_provider():
     ) == brain.MAX_BACKOFF_SECONDS
 
 
-def test_empty_reply_is_an_error_not_silence():
+def test_empty_reply_is_an_error_not_silence(monkeypatch, caplog):
     """A reasoning model can spend all of max_tokens thinking and return "".
 
-    That empty string reached TTS, which produced no audio, and the caller
-    simply heard nothing — reported as "the agent randomly stops responding".
+    That empty string must never reach TTS as silence — brain.reply() must
+    log the empty-reply error and return a non-empty degraded handoff reply.
     """
+    monkeypatch.setattr(brain, "ALLOW_EXTERNAL_LLM", True)
+    monkeypatch.setattr(brain, "CHAT_API_KEY", "test-key")
     responses = [httpx.Response(200, json={"choices": [{"message": {"content": ""}}]})]
 
     async def go():
         async with _stub_client(responses) as client:
-            brain.http = lambda: client  # noqa: E731 - swap the pool for the stub
+            monkeypatch.setattr(brain, "http", lambda: client)
             return await brain.reply("919000000099", "hello", history=[], prompt="p")
 
-    real_http, real_key = brain.http, brain.CHAT_API_KEY
-    brain.CHAT_API_KEY = "test-key"  # no network happens; the stub answers
-    try:
-        asyncio.run(go())
-    except RuntimeError as e:
-        assert "empty reply" in str(e), e
-    else:
-        raise AssertionError("an empty completion must raise, not return ''")
-    finally:
-        brain.http, brain.CHAT_API_KEY = real_http, real_key
+    with caplog.at_level("ERROR", logger="voiceflow.brain"):
+        out = asyncio.run(go())
+    assert out.strip(), "empty completion must not produce silent ''"
+    assert any("empty reply" in r.message for r in caplog.records)
 
 
-def test_retired_model_error_says_the_model_is_gone():
+def test_retired_model_error_says_the_model_is_gone(monkeypatch):
     """Groq retired llama-3.3-70b-versatile and every reply began 404ing.
 
     A bare "404 Not Found" reads like a wrong URL, which is where the time went.
     The message must name the model and how to find a live one.
     """
+    monkeypatch.setattr(brain, "ALLOW_EXTERNAL_LLM", True)
     responses = [httpx.Response(404, json={"error": {"message": "model not found"}})]
 
     async def go():
@@ -344,8 +345,9 @@ def test_retired_model_error_says_the_model_is_gone():
         raise AssertionError("a 404 on chat/completions must raise a clear error")
 
 
-def test_non_429_errors_still_raise_immediately():
+def test_non_429_errors_still_raise_immediately(monkeypatch):
     """Only rate limits are retried — a bad key must fail loudly, not four times."""
+    monkeypatch.setattr(brain, "ALLOW_EXTERNAL_LLM", True)
     calls = []
 
     def handler(_req):
@@ -365,9 +367,10 @@ def test_non_429_errors_still_raise_immediately():
     assert len(calls) == 1, f"401 was retried {len(calls)} times"
 
 
-def test_chat_fails_over_to_the_next_provider():
+def test_chat_fails_over_to_the_next_provider(monkeypatch):
     """A dead primary (retired model, 404) must not drop the reply — the next
     provider answers. This is the Groq 404 outage, survived instead of fatal."""
+    monkeypatch.setattr(brain, "ALLOW_EXTERNAL_LLM", True)
     responses = [
         httpx.Response(404, json={"error": {"message": "model decommissioned"}}),
         httpx.Response(200, json={"choices": [{"message": {"content": "backup answered"}}]}),

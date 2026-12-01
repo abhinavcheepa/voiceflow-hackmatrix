@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { Phone, PhoneOff, Loader2, AlertTriangle } from "lucide-react";
 import { Card, Waveform } from "../ui.jsx";
-import { API, useApi } from "../api.js";
+import { API, getCsrfToken, useApi } from "../api.js";
 
 // Same origin by default (Vite proxies it), which is what works from a phone.
 const WS_BASE = `${(API || window.location.origin).replace(/^http/, "ws")}/api/web-call/ws`;
@@ -14,15 +14,15 @@ const WS_BASE = `${(API || window.location.origin).replace(/^http/, "ws")}/api/w
 // wrong on the first quiet laptop mic they met: real speech never cleared the
 // bar, every turn was discarded, and the call simply never responded. Mic gain
 // varies enormously between machines, so calibrate against this room instead.
-const CALIBRATE_FRAMES = 45;  // ambient frames to measure before trusting a floor
-const SILENCE_OVER_FLOOR = 2.0;  // speech starts at 2x the noise floor
-const SPEECH_OVER_FLOOR = 3.5;   // a real voice peaks well past that
-const FLOOR_MIN = 0.004;    // a silent room still needs a non-zero bar
+const CALIBRATE_FRAMES = 30;  // ambient frames to measure before trusting a floor
+const SILENCE_OVER_FLOOR = 1.15; // speech starts at 1.15x the noise floor
+const SPEECH_OVER_FLOOR = 1.35;  // conversational speech peaks comfortably past this
+const FLOOR_MIN = 0.002;    // a silent room still needs a non-zero bar
 const FLOOR_MAX = 0.030;    // a noisy room must not set an impossible one
 
-const SILENCE_MS = 800;    // how long silence must hold to end a turn (sharper listening)
-const MIN_SPEECH_MS = 300;  // ignore coughs, clicks and door slams
-const MAX_TURN_MS = 12_000; // never wait longer than this for a silence
+const SILENCE_MS = 450;    // fast natural turn turnaround (~450ms silence)
+const MIN_SPEECH_MS = 180;  // capture short crisp words ("haan", "ji", "bill")
+const MAX_TURN_MS = 10_000; // never wait longer than this for a silence
 
 // A turn normally completes in 4-6s. Past this the backend is not coming back,
 // so stop waiting for it and let the caller speak again.
@@ -32,9 +32,9 @@ const TURN_TIMEOUT_MS = 20_000;
 // cancellation leaves). So each clip's first moments teach us how loud that
 // echo is, and only sound clearly above it, held for a moment, counts as the
 // caller cutting in.
-const ECHO_LEARN_MS = 400;
-const BARGE_OVER_ECHO = 2.5;
-const BARGE_MS = 300;
+const ECHO_LEARN_MS = 500;
+const BARGE_OVER_ECHO = 3.2;
+const BARGE_MS = 450;
 
 /** localStorage that never throws (private mode, blocked storage). */
 const store = {
@@ -110,14 +110,14 @@ export default function WebCall() {
   const [callId, setCallId] = useState(null);
   const [agentId, setAgentId] = useState("");
   const [level, setLevel] = useState(null);
-  const [allowBarge, setAllowBarge] = useState(true);
+  const [allowBarge, setAllowBarge] = useState(false);
   // "customer": try your agent as a caller would. "assistant": you are the
   // owner giving orders (bills, WhatsApp, stock) — Jarvis mode.
   const [mode, setMode] = useState(() => store.get("vf_call_mode") || "customer");
   const [pin, setPin] = useState(() => store.get("vf_owner_pin"));
   const [typed, setTyped] = useState("");
   const assistant = mode === "assistant";
-  const bargeOn = useRef(true);
+  const bargeOn = useRef(false);
   useEffect(() => {
     bargeOn.current = allowBarge;
   }, [allowBarge]);
@@ -153,10 +153,12 @@ export default function WebCall() {
   const playStartedAt = useRef(0);
   const echoPeak = useRef(0);
   const bargeMs = useRef(0);
+  const audioQueue = useRef([]);
 
   const cleanup = useCallback(() => {
     cancelAnimationFrame(raf.current);
     clearInterval(pingTimer.current);
+    audioQueue.current = [];
     // Discard, don't send — hanging up must not fire one last turn.
     dropNext.current = true;
     recorder.current?.state === "recording" && recorder.current.stop();
@@ -212,6 +214,7 @@ export default function WebCall() {
 
   /** Stop whatever the agent is currently saying. */
   const stopPlayback = useCallback(() => {
+    audioQueue.current = [];
     const p = player.current;
     player.current = null;
     if (!p) return;
@@ -261,13 +264,14 @@ export default function WebCall() {
           silenceMs.current = 0;
           peakRms.current = 0;
           if (!bargeOn.current || noiseFloor.current === null) return;
+          // Track peak speaker level dynamically so volume rise doesn't trip false barge-in
+          echoPeak.current = Math.max(echoPeak.current, rms);
           if (performance.now() - playStartedAt.current < ECHO_LEARN_MS) {
-            echoPeak.current = Math.max(echoPeak.current, rms);
             return;
           }
           const bar = Math.max(
             echoPeak.current * BARGE_OVER_ECHO,
-            noiseFloor.current * SPEECH_OVER_FLOOR * 1.5,
+            noiseFloor.current * SPEECH_OVER_FLOOR * 2.0,
           );
           bargeMs.current = rms > bar ? bargeMs.current + 16 : 0;
           if (bargeMs.current >= BARGE_MS) {
@@ -362,8 +366,10 @@ export default function WebCall() {
       if (!drop && ws.current?.readyState === WebSocket.OPEN) {
         blob.arrayBuffer().then((buf) => ws.current?.send(buf));
       }
-      // Keep the mic hot for the next turn unless the call is over.
-      if (stream.current && ws.current?.readyState === WebSocket.OPEN) startRecorder();
+      // Keep the mic hot for the next turn unless the call is over or agent is speaking.
+      if (stream.current && ws.current?.readyState === WebSocket.OPEN && !agentSpeaking.current) {
+        startRecorder();
+      }
     };
     mr.start();
     recorder.current = mr;
@@ -376,7 +382,7 @@ export default function WebCall() {
 
     try {
       stream.current = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true },
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
       });
     } catch {
       setError("Microphone access denied. Allow it in the browser and try again.");
@@ -399,9 +405,14 @@ export default function WebCall() {
     let sessionToken = sessionStore.get("vf_owner_token") || "";
     if (assistant && pin) {
       try {
+        const csrf = getCsrfToken();
         const authRes = await fetch(`${API || ""}/api/assistant/auth`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...(csrf ? { "X-CSRF-Token": csrf } : {}),
+          },
           body: JSON.stringify({ pin }),
         });
         if (authRes.ok) {
@@ -438,50 +449,72 @@ export default function WebCall() {
 
     socket.onmessage = (e) => {
       if (e.data instanceof ArrayBuffer) {
-        // Replacing player.current only drops the reference — the old clip
-        // keeps playing, which is how two replies ended up talking over each
-        // other. Stop it properly first.
-        stopPlayback();
+        audioQueue.current.push(e.data);
+        if (player.current) {
+          // A sentence chunk is currently playing: enqueue so it plays seamlessly next
+          return;
+        }
 
-        agentSpeaking.current = true;
-        setStatus("speaking");
-
-        // Throw away whatever the mic caught, don't send it. Plain stop() runs
-        // onstop, which ships the blob — that buffer is the tail of the agent's
-        // own previous sentence, and sending it is how it "heard" itself.
-        discardTurn();
-
-        const url = URL.createObjectURL(new Blob([e.data], { type: "audio/mpeg" }));
-        const audio = new Audio(url);
-        player.current = audio;
-        playStartedAt.current = performance.now();
-        echoPeak.current = 0;
-        bargeMs.current = 0;
-
-        const finished = () => {
-          URL.revokeObjectURL(url);
-          if (player.current !== audio) return; // superseded by a newer clip
-          player.current = null;
-          agentSpeaking.current = false;
-          turnInFlight.current = false;
-          resetTurnDetection();
-          if (ws.current?.readyState === WebSocket.OPEN) {
-            setStatus("listening");
-            startRecorder();
+        const playNext = () => {
+          if (audioQueue.current.length === 0) {
+            player.current = null;
+            agentSpeaking.current = false;
+            turnInFlight.current = false;
+            resetTurnDetection();
+            if (ws.current?.readyState === WebSocket.OPEN) {
+              setStatus("listening");
+              startRecorder();
+            }
+            return;
           }
+
+          agentSpeaking.current = true;
+          setStatus("speaking");
+          discardTurn();
+
+          const chunkData = audioQueue.current.shift();
+          const url = URL.createObjectURL(new Blob([chunkData], { type: "audio/mpeg" }));
+          const audio = new Audio(url);
+          player.current = audio;
+          playStartedAt.current = performance.now();
+          echoPeak.current = 0;
+          bargeMs.current = 0;
+
+          const finished = () => {
+            URL.revokeObjectURL(url);
+            if (player.current !== audio) return; // superseded or barged
+            playNext();
+          };
+          audio.onended = finished;
+          audio.onerror = finished;
+          audio.play().catch(finished);
         };
-        audio.onended = finished;
-        audio.onerror = finished;
-        audio.play().catch(finished);
+
+        playNext();
         return;
       }
 
       const msg = JSON.parse(e.data);
       if (msg.type === "pong") return; // ignore pong
       if (msg.type === "connected") setCallId(msg.callId);
-      else if (msg.type === "caller") setTurns((t) => [...t, { who: "caller", ...msg }]);
-      else if (msg.type === "agent") setTurns((t) => [...t, { who: "agent", ...msg }]);
-      else if (msg.type === "handoff")
+      else if (msg.type === "caller") {
+        setError(null);
+        setTurns((t) => [...t, { who: "caller", ...msg }]);
+      } else if (msg.type === "agent") {
+        setError(null);
+        setTurns((t) => [...t, { who: "agent", ...msg }]);
+        // If no audio is currently playing or queued (e.g. text reply or audio completed),
+        // release the turn immediately so the caller can speak without waiting 20s.
+        if (!player.current && audioQueue.current.length === 0) {
+          turnInFlight.current = false;
+          agentSpeaking.current = false;
+          resetTurnDetection();
+          if (ws.current?.readyState === WebSocket.OPEN) {
+            setStatus("listening");
+            if (recorder.current?.state !== "recording") startRecorder();
+          }
+        }
+      } else if (msg.type === "handoff")
         setTurns((t) => [...t, { who: "event", text: `Transferred to ${msg.agent}` }]);
       else if (msg.type === "thinking") setStatus("thinking");
       else if (msg.type === "idle") {
@@ -491,6 +524,7 @@ export default function WebCall() {
         setStatus("listening");
       } else if (msg.type === "warning" || msg.type === "error") {
         setError(msg.text);
+        setTimeout(() => setError((curr) => (curr === msg.text ? null : curr)), 5000);
         // A failed turn sends no audio, so nothing else would hand the mic
         // back — without this the call sits on "Thinking…" forever.
         turnInFlight.current = false;
@@ -697,8 +731,19 @@ export default function WebCall() {
                 <div className="absolute inset-y-0 left-1/2 w-px bg-white/40" />
               </div>
               <p className="mt-1.5 text-center text-[11px] text-dim">
-                Mic level — speak past the line to be heard
+                Mic level — speak past the threshold line to be heard
               </p>
+              {status === "listening" && (
+                level.rms >= level.speechBar ? (
+                  <p className="mt-1 text-center text-xs font-medium text-aqua">
+                    ✓ Voice detected
+                  </p>
+                ) : (
+                  <p className="mt-1 text-center text-xs text-dim">
+                    Listening… speak clearly into your mic
+                  </p>
+                )
+              )}
             </div>
           )}
         </div>

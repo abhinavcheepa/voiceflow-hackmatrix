@@ -6,6 +6,11 @@
     # Root for static frontend files built by Vite
     root * /srv/voiceflow
 
+    # The owner uses the provisioned dashboard credential. Keep first-owner setup private.
+    handle /api/auth/bootstrap* {
+        respond 404
+    }
+
     # 1. Server-Sent Events (SSE) live updates:
     # Disable reverse proxy buffering with flush_interval -1 so heartbeats and
     # live event pushes reach mobile devices instantly.
@@ -14,15 +19,18 @@
         reverse_proxy backend:8000 {
             flush_interval -1
             header_down X-Accel-Buffering no
+            header_up X-Forwarded-For {remote_host}
         }
     }
 
-    # 2. REST API & Health endpoints:
-    # Proxy all backend routes without caching
-    @api path /api/* /health
+    # 2. REST API, WebSocket & Health endpoints:
+    # Proxy all backend routes without caching and overwrite XFF with connecting peer
+    @api path /api/* /health /health/* /ws/*
     handle @api {
         header Cache-Control "no-store, no-cache, must-revalidate"
-        reverse_proxy backend:8000
+        reverse_proxy backend:8000 {
+            header_up X-Forwarded-For {remote_host}
+        }
     }
 
     # 3. Progressive Web App (PWA) App Shell & Assets

@@ -17,7 +17,9 @@ import time
 sys.path.insert(0, "backend")
 
 os.environ["API_TOKEN"] = "test-token-voiceflow-2026"
-os.environ["BRIDGE_SECRET"] = "bridge-secret-xyz"
+TEST_BRIDGE_TOKEN = "test-bridge-token-32-chars-long-secure-hex"
+os.environ["WA_BRIDGE_TOKEN"] = TEST_BRIDGE_TOKEN
+os.environ["BRIDGE_SECRET"] = TEST_BRIDGE_TOKEN
 os.environ["VAPI_WEBHOOK_SECRET"] = "vapi-secret-abc"
 os.environ["WHATSAPP_VERIFY_TOKEN"] = "meta-verify-123"
 
@@ -33,7 +35,7 @@ from fastapi.testclient import TestClient
 
 # Refresh module env caches
 auth.API_TOKEN = "test-token-voiceflow-2026"
-whatsapp_web.TOKEN = "bridge-secret-xyz"
+whatsapp_web.TOKEN = TEST_BRIDGE_TOKEN
 vapi.WEBHOOK_SECRET = "vapi-secret-abc"
 whatsapp.VERIFY_TOKEN = "meta-verify-123"
 
@@ -107,7 +109,7 @@ def test_3_webhooks_secret_verification():
 
     r_bridge_ok = client.post(
         "/api/whatsapp/web/incoming",
-        headers={"X-Bridge-Token": "bridge-secret-xyz"},
+        headers={"X-Bridge-Token": TEST_BRIDGE_TOKEN},
         json={"messages": []},
     )
     print(f"POST /api/whatsapp/web/incoming (correct secret) -> HTTP {r_bridge_ok.status_code}: {r_bridge_ok.text.strip()}")
@@ -171,6 +173,7 @@ def test_4_worker_persistence_and_atomic_claim():
 def test_5_pause_resume_enforcement():
     print("\n--- TEST 5: System pause/resume controls enforcement ---")
     headers = {"Authorization": f"Bearer {auth.API_TOKEN}"}
+    db.add_to_allowlist("+919999900001")
 
     # Pause automation via /api/system/controls
     r_pause = client.post(

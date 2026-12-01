@@ -5,6 +5,7 @@ FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DB_PATH=/data/voiceflow.db \
+    RECORDINGS_DIR=/data/recordings \
     PORT=8000
 
 # Install ffmpeg for audio processing / stitching and curl for healthchecks
@@ -14,17 +15,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
+# Create non-root user
+RUN groupadd -g 10001 appuser && \
+    useradd -u 10001 -g appuser -s /bin/bash -m appuser
+
 WORKDIR /app
 
 # Install python dependencies
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements.txt requirements-test.txt ./
+RUN pip install --no-cache-dir --default-timeout=300 --retries 10 -r requirements.txt -r requirements-test.txt
 
-# Copy application source code
-COPY . .
+# Directory for persistent SQLite storage and application recordings/clones
+RUN mkdir -p /data /data/recordings /data/clones /app/clones && \
+    chown -R appuser:appuser /app /data
 
-# Directory for persistent SQLite storage
-RUN mkdir -p /data
+# Copy application source code (excluding .env via .dockerignore)
+COPY --chown=appuser:appuser . .
+
+USER appuser
 
 EXPOSE 8000
 

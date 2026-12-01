@@ -8,6 +8,7 @@ import asyncio
 import os
 import subprocess
 import tempfile
+import pytest
 
 TMP = tempfile.mkdtemp()
 os.environ["DATABASE_PATH"] = os.path.join(TMP, "test.db")
@@ -122,6 +123,31 @@ def test_barge_in_marks_the_cut_line():
     s.interrupted()  # twice must not double the note
     assert s.history[-1]["content"].count("interrupted") == 1
     assert any("interrupted" in text for _, who, text in s.log if who == "—")
+
+
+@pytest.mark.anyio
+async def test_barge_in_cancels_active_turn_task():
+    """Barge-in immediately cancels any active in-flight turn task (LLM stream or TTS)."""
+    import asyncio
+    s = webcall.Session()
+    task_cancelled = False
+
+    async def long_running_turn():
+        nonlocal task_cancelled
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            task_cancelled = True
+            raise
+
+    task = asyncio.create_task(long_running_turn())
+    await asyncio.sleep(0)  # let the task start executing and enter sleep(5)
+    s.active_turn_task = task
+    s.interrupted()
+    assert task.cancelling() or task.cancelled()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert task_cancelled is True
 
 
 def test_recording_paths_reject_traversal():

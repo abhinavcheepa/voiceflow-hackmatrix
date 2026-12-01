@@ -19,10 +19,89 @@ import re
 import httpx
 
 import db
+import studio
 
 log = logging.getLogger("voiceflow.voice")
 
-PROVIDER = (os.getenv("VOICE_PROVIDER") or "edge").lower()
+
+class TTSCircuitBreaker:
+    """In-memory circuit breaker for TTS to avoid hanging calls during outages.
+    Trips open after 5 failures within 30 seconds.
+    Stays open for 60 seconds (switching callers to text-only mode).
+    After 60 seconds, allows a single probe attempt (HALF_OPEN).
+    """
+
+    def __init__(self, failure_threshold: int = 5, window_sec: float = 30.0, reset_sec: float = 60.0):
+        self.failure_threshold = failure_threshold
+        self.window_sec = window_sec
+        self.reset_sec = reset_sec
+        self.failure_times: list[float] = []
+        self.state: str = "CLOSED"  # "CLOSED", "OPEN", "HALF_OPEN"
+        self.opened_at: float = 0.0
+
+    def can_attempt(self) -> bool:
+        import time
+
+        now = time.time()
+        if self.state == "OPEN":
+            if now - self.opened_at >= self.reset_sec:
+                self.state = "HALF_OPEN"
+                log.info("TTS circuit breaker HALF_OPEN - allowing single probe attempt")
+                return True
+            return False
+        return True
+
+    def record_success(self) -> None:
+        if self.state == "HALF_OPEN":
+            log.info("TTS circuit breaker probe succeeded - resetting to CLOSED")
+        self.state = "CLOSED"
+        self.failure_times.clear()
+
+    def record_failure(self) -> None:
+        import time
+
+        now = time.time()
+        if self.state == "HALF_OPEN":
+            log.warning("TTS probe failed - reopening circuit breaker for %ds", int(self.reset_sec))
+            self.state = "OPEN"
+            self.opened_at = now
+            return
+
+        self.failure_times = [t for t in self.failure_times if now - t <= self.window_sec]
+        self.failure_times.append(now)
+        if len(self.failure_times) >= self.failure_threshold:
+            self.state = "OPEN"
+            self.opened_at = now
+            log.warning(
+                "TTS circuit breaker OPEN (5 failures in 30s) - falling back to text-only mode for %ds",
+                int(self.reset_sec),
+            )
+
+    def reset(self) -> None:
+        self.state = "CLOSED"
+        self.failure_times.clear()
+        self.opened_at = 0.0
+
+
+circuit_breaker = TTSCircuitBreaker()
+
+def _allow_external_tts() -> bool:
+    return os.getenv("ALLOW_EXTERNAL_TTS", "false").lower() in ("true", "1", "yes")
+
+
+def _current_provider() -> str:
+    return os.getenv("VOICE_PROVIDER", "").strip().lower()
+
+
+ALLOW_EXTERNAL_TTS = _allow_external_tts()
+
+# VOICE_PROVIDER must be explicitly configured; no silent default is permitted.
+# When unset in production (or set to "none"), VoiceFlow operates in text-only mode.
+VOICE_PROVIDER = _current_provider()
+PROVIDER = VOICE_PROVIDER
+if not PROVIDER:
+    log.info("[voice:init] VOICE_PROVIDER is unset; operating in strict text-only mode (zero audio synthesis).")
+
 
 VOICE_ID_KEY = "voice_id"
 VOICE_NAME_KEY = "voice_name"
@@ -65,6 +144,7 @@ DEFAULT_LANGUAGE = os.getenv("VOICE_LANGUAGE", "hi")
 
 # Our dashboard language labels -> locale.
 LANGUAGE_CODES = {
+    "hi": "hi", "en": "en", "mr": "mr", "ta": "ta", "te": "te",
     "Hindi": "hi", "Hinglish": "hi", "English": "en",
     "Marathi": "mr", "Tamil": "ta", "Telugu": "te",
 }
@@ -118,20 +198,86 @@ TTS_TIMEOUT = float(os.getenv("TTS_TIMEOUT_SECONDS") or 8)
 LIBRARY_LANGUAGES = os.getenv("VOICE_LIBRARY_LANGUAGES", "hi,ta,te,en").split(",")
 
 
+# ── Sarvam AI (Bulbul v3) ───────────────────────────────────────────────
+
+SARVAM_MODEL = "sarvam"
+SARVAM_DEFAULT_VOICE = "ritu"
+SARVAM_SPEAKERS = {
+    "ritu", "priya", "neha", "pooja", "simran", "kavya", "ishita", "shreya",
+    "roopa", "tanya", "shruti", "suhani", "kavitha", "rupali",
+    "shubh", "aditya", "ashutosh", "rahul", "rohan", "amit", "dev", "ratan",
+    "varun", "manan", "sumit", "kabir", "aayan", "advait", "anand", "tarun",
+    "sunny", "mani", "gokul", "vijay", "mohit", "rehan", "soham",
+}
+_SARVAM_MALE = {
+    "shubh", "aditya", "ashutosh", "rahul", "rohan", "amit", "dev", "ratan",
+    "varun", "manan", "sumit", "kabir", "aayan", "advait", "anand", "tarun",
+    "sunny", "mani", "gokul", "vijay", "mohit", "rehan", "soham",
+}
+SARVAM_LOCALES = {
+    "hi": "hi-IN",
+    "en": "en-IN",
+    "mr": "mr-IN",
+    "ta": "ta-IN",
+    "te": "te-IN",
+}
+
+
+def _sarvam_key() -> str:
+    return (os.getenv("SARVAM_API_KEY") or "").strip()
+
+
+def tts_status() -> dict:
+    """Structured TTS status for startup self-check and /health."""
+    provider = _current_provider()
+    if provider == studio.TTS:
+        return {"provider": provider, "status": "configured", "voice": voice_id(),
+                "detail": "VoiceStudio speech engine. Connection status is available in Voice Studio."}
+    if provider == SARVAM_MODEL:
+        if not _sarvam_key():
+            return {"provider": "sarvam", "status": "fail", "reason": "SARVAM_API_KEY missing"}
+        vid = voice_id()
+        return {"provider": "sarvam", "status": "ok", "voice": vid, "detail": f"Sarvam Bulbul v3 (voice: {vid})"}
+    if provider == EDGE_MODEL:
+        vid = voice_id()
+        return {"provider": "edge", "status": "ok", "voice": vid, "detail": f"Edge TTS (voice: {vid})"}
+    if provider == "cartesia":
+        if not API_KEY:
+            return {"provider": "cartesia", "status": "fail", "reason": "CARTESIA_API_KEY missing"}
+        return {"provider": "cartesia", "status": "ok", "voice": voice_id(), "detail": f"Cartesia TTS (voice: {voice_id()})"}
+    return {"provider": provider, "status": "unknown", "detail": f"Provider {provider}"}
+
+
 def configured() -> bool:
-    # Edge needs nothing at all; Cartesia needs its key.
-    return True if PROVIDER == EDGE_MODEL else bool(API_KEY)
+    # Edge needs nothing at all; Sarvam/Cartesia need their API key.
+    p = _current_provider()
+    if p in (EDGE_MODEL, studio.TTS):
+        return True
+    if p == SARVAM_MODEL:
+        return bool(_sarvam_key())
+    return bool(API_KEY)
 
 
 def voice_id() -> str:
     """The chosen voice, or a sensible default so the agent is never mute."""
+    provider = _current_provider()
+    if provider == studio.TTS:
+        return db.get_setting("studio_voice_id") or "default"
     chosen = db.get_setting(VOICE_ID_KEY) or os.getenv("VOICE_ID", "")
+    if provider == SARVAM_MODEL:
+        if chosen and (chosen.lower() in SARVAM_SPEAKERS or chosen.startswith(CLONE_PREFIX)):
+            return chosen.lower() if not chosen.startswith(CLONE_PREFIX) else chosen
+        return SARVAM_DEFAULT_VOICE
     if chosen:
         return chosen
-    return EDGE_BY_LANGUAGE[DEFAULT_LANGUAGE] if PROVIDER == EDGE_MODEL else ""
+    return EDGE_BY_LANGUAGE[DEFAULT_LANGUAGE] if provider == EDGE_MODEL else ""
 
 
 def profile() -> dict:
+    if PROVIDER == studio.TTS:
+        return {"voiceId": voice_id(), "name": db.get_setting("studio_voice_name") or "Engine default",
+                "source": "studio", "ready": True, "cloned": False, "configured": True,
+                "provider": PROVIDER, "canClone": True, "cloneMissing": None, "gender": gender(), **tuning()}
     source = db.get_setting(VOICE_SOURCE_KEY)
     vid = voice_id()
     return {
@@ -172,18 +318,26 @@ def gender(vid: str | None = None) -> str:
     if forced in ("female", "male"):
         return forced
     vid = vid or voice_id()
-    if vid == voice_id():
+    if PROVIDER != studio.TTS and vid == voice_id():
         stored = db.get_setting(VOICE_GENDER_KEY)
         if stored in ("female", "male"):
             return stored
     for v in _library_cache:
         if v["id"] == vid and (g := _gender_from_text(v.get("description", ""))):
             return g
+    if vid.lower() in _SARVAM_MALE:
+        return "male"
+    if vid.lower() in SARVAM_SPEAKERS:
+        return "female"
     stem = vid.split("-")[-1].replace("Neural", "")
     return "male" if stem in _MALE_STEMS else "female"
 
 
 def select(voice_id: str, name: str) -> None:
+    if PROVIDER == studio.TTS:
+        db.set_setting("studio_voice_id", voice_id)
+        db.set_setting("studio_voice_name", name)
+        return
     db.set_setting(VOICE_ID_KEY, voice_id)
     db.set_setting(VOICE_NAME_KEY, name)
     db.set_setting(VOICE_SOURCE_KEY, "library")
@@ -205,13 +359,38 @@ _library_cache: list[dict] = []
 async def library(refresh: bool = False) -> list[dict]:
     """Voices to choose from, Indian languages only."""
     global _library_cache
+    p = _current_provider()
+    if p == studio.TTS:
+        return await studio.voices()
+    if p == SARVAM_MODEL:
+        return _sarvam_library()
     if _library_cache and not refresh:
         return _library_cache
-    _library_cache = await (_edge_library() if PROVIDER == EDGE_MODEL else _cartesia_library())
+    _library_cache = await (_edge_library() if p == EDGE_MODEL else _cartesia_library())
     return _library_cache
 
 
+def _sarvam_library() -> list[dict]:
+    featured = [
+        ("ritu", "Ritu", "Female · Hindi / Multilingual (Bulbul v3)"),
+        ("priya", "Priya", "Female · Hindi / Hinglish (Bulbul v3)"),
+        ("neha", "Neha", "Female · Hindi / English (Bulbul v3)"),
+        ("shreya", "Shreya", "Female · Hindi / Indian Languages (Bulbul v3)"),
+        ("kavya", "Kavya", "Female · Conversational Hindi (Bulbul v3)"),
+        ("shubh", "Shubh", "Male · Hindi / Multilingual (Bulbul v3)"),
+        ("aditya", "Aditya", "Male · Hindi / English (Bulbul v3)"),
+        ("rohan", "Rohan", "Male · Conversational Hindi (Bulbul v3)"),
+        ("kabir", "Kabir", "Male · Warm Hindi (Bulbul v3)"),
+    ]
+    return [
+        {"id": sid, "name": name, "language": "hi", "description": desc}
+        for sid, name, desc in featured
+    ]
+
+
 async def _edge_library() -> list[dict]:
+    if not _allow_external_tts():
+        raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Edge TTS library lookup connects to external cloud endpoints.")
     import edge_tts
 
     voices = await edge_tts.list_voices()
@@ -230,6 +409,8 @@ async def _edge_library() -> list[dict]:
 
 
 async def _cartesia_library() -> list[dict]:
+    if not _allow_external_tts():
+        raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Cartesia library lookup connects to external cloud endpoints.")
     async with httpx.AsyncClient(timeout=30) as client:
         r = await client.get(f"{BASE_URL}/voices/", headers=_headers(), params={"limit": 100})
         r.raise_for_status()
@@ -247,6 +428,175 @@ async def _cartesia_library() -> list[dict]:
         }
         for v in wanted
     ]
+
+
+# ── emoji prosody and speech sanitization ──────────────────────────────
+
+EMOJI_CLASSES = {
+    "happy": {
+        "emojis": ["😊", "😄", "😃", "😀", "😁", "🙂", "☺️", "✨", "🎉", "👍"],
+        "emoticons": [r":\)", r":-\)", r"\(:", r"=\)", r"\^_^"],
+        "descriptions": ["smiling face", "happy face", "grinning face"],
+        "stage_directions": [r"\*smile\*", r"\*smiles\*", r"\*smiling\*"],
+        "prosody": {"rate": "+5%", "pitch": "+5Hz", "volume": "+5%"},
+    },
+    "sad_sorry": {
+        "emojis": ["😢", "😭", "😔", "😞", "🥺", "☹️", "🙁", "💔", "😿", "😥"],
+        "emoticons": [r":\(", r":-\(", r":\'\(", r"=\("],
+        "descriptions": ["sad face", "crying face", "pensive face"],
+        "stage_directions": [r"\*sad\*", r"\*sigh\*", r"\*crying\*"],
+        "prosody": {"rate": "-10%", "pitch": "-6Hz", "volume": "-10%"},
+    },
+    "warm_love": {
+        "emojis": ["❤️", "💖", "💕", "💓", "🥰", "🫂", "🌸", "💐"],
+        "emoticons": [r"<3"],
+        "descriptions": ["heart", "hugging face", "folded hands with heart"],
+        "stage_directions": [r"\*warmly\*", r"\*hug\*", r"\*love\*"],
+        "prosody": {"rate": "-5%", "pitch": "+0Hz", "volume": "-5%"},
+    },
+    "playful_wink": {
+        "emojis": ["😉", "😜", "😝", "😋", "😏", "🤪"],
+        "emoticons": [r";\)", r";-\)"],
+        "descriptions": ["winking face", "playful"],
+        "stage_directions": [r"\*wink\*"],
+        "prosody": {"rate": "+0%", "pitch": "+5Hz", "volume": "+0%"},
+    },
+    "polite": {
+        "emojis": ["🙏", "🤝", "😇", "🙇"],
+        "emoticons": [],
+        "descriptions": ["folded hands", "praying hands", "namaste emoji"],
+        "stage_directions": [r"\*bows\*", r"\*namaste\*"],
+        "prosody": {"rate": "+0%", "pitch": "+0Hz", "volume": "-5%"},
+    },
+    "laugh": {
+        "emojis": ["😂", "🤣", "😆"],
+        "emoticons": [r":D", r":-D", r"xD", r"XD"],
+        "descriptions": ["laughing face", "tears of joy", "rolling on the floor laughing"],
+        "stage_directions": [r"\*hehe\*", r"\*haha\*", r"\*chuckle\*", r"\*laughs\*"],
+        "prosody": {"rate": "+5%", "pitch": "+4Hz", "volume": "+5%"},
+    },
+}
+
+_DEV_RANGE = r"[\u0900-\u097F]"
+
+
+def detect_emoji_emotion(text: str) -> tuple[str, dict[str, str]]:
+    """Detect emotion class and prosody modifiers from emojis, emoticons, or descriptions."""
+    for cls_name, cls_info in EMOJI_CLASSES.items():
+        for e in cls_info["emojis"]:
+            if e in text:
+                return cls_name, cls_info["prosody"]
+        for desc in cls_info["descriptions"]:
+            if re.search(rf"\b{re.escape(desc)}\b", text, re.I):
+                return cls_name, cls_info["prosody"]
+        for sd in cls_info["stage_directions"]:
+            if re.search(sd, text, re.I):
+                return cls_name, cls_info["prosody"]
+        for emo in cls_info["emoticons"]:
+            if re.search(rf"(?:^|\s){emo}(?:$|\s|[.,!?])", text):
+                return cls_name, cls_info["prosody"]
+    return "neutral", {"rate": "+0%", "pitch": "+0Hz", "volume": "+0%"}
+
+
+def strip_emojis(text: str) -> str:
+    """Strip emojis, emoticons, variation selectors, and descriptions from speech text.
+    Strictly preserves Devanagari ZWJ/ZWNJ (\u200C, \u200D) and plain numbers/symbols (0-9, #, *).
+    """
+    if not text:
+        return ""
+
+    # 1. Strip spelled-out descriptions
+    for cls_info in EMOJI_CLASSES.values():
+        for desc in cls_info["descriptions"]:
+            text = re.sub(rf"\b{re.escape(desc)}\b", " ", text, flags=re.I)
+
+    # 2. Strip stage directions
+    text = re.sub(
+        r"\*(?:smile|smiles|smiling|sad|sigh|crying|warmly|hug|love|wink|bows|namaste|hehe|haha|chuckle|laughs)\*",
+        " ",
+        text,
+        flags=re.I,
+    )
+
+    # 3. Strip emoticons
+    emoticon_patterns = [
+        r"(?:^|(?<=\s)):-?\)(?=$|\s|[.,!?])",
+        r"(?:^|(?<=\s)):-?\((?=$|\s|[.,!?])",
+        r"(?:^|(?<=\s)):-?D(?=$|\s|[.,!?])",
+        r"(?:^|(?<=\s));-?\)(?=$|\s|[.,!?])",
+        r"(?:^|(?<=\s))[xX][dD](?=$|\s|[.,!?])",
+        r"(?:^|(?<=\s))<3(?=$|\s|[.,!?])",
+        r"(?:^|(?<=\s))=\)(?=$|\s|[.,!?])",
+        r"(?:^|(?<=\s))=\((?=$|\s|[.,!?])",
+    ]
+    for ep in emoticon_patterns:
+        text = re.sub(ep, " ", text)
+
+    # 4. Strip keycap combining marks without touching plain numbers/symbols
+    text = re.sub(r"[\uFE00-\uFE0F]?\u20E3", "", text)
+
+    # 5. Strip variation selectors and skin-tone modifiers
+    text = re.sub(r"[\uFE00-\uFE0F]", "", text)
+    text = re.sub(r"[\U0001F3FB-\U0001F3FF]", "", text)
+
+    # 6. Strip flags
+    text = re.sub(r"[\U0001F1E6-\U0001F1FF]{2}", "", text)
+
+    # 7. Strip unicode emoji ranges
+    text = re.sub(r"[\U0001F000-\U0001FAFF]", "", text)
+    text = re.sub(r"[\u2600-\u27BF]", "", text)
+    text = re.sub(r"[\u2300-\u23FF]", "", text)
+    text = re.sub(r"[\u2B50-\u2B55]", "", text)
+
+    # 8. Strip ZWJ/ZWNJ ONLY when not adjacent to Devanagari (\u0900-\u097F)
+    def clean_zw(m: re.Match) -> str:
+        full = text
+        start, end = m.start(), m.end()
+        before_is_dev = start > 0 and bool(re.search(_DEV_RANGE, full[start - 1]))
+        after_is_dev = end < len(full) and bool(re.search(_DEV_RANGE, full[end]))
+        if before_is_dev or after_is_dev:
+            return m.group(0)  # Preserve Devanagari ZWJ/ZWNJ
+        return ""
+
+    text = re.sub(r"[\u200C\u200D]", clean_zw, text)
+
+    # 9. Clean markdown formatting without stripping plain * attached to digits (e.g. *99# or 2*3)
+    text = re.sub(r"(?<!\d)\*(?!\d)|[_~`]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def speech_text(text: str) -> tuple[str, dict[str, str], str]:
+    """Separate DISPLAY text from SPEECH text.
+    Returns: (clean_speech_text, prosody_modifiers, emotion_class)
+    """
+    emotion_class, prosody = detect_emoji_emotion(text)
+    clean = strip_emojis(text)
+    return clean, prosody, emotion_class
+
+
+def adjust_percentage(base_str: str, delta_str: str, min_val: int = -20, max_val: int = 35) -> str:
+    """Adjust rate or volume percentage string within capped limits."""
+    def parse_pct(s: str) -> int:
+        m = re.search(r"([+-]?\d+)", str(s))
+        return int(m.group(1)) if m else 0
+
+    b = parse_pct(base_str)
+    d = parse_pct(delta_str)
+    tot = max(min_val, min(max_val, b + d))
+    return f"{tot:+d}%"
+
+
+def adjust_pitch(base_str: str, delta_str: str, min_hz: int = -20, max_hz: int = 25) -> str:
+    """Adjust pitch (Hz or %) within capped limits."""
+    def parse_val(s: str) -> int:
+        m = re.search(r"([+-]?\d+)", str(s))
+        return int(m.group(1)) if m else 0
+
+    b = parse_val(base_str)
+    d = parse_val(delta_str)
+    tot = max(min_hz, min(max_hz, b + d))
+    unit = "Hz" if "hz" in str(base_str).lower() or "hz" in str(delta_str).lower() else "%"
+    return f"{tot:+d}{unit}"
 
 
 # ── speech ──────────────────────────────────────────────────────────────
@@ -286,33 +636,95 @@ _SPEECH_RULES = [
 
 
 def speakable(text: str) -> str:
-    """`text` as it should be SAID — see the rules above."""
+    """`text` as it should be SAID — stripped of emojis and stage directions."""
+    clean, _, _ = speech_text(text)
     for pattern, repl in _SPEECH_RULES:
-        text = pattern.sub(repl, text)
+        clean = pattern.sub(repl, clean)
     # ALL-CAPS words are a shout or STT noise ("VICE FLOW"), not an acronym —
     # say them as words. Real acronyms keep their letters.
-    text = re.sub(r"\b[A-Z]{3,}\b", lambda m: m.group(0) if m.group(0) in _ACRONYMS
-                  else m.group(0).capitalize(), text)
-    return re.sub(r"\s{2,}", " ", text).strip()
+    clean = re.sub(r"\b[A-Z]{3,}\b", lambda m: m.group(0) if m.group(0) in _ACRONYMS
+                   else m.group(0).capitalize(), clean)
+    return re.sub(r"\s{2,}", " ", clean).strip()
 
 
 async def synthesize(text: str, language: str | None = None,
-                     as_voice: str | None = None) -> bytes:
+                     as_voice: str | None = None,
+                     prosody: dict | None = None) -> bytes:
     """Speak `text`. Returns mp3 bytes.
 
     `as_voice` auditions a specific voice without changing the saved one.
     """
-    text = speakable(text) or text
+    if not circuit_breaker.can_attempt():
+        raise RuntimeError("TTS circuit breaker is OPEN (text-only mode active)")
+
+    clean_raw, emoji_prosody, emotion = speech_text(text)
+    text = speakable(clean_raw)
+    effective_prosody = prosody or emoji_prosody
+
+    # Guard: never synthesize emoji-only, punctuation-only, or empty speech chunk
+    if not text or not re.search(r"[\w\u0900-\u097F]", text):
+        log.debug("synthesize: skipped empty/emoji-only text: %r", clean_raw)
+        return b""
+
     vid = as_voice or voice_id()
     if not vid:
         raise RuntimeError("No voice selected — pick one in Voice Studio first")
     locale = LANGUAGE_CODES.get(language or "", DEFAULT_LANGUAGE)
 
-    if vid.startswith(CLONE_PREFIX):
-        return await _clone_speak(text, vid, locale)
-    if PROVIDER == EDGE_MODEL:
-        return await _edge_speak(text, vid, locale)
-    return await _cartesia_speak(text, vid, locale)
+    log.info("TTS SPEECH: text=%r vid=%s prosody=%s (emotion=%s)", text[:60], vid, effective_prosody, emotion)
+
+    provider = _current_provider()
+    if not provider or provider in ("none", "disabled", "text-only"):
+        raise RuntimeError("TTS is disabled by configuration (VOICE_PROVIDER is unset or set to none/text-only). Operating in text-only mode.")
+
+    try:
+        if provider == studio.TTS:
+            audio = await studio.speak(text, vid, locale)
+        elif vid.startswith(CLONE_PREFIX):
+            log.info("Reply voice requested: clone %s (locale: %s)", vid, locale)
+            audio = await _clone_speak(text, vid, locale, prosody=effective_prosody)
+        elif provider == "magpie" or vid.startswith("Magpie"):
+            if not _allow_external_tts():
+                raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). NVIDIA Magpie TTS connects to external cloud endpoints.")
+            log.info("Reply synthesized using Magpie voice: %s (locale: %s)", vid, locale)
+            audio = await _magpie_speak(text, vid, locale)
+        elif provider == EDGE_MODEL:
+            if not _allow_external_tts():
+                raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Edge TTS connects to external cloud endpoints.")
+            by_language = EDGE_MALE_BY_LANGUAGE if gender(vid) == "male" else EDGE_BY_LANGUAGE
+            effective_voice = vid if vid.startswith(f"{locale}-") else by_language.get(locale, vid)
+            log.info("Reply synthesized using Edge voice: %s (locale: %s)", effective_voice, locale)
+            try:
+                audio = await _edge_speak(text, vid, locale, prosody=effective_prosody)
+            except Exception as edge_err:
+                nv_enabled = os.getenv("NVIDIA_ENABLED", "0").lower() in ("1", "true", "yes")
+                if nv_enabled and os.getenv("NVIDIA_KEY_TTS"):
+                    if not _allow_external_tts():
+                        raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false).") from edge_err
+                    log.warning("Edge TTS failed (%s), attempting Magpie TTS fallback", edge_err)
+                    audio = await _magpie_speak(text, vid, locale)
+                else:
+                    raise
+        elif provider == SARVAM_MODEL:
+            if not _allow_external_tts():
+                raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Sarvam TTS connects to external cloud endpoints.")
+            log.info("Reply synthesized using Sarvam Bulbul v3 voice: %s (locale: %s)", vid, locale)
+            audio = await _sarvam_speak(text, vid, locale, prosody=effective_prosody)
+        elif provider == "cartesia":
+            if not _allow_external_tts():
+                raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Cartesia TTS connects to external cloud endpoints.")
+            log.info("Reply synthesized using Cartesia voice: %s (locale: %s)", vid, locale)
+            audio = await _cartesia_speak(text, vid, locale)
+        else:
+            log.info("Reply synthesized using Cartesia voice: %s (locale: %s)", vid, locale)
+            if not _allow_external_tts():
+                raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false).")
+            audio = await _cartesia_speak(text, vid, locale)
+        circuit_breaker.record_success()
+        return audio
+    except Exception:
+        circuit_breaker.record_failure()
+        raise
 
 
 async def warm_up() -> None:
@@ -340,7 +752,7 @@ def _clone_missing() -> str | None:
     return cloning.missing()
 
 
-async def _clone_speak(text: str, vid: str, locale: str) -> bytes:
+async def _clone_speak(text: str, vid: str, locale: str, prosody: dict | None = None) -> bytes:
     """Edge says the words in the caller's language, the converter re-voices
     them as the owner. The base voice matches the owner's gender — converting
     across genders is where tone-colour conversion sounds worst."""
@@ -348,19 +760,45 @@ async def _clone_speak(text: str, vid: str, locale: str) -> bytes:
 
     by_language = EDGE_MALE_BY_LANGUAGE if gender(vid) == "male" else EDGE_BY_LANGUAGE
     base_voice = by_language.get(locale) or by_language[DEFAULT_LANGUAGE]
-    base = await _edge_speak(text, base_voice, locale)
+    base = await _edge_speak(text, base_voice, locale, prosody=prosody)
+    if cloning.missing():
+        log.warning(
+            "Voice cloning unavailable (%s); reply synthesized using default base voice: %s (locale: %s)",
+            cloning.missing(), base_voice, locale,
+        )
+        return base
     try:
-        clone_timeout = float(os.getenv("CLONE_TIMEOUT_SECONDS", "8.0"))
-        return await asyncio.wait_for(
+        clone_timeout = float(os.getenv("CLONE_TIMEOUT_SECONDS", "30.0"))
+        res = await asyncio.wait_for(
             asyncio.to_thread(cloning.convert, base, vid[len(CLONE_PREFIX):], 0.20, text, True),
             timeout=clone_timeout,
         )
+        log.info("Reply synthesized using cloned voice: %s (base: %s, locale: %s)", vid, base_voice, locale)
+        return res
     except Exception as e:  # noqa: BLE001 - a stock voice beats a silent turn
-        log.warning("clone conversion failed or timed out (%s), speaking the base voice: %s", type(e).__name__, e)
+        log.warning("Clone conversion failed or timed out (%s); reply synthesized using fallback base voice: %s: %s", type(e).__name__, base_voice, e)
         return base
 
 
-async def _edge_speak(text: str, vid: str, locale: str) -> bytes:
+# In-memory audio cache for synthesized common phrases (greetings, fillers, confirmations).
+# Key: (clean_text, voice_id, rate, pitch, volume) -> bytes
+_PHRASE_CACHE: dict[tuple[str, str, str, str, str], bytes] = {}
+_MAX_PHRASE_CACHE = 128
+
+
+def clear_phrase_cache() -> None:
+    """Clear phrase cache between benchmark runs or tests."""
+    global _PHRASE_CACHE
+    _PHRASE_CACHE.clear()
+
+
+def phrase_cache_size() -> int:
+    return len(_PHRASE_CACHE)
+
+
+async def _edge_speak(text: str, vid: str, locale: str, prosody: dict | None = None) -> bytes:
+    if not _allow_external_tts():
+        raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Edge TTS connects to external cloud endpoints.")
     import edge_tts
 
     # An Edge voice only speaks its own language. If the caller switched, swap
@@ -370,32 +808,102 @@ async def _edge_speak(text: str, vid: str, locale: str) -> bytes:
         vid = by_language[locale]
 
     t = tuning()
-    fallback = by_language.get(locale)
+    prosody = prosody or {}
+    effective_rate = adjust_percentage(t["rate"], prosody.get("rate", "+0%"))
+    effective_pitch = adjust_pitch(t["pitch"], prosody.get("pitch", "+0Hz"))
+    effective_volume = adjust_percentage("+0%", prosody.get("volume", "+0%"))
 
-    # Edge hands back an empty stream now and then — no error, just no audio.
-    # Mid-call that is a turn the caller never hears an answer to, which reads
-    # as "the agent randomly stops replying". Retry, then try the language's
-    # standard voice before giving up on the turn.
-    attempts = [vid, vid] + ([fallback] if fallback and fallback != vid else [])
+    cache_key = (text.strip(), vid, effective_rate, effective_pitch, effective_volume)
+    if cache_key in _PHRASE_CACHE:
+        log.debug("Edge TTS cache hit for phrase: %s", text[:30])
+        return _PHRASE_CACHE[cache_key]
+
+    # Edge hands back an empty stream or stalls now and then — no error, just no audio.
+    # Only retry with the SAME voice (never cross-gender fallback — it causes mid-call voice change).
+    # Two attempts of the same voice is enough; if Edge is truly down, we raise.
+    attempts = [vid, vid]
+    # Shorter timeouts = less dead air when Edge hiccups.
+    # Formula: 1.0 s base + 0.02 s per char (a 50-char sentence ≈ 2 s), min 2 s.
+    # Override with EDGE_TTS_TIMEOUT env var (seconds) for slow connections.
+    base_timeout = float(os.getenv("EDGE_TTS_TIMEOUT", "0.0"))
+    chunk_timeout = base_timeout if base_timeout > 0 else max(2.0, 1.0 + len(text) * 0.02)
     last = ""
     for attempt, voice_id_ in enumerate(attempts, 1):
-        audio = bytearray()
-        try:
+        async def _fetch():
+            audio_buf = bytearray()
             async for chunk in edge_tts.Communicate(
-                text, voice_id_, rate=t["rate"], pitch=t["pitch"]
+                text, voice_id_, rate=effective_rate, pitch=effective_pitch, volume=effective_volume
             ).stream():
                 if chunk["type"] == "audio":
-                    audio += chunk["data"]
+                    audio_buf += chunk["data"]
+            return bytes(audio_buf)
+
+        try:
+            audio_res = await asyncio.wait_for(_fetch(), timeout=chunk_timeout)
+            if audio_res:
+                if attempt > 1:
+                    log.info("Edge TTS needed %s attempts (voice %s)", attempt, voice_id_)
+                if len(text) <= 180:
+                    if len(_PHRASE_CACHE) >= _MAX_PHRASE_CACHE:
+                        _PHRASE_CACHE.pop(next(iter(_PHRASE_CACHE)))
+                    _PHRASE_CACHE[cache_key] = audio_res
+                return audio_res
+            last = f"empty stream from {voice_id_}"
         except Exception as e:  # noqa: BLE001 - any failure is worth one more try
             last = f"{type(e).__name__}: {e}"
             continue
-        if audio:
-            if attempt > 1:
-                log.info("Edge TTS needed %s attempts (voice %s)", attempt, voice_id_)
-            return bytes(audio)
-        last = f"empty stream from {voice_id_}"
 
+    if "Cannot connect to host" in last or "ClientConnector" in last or "getaddrinfo failed" in last:
+        raise RuntimeError(f"Edge TTS failed (no internet / speech.platform.bing.com unreachable): {last}")
     raise RuntimeError(f"Edge TTS returned no audio after {len(attempts)} tries — {last}")
+
+
+async def _sarvam_speak(text: str, vid: str, locale: str, prosody: dict | None = None) -> bytes:
+    """Synthesize fluent Hindi/Indic speech via Sarvam AI Bulbul v3 (MP3)."""
+    if not _allow_external_tts():
+        raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false).")
+    key = _sarvam_key()
+    if not key:
+        raise RuntimeError("SARVAM_API_KEY is not configured in backend/.env")
+    speaker = vid.lower() if (vid and vid.lower() in SARVAM_SPEAKERS) else SARVAM_DEFAULT_VOICE
+    lang_code = SARVAM_LOCALES.get(locale, "hi-IN")
+    cache_key = ("sarvam", speaker, lang_code, text)
+    if len(text) <= 180 and cache_key in _PHRASE_CACHE:
+        return _PHRASE_CACHE[cache_key]
+
+    import base64
+    import outbound_http
+
+    url = "https://api.sarvam.ai/text-to-speech"
+    outbound_http.check_outbound_url_policy(url, purpose="tts")
+    payload = {
+        "inputs": [text],
+        "target_language_code": lang_code,
+        "speaker": speaker,
+        "model": "bulbul:v3",
+        "output_audio_codec": "mp3",
+    }
+    headers = {"api-subscription-key": key}
+    last: Exception | None = None
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(timeout=TTS_TIMEOUT) as client:
+                r = await client.post(url, json=payload, headers=headers)
+                if r.status_code != 200:
+                    raise RuntimeError(f"Sarvam TTS error: HTTP {r.status_code} {r.text[:160]}")
+                audios = r.json().get("audios") or []
+                if not audios:
+                    raise RuntimeError("Sarvam TTS returned empty audio list")
+                audio_bytes = base64.b64decode(audios[0])
+                if len(text) <= 180:
+                    if len(_PHRASE_CACHE) >= _MAX_PHRASE_CACHE:
+                        _PHRASE_CACHE.pop(next(iter(_PHRASE_CACHE)))
+                    _PHRASE_CACHE[cache_key] = audio_bytes
+                return audio_bytes
+        except httpx.TimeoutException as e:
+            last = e
+            log.warning("Sarvam TTS timed out after %ss (attempt %s/2)", TTS_TIMEOUT, attempt + 1)
+    raise RuntimeError(f"Sarvam TTS did not respond within {TTS_TIMEOUT}s, twice") from last
 
 
 async def _cartesia_speak(text: str, vid: str, locale: str) -> bytes:
@@ -432,12 +940,51 @@ async def _cartesia_speak(text: str, vid: str, locale: str) -> bytes:
     raise RuntimeError(f"Cartesia did not respond within {TTS_TIMEOUT}s, twice") from last
 
 
+def _to_magpie_locale(locale: str) -> str:
+    """Normalize language code to BCP-47 for NVIDIA Magpie TTS."""
+    loc = (locale or "").lower().strip()
+    if "hi" in loc:
+        return "hi-IN"
+    if "en" in loc:
+        return "en-US"
+    return locale or "hi-IN"
+
+
+async def _magpie_speak(text: str, vid: str = "", locale: str = "hi-IN") -> bytes:
+    """Synthesize speech via NVIDIA Magpie Multilingual TTS (NVCF endpoint)."""
+    key = (os.getenv("NVIDIA_KEY_TTS") or os.getenv("NVIDIA_API_KEY") or "").strip()
+    if not key:
+        raise RuntimeError("No NVIDIA_KEY_TTS set for Magpie TTS")
+    url = os.getenv(
+        "NVIDIA_MAGPIE_URL",
+        "https://877104f7-e885-42b9-8de8-f6e4c6303969.invocation.api.nvcf.nvidia.com/v1/audio/synthesize",
+    )
+    voice = vid if (vid and "Magpie" in vid) else "Magpie-Multilingual.EN-US.Mia"
+    magpie_locale = _to_magpie_locale(locale)
+    data = {
+        "text": text,
+        "language": magpie_locale,
+        "voice": voice,
+        "encoding": "LINEAR_PCM",
+        "sample_rate_hz": "44100",
+    }
+    headers = {"Authorization": f"Bearer {key}"}
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        r = await client.post(url, headers=headers, data=data)
+        if r.status_code == 200:
+            return r.content
+        err_msg = re.sub(r"(nvapi-[A-Za-z0-9_\-\.]{4})[A-Za-z0-9_\-\.]+", r"\1****", r.text[:80])
+        raise RuntimeError(f"Magpie TTS failed: HTTP {r.status_code} {err_msg}")
+
+
 # ── cloning ─────────────────────────────────────────────────────────────
 # Local (cloning.py, free, default) unless Cartesia is the provider.
 
 async def clone(name: str, samples: list[tuple[str, bytes, str]],
                 language: str | None = None, gender_: str = "female") -> str:
     """Clone the owner's voice from recorded samples."""
+    if PROVIDER == studio.TTS:
+        raise ValueError("Create a voice profile in the production workspace, then choose it as the agent voice.")
     if not samples:
         raise RuntimeError("No audio sample provided")
 
@@ -459,9 +1006,9 @@ async def clone(name: str, samples: list[tuple[str, bytes, str]],
         if reason := cloning.missing():
             raise RuntimeError(f"Local voice cloning is not installed: {reason}")
         # Every clip counts here — the embedding is averaged over all of them.
-        clone_id = await asyncio.to_thread(cloning.enroll, [data for _, data, _ in samples])
         old = db.get_setting(VOICE_ID_KEY)
-        if old.startswith(CLONE_PREFIX):
+        clone_id = await asyncio.to_thread(cloning.enroll, [data for _, data, _ in samples])
+        if old.startswith(CLONE_PREFIX) and old[len(CLONE_PREFIX):] != clone_id:
             cloning.delete(old[len(CLONE_PREFIX):])
         vid = CLONE_PREFIX + clone_id
 
@@ -475,6 +1022,8 @@ async def clone(name: str, samples: list[tuple[str, bytes, str]],
 
 async def delete_clone() -> None:
     """Forget the clone locally, and best-effort remove it upstream."""
+    if PROVIDER == studio.TTS:
+        raise ValueError("Manage VoiceStudio voice profiles in the production workspace.")
     vid = db.get_setting(VOICE_ID_KEY)
     source = db.get_setting(VOICE_SOURCE_KEY)
     for key in (VOICE_ID_KEY, VOICE_NAME_KEY, VOICE_SOURCE_KEY, VOICE_GENDER_KEY):

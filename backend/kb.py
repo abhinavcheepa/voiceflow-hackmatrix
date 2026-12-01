@@ -96,10 +96,14 @@ def _embed(texts: list[str]):
     if emb is None:
         return None
     import numpy as np
-    vecs = np.asarray(list(emb.embed(list(texts))), dtype=np.float32)
-    norms = np.linalg.norm(vecs, axis=1, keepdims=True)
-    norms[norms == 0] = 1.0
-    return vecs / norms
+    try:
+        vecs = np.asarray(list(emb.embed(list(texts))), dtype=np.float32)
+        norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        return vecs / norms
+    except Exception:
+        log.warning("Embedding inference failed; using keyword search", exc_info=True)
+        return None
 
 
 def embeddings_ready() -> bool:
@@ -265,19 +269,37 @@ def _ext(filename: str) -> str:
 
 
 def extract_text(filename: str, data: bytes) -> str:
-    """Pull plain text out of an uploaded file, by type."""
+    """Pull plain text out of an uploaded file, by type with magic-byte validation."""
+    import upload_security
+    upload_security.validate_magic_bytes_document(data, filename)
+
     ext = _ext(filename)
     if ext in PDF_EXTS:
         from pypdf import PdfReader
 
-        reader = PdfReader(io.BytesIO(data))
-        return "\n".join(page.extract_text() or "" for page in reader.pages)
+        try:
+            reader = PdfReader(io.BytesIO(data))
+            if len(reader.pages) > upload_security.MAX_PDF_PAGES:
+                raise ValueError(f"PDF exceeds page limit ({len(reader.pages)} > {upload_security.MAX_PDF_PAGES}).")
+            extracted = []
+            for i, page in enumerate(reader.pages):
+                if i >= upload_security.MAX_PDF_PAGES:
+                    break
+                extracted.append(page.extract_text() or "")
+            return "\n".join(extracted)
+        except Exception as e:
+            if isinstance(e, ValueError):
+                raise
+            raise ValueError(f"Invalid or corrupted PDF file: {e}")
     if ext in {".csv", ".tsv"}:
         delim = "\t" if ext == ".tsv" else ","
         text = data.decode("utf-8", errors="replace")
         rows = csv.reader(io.StringIO(text), delimiter=delim)
         # One line per row reads better to the model than raw comma soup.
-        return "\n".join(" | ".join(cell.strip() for cell in row) for row in rows if any(row))
+        try:
+            return "\n".join(" | ".join(cell.strip() for cell in row) for row in rows if any(row))
+        except csv.Error as e:
+            raise ValueError(f"Could not read the table: {e}") from e
     if ext in TEXT_EXTS:
         return data.decode("utf-8", errors="replace")
     raise ValueError(
@@ -308,20 +330,25 @@ def chunk(text: str) -> list[str]:
     return pieces
 
 
-def add_document(agent_id: int | None, filename: str, data: bytes) -> dict:
-    """Parse, chunk and store one uploaded file. Returns its record."""
+def document_chunks(filename: str, data: bytes) -> list[str]:
+    """Extract searchable text without writing to the database."""
     if len(data) > MAX_BYTES:
         raise ValueError(f"File too large ({len(data) // 1000} KB). Keep it under 2 MB.")
-    text = extract_text(filename, data).strip()
-    if not text:
-        raise ValueError("No readable text found in that file.")
-    chunks = chunk(text)
+    chunks = chunk(extract_text(filename, data))
     if not chunks:
-        raise ValueError("File had no usable content after parsing.")
-    # Embed each chunk now so retrieval is semantic. None → text-only (BM25).
+        raise ValueError("No readable text found. For a scanned PDF, upload a copy with selectable text.")
+    return chunks
+
+
+def document_embeddings(chunks: list[str]) -> list[bytes] | None:
     vecs = _embed(chunks)
-    embeddings = [v.tobytes() for v in vecs] if vecs is not None else None
-    return db.add_kb_document(agent_id, filename, chunks, embeddings=embeddings)
+    return [v.tobytes() for v in vecs] if vecs is not None else None
+
+
+def add_document(agent_id: int | None, filename: str, data: bytes) -> dict:
+    """Parse, index and store one reference file."""
+    chunks = document_chunks(filename, data)
+    return db.add_kb_document(agent_id, filename, chunks, document_embeddings(chunks))
 
 
 def _tokenize(s: str) -> list[str]:
@@ -367,8 +394,8 @@ def search(agent_id: int | None, query: str, k: int = TOP_K) -> list[str]:
     top_score = sem[0][1] if sem else 0.0
     sem_list = [t for t, _ in sem]
 
-    # Fast path: a confidently-relevant English/Hinglish hit needs no correction.
-    if top_score >= WEAK_HIT and not _has_devanagari(query):
+    # A text-only upload can still be the best keyword hit in a mixed index.
+    if top_score >= WEAK_HIT and not _has_devanagari(query) and all(e for _, e in rows):
         return sem_list[:k]
 
     # Corrective + agentic reformulation.
@@ -386,12 +413,14 @@ def search(agent_id: int | None, query: str, k: int = TOP_K) -> list[str]:
         lists = [(keyword, 1.0)]
         if alt_sem:
             lists.append(([t for t, _ in alt_sem], 1.0))
+        if sem:
+            lists.append((sem_list, 1.5))
         return _rrf(lists, k)
 
     # Weak English/Hinglish hit: fuse semantic + keyword on the original query.
     keyword = _bm25_ranked(chunks, query, k * 3)
-    if not keyword and top_score < MIN_SIM:
-        return []  # nothing relevant — an off-topic chunk in the prompt invites a made-up answer
+    if top_score < MIN_SIM:
+        return keyword[:k]
     return _rrf([(sem_list, 1.0), (keyword, 1.0)], k)
 
 
