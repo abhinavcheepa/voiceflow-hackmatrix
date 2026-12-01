@@ -1,38 +1,198 @@
-# VoiceFlow AI
+<p align="center">
+  <img src="voiceflow_ai_logo_1788534232945.jpg" alt="VoiceFlow AI Logo" width="140" />
+</p>
 
-**Your voice. Your accent. Answering every customer.**
+<h1 align="center">VoiceFlow AI</h1>
 
-A self-hosted, multilingual AI voice & WhatsApp reception platform for Indian small businesses. It answers live browser voice calls and WhatsApp messages/voice notes 24/7 in **Hindi, Hinglish, English, Marathi, Tamil, Telugu**, and more — with fluent Indian neural voices (**Sarvam AI Bulbul v3**), consented **Zero-Shot Voice Cloning (OmniVoice)**, an **Owner Copilot ("My Assistant")**, and a full **Business Operations Dashboard**.
+<p align="center">
+  <strong>Your voice. Your accent. Answering every customer.</strong><br/>
+  Self-hosted, multilingual AI voice &amp; WhatsApp reception platform for Indian SMBs — with <strong>Sarvam AI Bulbul v3</strong> Hindi/Indic voices, consented <strong>OmniVoice Zero-Shot Voice Cloning</strong>, an <strong>Owner Copilot ("My Assistant")</strong>, and event-driven business automation.
+</p>
 
-**Team — Voice Flow** · Abhinav Cheepa (Lead) · Raghav Goyal
+<p align="center">
+  <strong>Team — Voice Flow</strong> · Abhinav Cheepa (Lead) · Raghav Goyal
+</p>
 
 ---
 
-## Live Audio Demo & Screenshots
+## Live Audio Recording & Application Showcase
 
-### Hear VoiceFlow AI (Sarvam Bulbul v3 — Hindi/Hinglish)
+### Hear VoiceFlow AI Speak (Sarvam AI Bulbul v3 — `ritu`)
 
-- 🔊 **Playable Demo Video + Audio:** [docs/media/demo-hindi-greeting.mp4](docs/media/demo-hindi-greeting.mp4)
-- 🎵 **Raw MP3 Audio Clip:** [docs/media/demo-hindi-greeting.mp3](docs/media/demo-hindi-greeting.mp3)
+- 🎬 **Playable Demo Recording (MP4 Video + Audio):** [docs/media/demo-hindi-greeting.mp4](docs/media/demo-hindi-greeting.mp4)
+- 🎵 **Direct Audio Clip (MP3):** [docs/media/demo-hindi-greeting.mp3](docs/media/demo-hindi-greeting.mp3)
 
 <audio controls src="docs/media/demo-hindi-greeting.mp3"></audio>
 
 > [!TIP]
-> Click **[demo-hindi-greeting.mp4](docs/media/demo-hindi-greeting.mp4)** or **[demo-hindi-greeting.mp3](docs/media/demo-hindi-greeting.mp3)** above to listen to Drishty's fluent Hindi greeting synthesized by Sarvam Bulbul v3 (`ritu`).
+> Click **[demo-hindi-greeting.mp4](docs/media/demo-hindi-greeting.mp4)** or **[demo-hindi-greeting.mp3](docs/media/demo-hindi-greeting.mp3)** to hear Drishty's natural Hindi greeting generated live by Sarvam Bulbul v3.
 
-### Application Screenshots
+### Dashboard & Product Screenshots
 
-| Dashboard & Live Operations | WebCall (Drishty & My Assistant) |
+| Landing Page | Live Operations Dashboard |
 | :---: | :---: |
-| ![VoiceFlow Dashboard](docs/media/dashboard.png) | ![WebCall Interface](docs/media/webcall.png) |
+| ![Landing Page](docs/media/landing.png) | ![VoiceFlow Dashboard](docs/media/dashboard.png) |
 
-| Voice Studio (Sarvam Bulbul v3 + Tuning) | OmniVoice Cloning (Consented) |
+| WebCall (Customer + My Assistant) | Voice Studio (Sarvam Bulbul v3 + Tuning) |
 | :---: | :---: |
-| ![Voice Studio](docs/media/voice-studio.png) | ![OmniVoice Cloning](docs/media/omnivoice-cloning.png) |
+| ![WebCall Interface](docs/media/webcall.png) | ![Voice Studio](docs/media/voice-studio.png) |
 
-| Analytics & Agent Performance | Voice-Managed Stock & Inventory |
+| OmniVoice Consented Cloning | Multi-Agent Personas & Handoff |
+| :---: | :---: |
+| ![OmniVoice Cloning](docs/media/omnivoice-cloning.png) | ![Agents](docs/media/agents.png) |
+
+| Analytics & Outcomes | Voice-Managed Stock & Inventory |
 | :---: | :---: |
 | ![Analytics](docs/media/analytics.png) | ![Stock Management](docs/media/stock.png) |
+
+| Adaptive Learning (Auto Q&A Review) |
+| :---: |
+| ![Adaptive Learning](docs/media/learning.png) |
+
+---
+
+## Block Diagrams — How Everything Connects & Works
+
+### 1. End-to-End System Architecture Block Diagram
+
+```mermaid
+flowchart TB
+    subgraph Clients["1. Customer & Owner Channels"]
+        BRW["🌐 Browser PWA<br/>React 19 + Vite (:5174)"]
+        WA["💬 WhatsApp Customers<br/>wa-bridge Puppeteer (:8100)"]
+        TEL["📞 Phone Calls<br/>Vapi Webhook / Asterisk ARI"]
+    end
+
+    subgraph Security["2. Gateway, Auth & Policy Guard"]
+        CAD["🔒 Caddy HTTPS Reverse Proxy<br/>(:80 / :443, SSE flush)"]
+        AUTH["🛡️ TokenAuthMiddleware (auth.py)<br/>Argon2id · vf_session HttpOnly · X-CSRF-Token"]
+        GATE["🎫 WebCall Gate (webcall_gate.py)<br/>Single-use WS Ticket · Rate Limits · Daily Budgets"]
+        POL["🚦 Outbound Policy (outbound_http.py)<br/>ALLOW_EXTERNAL_TTS / STT / LLM Gates"]
+    end
+
+    subgraph Core["3. FastAPI Backend Core (:8000 · Single Worker)"]
+        WC["🎧 webcall.py<br/>VAD · Sentence-Stream TTS · Barge-in"]
+        WAPP["📲 whatsapp.py<br/>Allowlist · STOP Opt-out · Voice Note Sync"]
+        BRN["🧠 brain.py<br/>Language Detect · Prompt Builder · LLM Loop"]
+        TLS["🧰 tools.py<br/>Customer + Owner Tools · Confirmation Gate"]
+        AUT["⚙️ automation.py & worker.py<br/>Events · Rules · DLQ · 15s Job Poller"]
+        CLN["🎙️ omnivoice_preview.py & cloning.py<br/>Challenge Nonce · Consent STT · Voice Clone"]
+        DB[("💾 SQLite WAL (db.py)<br/>Agents · Calls · Chats · Bills · Stock · Jobs")]
+    end
+
+    subgraph Engines["4. Speech, AI & Cloning Engines"]
+        STT["🗣️ Speech-to-Text<br/>Groq whisper-large-v3-turbo / local faster-whisper"]
+        LLM["🤖 LLM & Failover<br/>Groq / NVIDIA NIM / Local Ollama"]
+        TTS["🔊 Text-to-Speech<br/>Sarvam Bulbul v3 / Edge TTS / Cartesia / Magpie"]
+        GPU["🚀 Kaggle T4 GPU / Local CPU<br/>OmniVoice Zero-Shot & OpenVoice v2"]
+    end
+
+    BRW <-->|REST + SSE + WebSocket| CAD
+    WA <-->|X-Bridge-Token| AUTH
+    TEL <-->|X-Vapi-Secret / ARI| AUTH
+    CAD --> AUTH --> GATE
+    GATE --> WC
+    AUTH --> WAPP & CLN
+
+    WC <--> BRN
+    WAPP <--> BRN
+    BRN <--> TLS
+    TLS <--> DB
+    WC & WAPP --> AUT
+    AUT <--> DB
+
+    BRN --> POL
+    WC & WAPP --> CLN
+    POL --> STT & LLM & TTS
+    CLN --> GPU
+```
+
+---
+
+### 2. How Tool Calling Works (Customer Isolation vs Owner Copilot)
+
+Every turn passes through `brain.py` and `tools.py` with strict **role separation** (`tools_ctx["owner"]`), **intent-based schema pruning**, and a **mandatory confirmation gate** before external WhatsApp actions execute:
+
+```mermaid
+flowchart LR
+    H["🎙️ Caller / Owner Speech<br/>(STT Transcript)"] --> CTX{"Check Session Context<br/>tools_ctx (webcall.py)"}
+
+    CTX -->|"tools_ctx is None<br/>(Untrusted)"| INJ["🚫 Structural Injection Guard<br/>Reject ALL tool_calls"]
+    CTX -->|"Customer Call<br/>owner = False"| CUST["👤 Customer Schemas<br/>• search_knowledge (KB + RAG)<br/>• book_appointment<br/>• escalate_to_human<br/>• check_stock / bills<br/>• transfer_to_agent (if squad)"]
+    CTX -->|"My Assistant<br/>owner = True (PIN verified)"| OWN["👑 Owner Copilot Schemas<br/>(owner_schemas_for_turn pruning)<br/>• send_whatsapp · send_bill<br/>• start_whatsapp_chat<br/>• auto_reply_settings<br/>• find_contact · recent_activity<br/>• create_bill / update_bill / add_stock_entry"]
+
+    CUST & OWN --> LLM["🤖 brain._chat_once()<br/>LLM chooses tool + JSON args"]
+    LLM -->|"tool_calls"| RUN["⚙️ tools.run(name, args, ctx)"]
+
+    RUN -->|"DB / RAG Read & Write"| DBW["💾 SQLite + rag.py<br/>Returns grounded facts"]
+    RUN -->|"External WhatsApp Send<br/>(send_whatsapp / send_bill)"| CONF{"🛡️ _confirm() Gate<br/>Owner voice approval?"}
+
+    CONF -->|"Pending Approval"| ASK["🗣️ Ask owner: 'Bhej doon?'<br/>Stored in tools_ctx['_pending']"]
+    CONF -->|"Owner says 'Haan / Yes'<br/>approve_pending()"| WAOUT["📲 Deliver via wa-bridge<br/>or WhatsApp Cloud API"]
+
+    DBW & ASK & WAOUT --> SAN["✨ sanitize_output + fix_gender<br/>→ Sentence-Streamed TTS"]
+```
+
+---
+
+### 3. How Automation, Background Worker & Adaptive Learning Work
+
+VoiceFlow AI runs **three coordinated automation loops** inside the single-worker FastAPI lifespan:
+
+```mermaid
+flowchart TB
+    subgraph Trigger["Domain Triggers & Incoming Events"]
+        E1["📞 Call Ended / Missed"]
+        E2["💬 Inbound WhatsApp Message"]
+        E3["📦 Low Stock / Invoice Event"]
+        E4["⏰ Scheduled Follow-up / Reminder"]
+    end
+
+    subgraph EventEngine["A. Event & Rule Engine (automation.py)"]
+        EMIT["emit_event(event_type, payload, idempotency_key)<br/>Deduplicates & writes to `events` table"]
+        EVAL["evaluate_rules_for_event()<br/>Matches active `automation_rules` conditions"]
+        ACT["execute_action()<br/>e.g. send_whatsapp auto-message"]
+        DLQ["⚠️ automation_dlq<br/>Failed rules logged for retry/inspection"]
+        EMIT --> EVAL --> ACT
+        EVAL -->|On Exception| DLQ
+    end
+
+    subgraph WorkerLoop["B. Background Job Worker (worker.py · 15s Poll)"]
+        SW{"Master Switch<br/>automation_enabled() == 'on'?"}
+        REC["🔄 Crash Recovery<br/>recover_stuck_jobs (&gt;5 min)"]
+        PRV["🧹 Daily Privacy Purge<br/>Redacts expired non-allowed msgs"]
+        CLAIM["Atomic Claim (pending job)<br/>• retry_reply (re-checks allowlist!)<br/>• follow_up (delayed WhatsApp)<br/>• reminder (Web Push notification)"]
+        SW -->|Paused| WAIT["Skip execution (safe pause)"]
+        SW -->|Active| REC --> PRV --> CLAIM
+    end
+
+    subgraph LearnSSE["C. Adaptive Learning & Live UI Sync"]
+        ADP["🧠 adaptive.py<br/>Extracts Q&A pairs after calls<br/>→ Pending Review in Learning UI"]
+        SSE["📡 events.broadcast()<br/>Live SSE stream updates Dashboard & UI"]
+    end
+
+    E1 & E2 & E3 --> EMIT
+    E2 & E4 --> CLAIM
+    E1 --> ADP
+    CLAIM & ACT & ADP --> SSE
+```
+
+---
+
+### 4. Consented Voice Cloning Pipeline (OmniVoice)
+
+```mermaid
+flowchart LR
+    U["🎤 Owner in Voice Studio"] -->|"1. Request Challenge<br/>(Rate-limited)"| CH["🔐 Server Issues Random Phrase<br/>+ challenge_id (600s TTL, 1-time)"]
+    CH -->|"2. Record 3–12s audio<br/>reading exact phrase"| UP["📤 POST /api/voice/omnivoice<br/>(One-take consent = reference)"]
+    UP --> FFM["🎛️ ffmpeg → 16 kHz Mono WAV"]
+    FFM --> STT["📝 Local Whisper STT Check<br/>_consent_matches() verifies digits + phrase"]
+    STT -->|Mismatch / Replay| REJ["❌ 422 Rejected (Never enrolled)"]
+    STT -->|Verified| ENG{"Execution Mode"}
+    ENG -->|"OMNIVOICE_KAGGLE_URL set"| KG["🚀 Kaggle T4 GPU Server<br/>(~1-3s inference)"]
+    ENG -->|"Local Dev"| CPU["💻 Local CPU PyTorch<br/>(OMNIVOICE_DEVICE=cpu)"]
+    KG & CPU --> PRE["🔊 Preview in 600+ Languages<br/>or Revoke / Purge Anytime"]
+```
 
 ---
 
@@ -41,72 +201,16 @@ A self-hosted, multilingual AI voice & WhatsApp reception platform for Indian sm
 | Feature | Status | Details |
 | :--- | :--- | :--- |
 | **WebCall (Live Browser Voice Agent)** | ✅ Live | Real-time WebSocket voice calls with adaptive mic calibration, VAD/RMS gating, barge-in interruption, sentence-streamed TTS, and call recording/transcripts. |
-| **My Assistant (Owner Copilot)** | ✅ Live | PIN-authenticated owner mode (`POST /api/assistant/auth`) with full tool access (check/update stock, generate bills, manage bookings, send WhatsApp messages, manage allowlist) and sentence-streamed replies. |
+| **My Assistant (Owner Copilot)** | ✅ Live | PIN-authenticated owner mode (`POST /api/assistant/auth`) with full tool access (stock, bills, bookings, WhatsApp messaging, allowlist control), confirmation gate, and sentence-streamed replies. |
 | **Sarvam AI Bulbul v3 TTS** | ✅ Live | Natural Indian voices (`ritu`, `priya`, `neha`, `shreya`, `kavya`, `shubh`, `aditya`, `rohan`, `kabir`) across `hi-IN`, `en-IN`, `mr-IN`, `ta-IN`, `te-IN` with phrase caching and retry logic. |
-| **Fallback & Multi-Provider TTS** | ✅ Live | Supports **Sarvam AI**, **Microsoft Edge TTS**, **Cartesia Sonic**, **NVIDIA Magpie**, and **VoiceStudio (`voice-core`)**, behind a unified `TTSCircuitBreaker` (5 failures / 30s -> 60s text-only fallback). |
-| **Speech-to-Text (STT)** | ✅ Live | **Groq Whisper (`whisper-large-v3-turbo`)** for ultra-fast Hindi/Hinglish/English recognition + automatic fallback to local **`faster-whisper`** (`voice-core` or in-process) with hallucination & language-outlier filtering. |
-| **OmniVoice Zero-Shot Voice Cloning** | ✅ Live (Dev) | Clone your own voice from a 3–12s server-issued consent recording (Hindi or English). Supports **Kaggle T4 GPU** (via ngrok/tunnel) or **Local CPU**, previewable in 600+ languages with instant **Revoke** & **Purge**. |
+| **Multi-Provider TTS + Circuit Breaker** | ✅ Live | Supports **Sarvam AI**, **Microsoft Edge TTS**, **Cartesia Sonic**, **NVIDIA Magpie**, and **VoiceStudio (`voice-core`)**, behind a `TTSCircuitBreaker` (5 failures / 30s → 60s text-only mode). |
+| **Speech-to-Text (STT)** | ✅ Live | **Groq Whisper (`whisper-large-v3-turbo`)** for fast Hindi/Hinglish/English recognition + automatic fallback to local **`faster-whisper`** with hallucination & language-outlier filtering. |
+| **OmniVoice Zero-Shot Voice Cloning** | ✅ Live (Dev) | Clone your voice from a 3–12s server-issued consent recording (Hindi or English). Supports **Kaggle T4 GPU** or **Local CPU**, previewable in 600+ languages with instant **Revoke** & **Purge**. |
 | **OpenVoice v2 Local Cloning** | ✅ Live | Free local tone-color conversion (`backend/clones/`) on top of Edge TTS base voices. |
-| **WhatsApp Web Bridge (`wa-bridge`)** | ✅ Live | QR-paired `whatsapp-web.js` Puppeteer bridge (no Meta KYC required) with text + voice-note replies, allowlist protection, `STOP` opt-out suppression, and owner alerts. |
-| **Business Operations Suite** | ✅ Live | Manage **Agents** (multi-persona + handoff), **Knowledge Base**, **Bookings**, **Stock/Inventory**, **Bills/Invoices**, **Contacts CRM**, **Campaigns**, and **Analytics**. |
-| **Security & Auth Hardening** | ✅ Live | Argon2id owner passphrase, HMAC-signed `HttpOnly` session cookies (`vf_session`), `X-CSRF-Token` (`vf_csrf`), single-use WebSocket tickets, per-IP rate limiting, outbound URL policy wrapper (`ALLOW_EXTERNAL_*`), and production fail-fast guards. |
-
----
-
-## How Voice Cloning Works (OmniVoice + DPDP Consent)
-
-VoiceFlow AI implements a strict **consent-bound voice cloning pipeline** (`backend/omnivoice_preview.py` + `src/pages/OmniVoiceClones.jsx`):
-
-1. **Non-Commercial Dev Guard**: OmniVoice weights (`CC-BY-NC`) are strictly gated behind `ENABLE_OMNIVOICE_PREVIEW=true` and **refuse to mount in production** (`ENV=production`), enforced by `validate_production_omnivoice_guard()`.
-2. **Server-Issued Random Challenge Phrase**:
-   - When you open **Voice Studio → OmniVoice cloning**, the backend issues a cryptographically random 3-digit challenge phrase (in Hindi or English) with a unique `challenge_id`, `600s` TTL, and per-IP/tenant rate limiting (`_check_challenge_rate_limit`).
-   - Example (Hindi): *"यह मेरी आवाज़ है और इस परीक्षण के लिए मेरी अनुमति है कोड पांच पांच आठ"*
-3. **One-Take Consent = Reference Audio Binding**:
-   - You record (or upload a 3–12s clip of) yourself speaking that exact phrase.
-   - Separate reference audio uploads are rejected (`422`), ensuring the consent recording **is** the voice reference.
-4. **Local STT Verification**:
-   - The recording is normalized to 16 kHz mono WAV via `ffmpeg` and transcribed locally (`_transcribe_consent_local`).
-   - `_consent_matches()` verifies both the random spoken digits and >=50% phrase token overlap before enrolling the voice, then consumes the one-time `challenge_id` (preventing replay attacks).
-5. **Dual Execution Modes (Kaggle GPU or Local CPU)**:
-   - **Kaggle GPU Mode (`OMNIVOICE_KAGGLE_URL`)**: Forwards synthesis to your Kaggle T4 notebook (`scripts/kaggle_omnivoice_server.py`) for fast GPU inference (~1–3s per clip). See [docs/KAGGLE_OMNIVOICE_PIPELINE.md](docs/KAGGLE_OMNIVOICE_PIPELINE.md).
-   - **Local CPU Mode**: Runs OmniVoice directly on your machine using PyTorch CPU when no Kaggle tunnel URL is set.
-6. **Preview, Revoke, and Purge Lifecycle**:
-   - Preview your cloned voice across **600+ languages** (searchable in the UI).
-   - **Revoke**: Immediately deletes the reference audio/prompt and blocks further synthesis (`403`).
-   - **Delete / Purge**: Permanently removes all stored artifacts for that voice ID.
-
----
-
-## System Architecture
-
-```mermaid
-flowchart LR
-    U1["🌐 Browser (React + Vite PWA)"]
-    U2["💬 WhatsApp (wa-bridge / Puppeteer)"]
-    U3["📞 Telephony (Vapi / Asterisk ARI)"]
-
-    API["⚡ FastAPI Backend (:8000)<br/>auth · brain · voice · webcall · db"]
-    VC["🎙️ voice-core (:8001)<br/>faster-whisper · Chatterbox/Studio"]
-    KG["🚀 Kaggle GPU / Local CPU<br/>OmniVoice Cloning"]
-
-    STT["Groq Whisper<br/>whisper-large-v3-turbo"]
-    LLM["Groq / NVIDIA NIM / Ollama<br/>LLM + Tool Calling"]
-    TTS["Sarvam AI Bulbul v3<br/>Edge / Cartesia / Magpie"]
-    DB[("SQLite WAL + Recordings")]
-
-    U1 <-->|REST + SSE + WS| API
-    U2 <-->|X-Bridge-Token| API
-    U3 <-->|Webhook / ARI| API
-    API <--> DB
-    API --> STT
-    API --> LLM
-    API --> TTS
-    API -.-> VC
-    API -.-> KG
-```
-
-**Core Pipeline:**
-`Audio In -> VAD/RMS Loudness Gate -> STT (Groq / faster-whisper) -> LLM + Business Tools -> Speech Sanitizer -> Sentence-Streamed TTS (Sarvam / Clone / Edge) -> Audio Out`
+| **WhatsApp Web Bridge (`wa-bridge`)** | ✅ Live | QR-paired `whatsapp-web.js` Puppeteer bridge (no Meta KYC required) with text + voice-note replies, allowlist protection, `STOP` opt-out suppression, and owner notifications. |
+| **Event Automation & Job Worker** | ✅ Live | Idempotent `events` + `automation_rules` + Dead-Letter Queue (`automation_dlq`), plus atomic 15s background worker (`retry_reply`, `follow_up`, `reminder`) with dashboard pause toggle. |
+| **Business Operations Suite** | ✅ Live | Manage **Agents** (multi-persona + live handoff), **Adaptive Learning**, **Knowledge Base**, **Bookings**, **Stock/Inventory**, **Bills/Invoices**, **Contacts CRM**, **Campaigns**, and **Analytics**. |
+| **Security & Auth Hardening** | ✅ Live | Argon2id owner passphrase, HMAC-signed `HttpOnly` cookies (`vf_session`), `X-CSRF-Token` (`vf_csrf`), single-use WS tickets, rate limits, outbound policy wrapper (`ALLOW_EXTERNAL_*`), and production fail-fast guards. |
 
 ---
 
@@ -116,7 +220,7 @@ flowchart LR
 
 - **Python 3.11+**
 - **Node.js 18+** & `npm`
-- **ffmpeg** (bundled automatically via `imageio-ffmpeg` in Python, or system `ffmpeg`)
+- **ffmpeg** (bundled via `imageio-ffmpeg` in Python, or system `ffmpeg`)
 - **Docker Desktop** (optional, for containerized production stack)
 
 ### 1. Clone & Install Dependencies
@@ -259,8 +363,6 @@ You can run **every single feature** of VoiceFlow AI without paying a rupee or e
 
 ### Zero-Key Offline/Local `.env` Example (No API Keys Needed at All)
 
-If you want to run VoiceFlow on your own PC with **zero paid APIs and zero accounts** (just Ollama + Edge TTS + local Whisper + local OmniVoice):
-
 ```env
 ENV=development
 API_TOKEN=my-local-secret-token
@@ -292,28 +394,18 @@ WA_BRIDGE_URL=http://127.0.0.1:8100
 
 ## Testing & Verification
 
-### Backend Tests
-
 ```powershell
+# Backend tests
 cd backend
 .\venv\Scripts\python.exe -m pytest -q
-```
 
-### Frontend Secret Scan & Production Build
-
-```powershell
+# Frontend secret scan + production build
+cd ..
 npm run build
-```
 
-*(Runs `node --test src/test_no_vite_secret.mjs` to ensure zero secrets leak into `dist/`, followed by `vite build`.)*
-
-### Health Check
-
-```powershell
+# Health self-check (stt, tts, ffmpeg, llm, whatsapp)
 curl http://127.0.0.1:8000/health
 ```
-
-Verify `self_check` reports `ok` for `stt`, `tts`, `ffmpeg`, and `llm`.
 
 ---
 
@@ -322,13 +414,17 @@ Verify `self_check` reports `ok` for `stt`, `tts`, `ffmpeg`, and `llm`.
 ```text
 voiceflow-hackmatrix/
 ├── src/                        React 19 + Vite + Tailwind CSS dashboard & PWA
-│   ├── pages/                  Dashboard, WebCall, VoiceStudio, OmniVoiceClones, WhatsApp, Calls, Stock, Bills, Bookings, Agents, Analytics, ModelHub
+│   ├── pages/                  Dashboard, WebCall, VoiceStudio, OmniVoiceClones, WhatsApp, Calls, Stock, Bills, Bookings, Agents, Analytics, Learning, ModelHub
 │   ├── api.js                  Session + CSRF-aware fetch helper & useApi hook
 │   └── events.js               Live SSE client
 ├── backend/                    FastAPI backend
 │   ├── main.py                 API routes, auth cookies, startup self-check
 │   ├── auth.py                 Argon2id passphrase, HMAC sessions, CSRF middleware, signed media URLs
 │   ├── brain.py                STT (Groq + faster-whisper), LLM, tool calling, language detection
+│   ├── tools.py                Customer + Owner Copilot tools & confirmation gate
+│   ├── automation.py           Idempotent events, rules engine & dead-letter queue (DLQ)
+│   ├── worker.py               Single-worker 15s poller (retry_reply, follow_up, reminder, privacy purge)
+│   ├── adaptive.py             Post-call Q&A extraction for owner approval
 │   ├── voice.py                TTS router (Sarvam Bulbul v3, Edge, Cartesia, Magpie, Studio, Clones)
 │   ├── webcall.py              WebSocket call session, sentence-streaming, barge-in, My Assistant
 │   ├── webcall_gate.py         Single-use WS tickets, rate limits, daily call budgets
@@ -350,9 +446,9 @@ voiceflow-hackmatrix/
 | Symptom | Cause | Fix |
 | :--- | :--- | :--- |
 | **`Missing or invalid CSRF token`** | Stale cookie or raw `fetch` missing `X-CSRF-Token` | Refresh the page or sign in again via the **Token** button in the sidebar. |
-| **`Voice temporarily offline (text-only mode)`** | `VOICE_PROVIDER` unset, `ALLOW_EXTERNAL_TTS=false`, or TTS circuit breaker tripped | Set `VOICE_PROVIDER=sarvam`, `ALLOW_EXTERNAL_TTS=true`, and `SARVAM_API_KEY` in `backend/.env`, then restart backend. |
+| **`Voice temporarily offline (text-only mode)`** | `VOICE_PROVIDER` unset, `ALLOW_EXTERNAL_TTS=false`, or TTS circuit breaker tripped | Set `VOICE_PROVIDER=sarvam` (or `edge`), `ALLOW_EXTERNAL_TTS=true` in `backend/.env`, then restart backend. |
 | **WebCall replies `"Awaaz saaf nahi aayi"` even when speaking clearly** | `ALLOW_EXTERNAL_STT=false` forcing weak local `base` Whisper or backend not restarted | Set `ALLOW_EXTERNAL_STT=true` and `GROQ_API_KEY` in `backend/.env` and restart the backend. |
-| **`Hamara automated assistant abhi maintenance mein hai`** | `ALLOW_EXTERNAL_LLM=false` or invalid `CHAT_API_KEY` | Set `ALLOW_EXTERNAL_LLM=true` and valid `CHAT_API_KEY` / `CHAT_BASE_URL` in `backend/.env`. |
+| **`Hamara automated assistant abhi maintenance mein hai`** | `ALLOW_EXTERNAL_LLM=false` or invalid `CHAT_API_KEY` | Set `ALLOW_EXTERNAL_LLM=true` and valid `CHAT_API_KEY` / `CHAT_BASE_URL` in `backend/.env` (or start Ollama). |
 | **OmniVoice returns `recording must contain consent phrase`** | Background noise, too quiet mic, or expired 600s challenge | Click **Retry** for a fresh challenge phrase, speak clearly near the mic, and upload within 10 minutes. |
 
 ---
@@ -364,4 +460,5 @@ voiceflow-hackmatrix/
 - **[docs/OMNIVOICE_CLONING.md](docs/OMNIVOICE_CLONING.md)** — OmniVoice consent & security design
 - **[docs/KAGGLE_OMNIVOICE_PIPELINE.md](docs/KAGGLE_OMNIVOICE_PIPELINE.md)** — Kaggle T4 GPU server setup
 - **[docs/WHATSAPP_SETUP.md](docs/WHATSAPP_SETUP.md)** — WhatsApp Web Bridge setup
+- **[docs/FREE_HOSTING_PLAN.md](docs/FREE_HOSTING_PLAN.md)** — ₹0 pilot cloud hosting plan
 - **[docs/LICENSES.md](docs/LICENSES.md)** — Model & dependency license compliance
