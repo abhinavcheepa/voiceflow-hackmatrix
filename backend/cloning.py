@@ -142,19 +142,6 @@ def enroll(clips: list[bytes]) -> str:
     return cid
 
 
-def list_clones() -> list[dict]:
-    _CLONES_DIR.mkdir(parents=True, exist_ok=True)
-    out = []
-    for f in _CLONES_DIR.glob("*.pt"):
-        cid = f.stem
-        out.append({
-            "id": cid,
-            "created_at": f.stat().st_mtime,
-            "size_bytes": f.stat().st_size,
-        })
-    return sorted(out, key=lambda x: x["created_at"], reverse=True)
-
-
 _SAFE_CLONE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
@@ -320,7 +307,6 @@ def convert(
         with open(dest_path, "wb") as f_save:
             f_save.write(final_mp3_bytes)
 
-        duration_sec = round(len(data) / float(samplerate), 2)
         if save_to_db:
             try:
                 import db
