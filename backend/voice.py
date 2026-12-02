@@ -97,8 +97,13 @@ ALLOW_EXTERNAL_TTS = _allow_external_tts()
 
 # VOICE_PROVIDER must be explicitly configured; no silent default is permitted.
 # When unset in production (or set to "none"), VoiceFlow operates in text-only mode.
+VALID_PROVIDERS = frozenset({"", "edge", "cartesia", "sarvam", "magpie", "voicestudio", "none", "disabled", "text-only"})
 VOICE_PROVIDER = _current_provider()
 PROVIDER = VOICE_PROVIDER
+if PROVIDER not in VALID_PROVIDERS:
+    raise RuntimeError(
+        f"VOICE_PROVIDER={PROVIDER!r} is not supported. Use one of: {sorted(p for p in VALID_PROVIDERS if p)}"
+    )
 if not PROVIDER:
     log.info("[voice:init] VOICE_PROVIDER is unset; operating in strict text-only mode (zero audio synthesis).")
 
@@ -224,7 +229,19 @@ SARVAM_LOCALES = {
 
 
 def _sarvam_key() -> str:
-    return (os.getenv("SARVAM_API_KEY") or "").strip()
+    try:
+        import secrets_store
+        return secrets_store.get("SARVAM_API_KEY")
+    except Exception:
+        return (os.getenv("SARVAM_API_KEY") or "").strip()
+
+
+def _cartesia_key() -> str:
+    try:
+        import secrets_store
+        return API_KEY or secrets_store.get("CARTESIA_API_KEY")
+    except Exception:
+        return API_KEY or (os.getenv("CARTESIA_API_KEY") or "").strip()
 
 
 def tts_status() -> dict:
@@ -242,7 +259,7 @@ def tts_status() -> dict:
         vid = voice_id()
         return {"provider": "edge", "status": "ok", "voice": vid, "detail": f"Edge TTS (voice: {vid})"}
     if provider == "cartesia":
-        if not API_KEY:
+        if not _cartesia_key():
             return {"provider": "cartesia", "status": "fail", "reason": "CARTESIA_API_KEY missing"}
         return {"provider": "cartesia", "status": "ok", "voice": voice_id(), "detail": f"Cartesia TTS (voice: {voice_id()})"}
     return {"provider": provider, "status": "unknown", "detail": f"Provider {provider}"}
@@ -255,7 +272,7 @@ def configured() -> bool:
         return True
     if p == SARVAM_MODEL:
         return bool(_sarvam_key())
-    return bool(API_KEY)
+    return bool(_cartesia_key())
 
 
 def voice_id() -> str:
@@ -291,6 +308,7 @@ def profile() -> dict:
         "canClone": bool(API_KEY) if PROVIDER == "cartesia" else _clone_missing() is None,
         # Why local cloning can't run yet (what to install), or None.
         "cloneMissing": None if PROVIDER == "cartesia" else _clone_missing(),
+        "cloneLastError": _clone_last_error(),
         "gender": gender(vid) if vid else None,
         **tuning(),
     }
@@ -346,9 +364,10 @@ def select(voice_id: str, name: str) -> None:
 
 
 def _headers() -> dict:
-    if not API_KEY:
+    key = _cartesia_key()
+    if not key:
         raise RuntimeError("CARTESIA_API_KEY is not set — add it to backend/.env")
-    return {"Authorization": f"Bearer {API_KEY}", "Cartesia-Version": API_VERSION}
+    return {"Authorization": f"Bearer {key}", "Cartesia-Version": API_VERSION}
 
 
 # ── voice library ───────────────────────────────────────────────────────
@@ -674,6 +693,10 @@ async def synthesize(text: str, language: str | None = None,
     log.info("TTS SPEECH: text=%r vid=%s prosody=%s (emotion=%s)", text[:60], vid, effective_prosody, emotion)
 
     provider = _current_provider()
+    if provider not in VALID_PROVIDERS:
+        raise RuntimeError(
+            f"VOICE_PROVIDER={provider!r} is not supported. Use one of: {sorted(p for p in VALID_PROVIDERS if p)}"
+        )
     if not provider or provider in ("none", "disabled", "text-only"):
         raise RuntimeError("TTS is disabled by configuration (VOICE_PROVIDER is unset or set to none/text-only). Operating in text-only mode.")
 
@@ -716,10 +739,7 @@ async def synthesize(text: str, language: str | None = None,
             log.info("Reply synthesized using Cartesia voice: %s (locale: %s)", vid, locale)
             audio = await _cartesia_speak(text, vid, locale)
         else:
-            log.info("Reply synthesized using Cartesia voice: %s (locale: %s)", vid, locale)
-            if not _allow_external_tts():
-                raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false).")
-            audio = await _cartesia_speak(text, vid, locale)
+            raise RuntimeError(f"Unreachable TTS provider: {provider!r}")
         circuit_breaker.record_success()
         return audio
     except Exception:
@@ -752,6 +772,13 @@ def _clone_missing() -> str | None:
     return cloning.missing()
 
 
+def _clone_last_error() -> str | None:
+    import cloning
+
+    res = getattr(cloning, "last_result", None) or {}
+    return res.get("error") if res.get("ok") is False else None
+
+
 async def _clone_speak(text: str, vid: str, locale: str, prosody: dict | None = None) -> bytes:
     """Edge says the words in the caller's language, the converter re-voices
     them as the owner. The base voice matches the owner's gender — converting
@@ -762,21 +789,31 @@ async def _clone_speak(text: str, vid: str, locale: str, prosody: dict | None = 
     base_voice = by_language.get(locale) or by_language[DEFAULT_LANGUAGE]
     base = await _edge_speak(text, base_voice, locale, prosody=prosody)
     if cloning.missing():
+        reason = cloning.missing()
+        if hasattr(cloning, "_record_result"):
+            cloning._record_result(False, f"cloning missing: {reason}")
         log.warning(
             "Voice cloning unavailable (%s); reply synthesized using default base voice: %s (locale: %s)",
-            cloning.missing(), base_voice, locale,
+            reason, base_voice, locale,
         )
         return base
+    clone_timeout = float(os.getenv("CLONE_TIMEOUT_SECONDS", "30.0"))
     try:
-        clone_timeout = float(os.getenv("CLONE_TIMEOUT_SECONDS", "30.0"))
         res = await asyncio.wait_for(
             asyncio.to_thread(cloning.convert, base, vid[len(CLONE_PREFIX):], 0.20, text, True),
             timeout=clone_timeout,
         )
         log.info("Reply synthesized using cloned voice: %s (base: %s, locale: %s)", vid, base_voice, locale)
         return res
+    except asyncio.TimeoutError:
+        if hasattr(cloning, "_record_result"):
+            cloning._record_result(False, f"timeout after {clone_timeout:g}s")
+        log.warning("Clone conversion timed out after %ss; falling back to base voice: %s", clone_timeout, base_voice)
+        return base
     except Exception as e:  # noqa: BLE001 - a stock voice beats a silent turn
-        log.warning("Clone conversion failed or timed out (%s); reply synthesized using fallback base voice: %s: %s", type(e).__name__, base_voice, e)
+        if hasattr(cloning, "_record_result"):
+            cloning._record_result(False, f"{type(e).__name__}: {e}"[:200])
+        log.warning("Clone conversion failed (%s); reply synthesized using fallback base voice: %s: %s", type(e).__name__, base_voice, e)
         return base
 
 

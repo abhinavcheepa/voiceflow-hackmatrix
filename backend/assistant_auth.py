@@ -17,7 +17,7 @@ import logging
 import os
 import secrets
 import time
-from typing import Optional, Tuple, Dict, List, Set, Any
+from typing import Optional, Tuple, Dict, List, Any
 
 log = logging.getLogger("voiceflow.assistant.auth")
 
@@ -268,13 +268,6 @@ class AssistantAuthManager:
             return 0
         rem = session["expires_at"] - time.time()
         return max(0, int(rem)) if rem > 0 else 0
-
-    def revoke_session_token(self, token: Optional[str]) -> bool:
-        """Revoke a session token upon logout."""
-        if not token:
-            return False
-        clean_token = token.strip()
-        return self._sessions.pop(clean_token, None) is not None
 
 
 # Global singleton instance

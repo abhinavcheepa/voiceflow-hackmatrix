@@ -29,6 +29,17 @@ _target_cache: Dict[str, any] = {}
 _audio_cache: Dict[Tuple[str, str], Tuple[bytes, str]] = {}
 _MAX_AUDIO_CACHE = 100
 
+last_result: Dict[str, any] = {"ok": None, "error": None, "elapsed_ms": None, "at": None}
+
+
+def _record_result(ok: bool, error: str | None = None, elapsed_ms: int | None = None) -> None:
+    last_result.update({
+        "ok": ok,
+        "error": error,
+        "elapsed_ms": elapsed_ms,
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    })
+
 _MODEL = None
 _DEVICE = None
 _EXTRACTOR = None
@@ -131,19 +142,6 @@ def enroll(clips: list[bytes]) -> str:
     return cid
 
 
-def list_clones() -> list[dict]:
-    _CLONES_DIR.mkdir(parents=True, exist_ok=True)
-    out = []
-    for f in _CLONES_DIR.glob("*.pt"):
-        cid = f.stem
-        out.append({
-            "id": cid,
-            "created_at": f.stat().st_mtime,
-            "size_bytes": f.stat().st_size,
-        })
-    return sorted(out, key=lambda x: x["created_at"], reverse=True)
-
-
 _SAFE_CLONE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
@@ -242,6 +240,7 @@ def convert(
     _init_models()
     if _CONVERTER is None:
         logger.warning("ToneColorConverter unavailable, returning base audio")
+        _record_result(False, "ToneColorConverter unavailable")
         return base_audio_bytes
 
     # Check audio cache for identical base audio + clone_id
@@ -249,6 +248,7 @@ def convert(
     cache_key = (clone_id, audio_hash)
     if cache_key in _audio_cache:
         cached_bytes, _ = _audio_cache[cache_key]
+        _record_result(True, None, 0)
         return cached_bytes
 
     t0 = time.time()
@@ -307,7 +307,6 @@ def convert(
         with open(dest_path, "wb") as f_save:
             f_save.write(final_mp3_bytes)
 
-        duration_sec = round(len(data) / float(samplerate), 2)
         if save_to_db:
             try:
                 import db
@@ -325,11 +324,13 @@ def convert(
         if len(_audio_cache) >= _MAX_AUDIO_CACHE:
             _audio_cache.pop(next(iter(_audio_cache)))
         _audio_cache[cache_key] = (final_mp3_bytes, f"/api/voice/cloned-audios/play/{filename}")
+        _record_result(True, None, elapsed_ms)
 
         return final_mp3_bytes
 
     except Exception as e:
         logger.error("Voice conversion error: %s", e, exc_info=True)
+        _record_result(False, f"{type(e).__name__}: {e}"[:200])
         return base_audio_bytes
     finally:
         for p in [tmp_in, tmp_out, tmp_base_se]:

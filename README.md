@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="voiceflow_ai_logo_1788534232945.jpg" alt="VoiceFlow AI Logo" width="140" />
+  <img src="docs/media/voiceflow_logo.jpg" alt="VoiceFlow AI Logo" width="140" />
 </p>
 
 <h1 align="center">VoiceFlow AI</h1>
