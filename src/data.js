@@ -33,7 +33,7 @@ export const solutions = [
   },
   {
     title: "Built for India, not adapted for it",
-    body: "Sarvam AI for native Hindi TTS/STT plus Groq for fast LLM responses — natural conversation with sub-second replies.",
+    body: "Sarvam AI for native Hindi TTS plus Groq for fast LLM & STT — natural conversation with sub-second replies.",
   },
   {
     title: "Data stays with the business",
