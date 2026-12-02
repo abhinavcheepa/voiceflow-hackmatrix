@@ -429,6 +429,7 @@ def health() -> dict:
             "llm": brain.llm_status(),
             "whatsapp": {"provider": whatsapp.PROVIDER, "configured": whatsapp.configured()},
         }
+    import cloning as _cloning
     return {
         "ok": True,
         "vapi": vapi.configured(),
@@ -444,6 +445,7 @@ def health() -> dict:
         # a live call actually runs into, and it is invisible otherwise.
         "budget": brain.budget,
         "worker": worker.state(),
+        "clone": _cloning.last_result,
         "push": push.configured(),
         "sseClients": events.client_count(),
         "pendingJobs": db.get_pending_jobs_count(),

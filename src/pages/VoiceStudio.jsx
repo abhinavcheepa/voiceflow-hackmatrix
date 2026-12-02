@@ -289,7 +289,10 @@ function CloneYourVoice({ profile, onCloned }) {
             Record yourself and the agent speaks in your voice — runs on this machine, free.
           </p>
           {profile?.cloned ? (
-            <p className="mt-1 text-xs text-aqua font-medium">Active: {profile.name}</p>
+            <p className="mt-1 text-xs text-aqua font-medium">
+              Active: {profile.name}
+              {profile.cloneLastError ? ` (last conversion fell back: ${profile.cloneLastError})` : ""}
+            </p>
           ) : profile?.cloneMissing ? (
             <p className="mt-1 text-xs text-saffron font-medium">
               Clone not active: {profile.cloneMissing}, using default voice
