@@ -97,8 +97,13 @@ ALLOW_EXTERNAL_TTS = _allow_external_tts()
 
 # VOICE_PROVIDER must be explicitly configured; no silent default is permitted.
 # When unset in production (or set to "none"), VoiceFlow operates in text-only mode.
+VALID_PROVIDERS = frozenset({"", "edge", "cartesia", "sarvam", "magpie", "voicestudio", "none", "disabled", "text-only"})
 VOICE_PROVIDER = _current_provider()
 PROVIDER = VOICE_PROVIDER
+if PROVIDER not in VALID_PROVIDERS:
+    raise RuntimeError(
+        f"VOICE_PROVIDER={PROVIDER!r} is not supported. Use one of: {sorted(p for p in VALID_PROVIDERS if p)}"
+    )
 if not PROVIDER:
     log.info("[voice:init] VOICE_PROVIDER is unset; operating in strict text-only mode (zero audio synthesis).")
 
@@ -674,6 +679,10 @@ async def synthesize(text: str, language: str | None = None,
     log.info("TTS SPEECH: text=%r vid=%s prosody=%s (emotion=%s)", text[:60], vid, effective_prosody, emotion)
 
     provider = _current_provider()
+    if provider not in VALID_PROVIDERS:
+        raise RuntimeError(
+            f"VOICE_PROVIDER={provider!r} is not supported. Use one of: {sorted(p for p in VALID_PROVIDERS if p)}"
+        )
     if not provider or provider in ("none", "disabled", "text-only"):
         raise RuntimeError("TTS is disabled by configuration (VOICE_PROVIDER is unset or set to none/text-only). Operating in text-only mode.")
 
@@ -716,10 +725,7 @@ async def synthesize(text: str, language: str | None = None,
             log.info("Reply synthesized using Cartesia voice: %s (locale: %s)", vid, locale)
             audio = await _cartesia_speak(text, vid, locale)
         else:
-            log.info("Reply synthesized using Cartesia voice: %s (locale: %s)", vid, locale)
-            if not _allow_external_tts():
-                raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false).")
-            audio = await _cartesia_speak(text, vid, locale)
+            raise RuntimeError(f"Unreachable TTS provider: {provider!r}")
         circuit_breaker.record_success()
         return audio
     except Exception:
