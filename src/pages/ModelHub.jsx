@@ -1,13 +1,22 @@
 import { useState } from "react";
-import { Cpu, Zap, DollarSign, CheckCircle2, ShieldCheck, Sparkles, RefreshCw, AlertTriangle } from "lucide-react";
-import { Card } from "../ui.jsx";
-import { useApi, post } from "../api.js";
+import { Cpu, Zap, DollarSign, CheckCircle2, ShieldCheck, Sparkles, RefreshCw, AlertTriangle, KeyRound, Play, Gauge } from "lucide-react";
+import { useApi, post, put, del } from "../api.js";
+
+const PRESETS = [
+  { id: "free", label: "Free (₹0 Local)", tts: "edge", stt: "local", note: "Edge TTS + Faster-Whisper CPU" },
+  { id: "sarvam", label: "Sarvam Hindi", tts: "sarvam", stt: "groq", note: "Sarvam Bulbul v3 + Groq Whisper" },
+  { id: "cartesia", label: "Groq + Cartesia", tts: "cartesia", stt: "groq", note: "Cartesia Sonic + Groq Whisper" },
+];
 
 export default function ModelHub() {
   const { data: hub, reload, loading } = useApi("/api/models/hub", null, 0);
   const [tab, setTab] = useState("llm");
   const [busy, setBusy] = useState(null);
   const [notice, setNotice] = useState(null);
+  const [openSetup, setOpenSetup] = useState(null);
+  const [keyDrafts, setKeyDrafts] = useState({});
+  const [testResults, setTestResults] = useState({});
+  const [benchBusy, setBenchBusy] = useState(false);
 
   async function handleSwitch(type, modelId) {
     setBusy(modelId);
@@ -20,6 +29,79 @@ export default function ModelHub() {
       setNotice({ type: "error", text: e.message || "Failed to switch model" });
     } finally {
       setBusy(null);
+    }
+  }
+
+  async function handleSaveKey(modelId) {
+    const value = (keyDrafts[modelId] || "").trim();
+    if (!value) return;
+    setBusy(`key:${modelId}`);
+    setNotice(null);
+    try {
+      await put(`/api/models/${encodeURIComponent(modelId)}/key`, { value });
+      setKeyDrafts((d) => ({ ...d, [modelId]: "" }));
+      await reload();
+      await handleTestProvider(modelId);
+    } catch (e) {
+      setNotice({ type: "error", text: e.message || "Failed to save key" });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleDeleteKey(modelId) {
+    setBusy(`del:${modelId}`);
+    setNotice(null);
+    try {
+      await del(`/api/models/${encodeURIComponent(modelId)}/key`);
+      setTestResults((r) => ({ ...r, [modelId]: null }));
+      setNotice({ type: "success", text: `Removed UI override for ${modelId} (using .env if set).` });
+      await reload();
+    } catch (e) {
+      setNotice({ type: "error", text: e.message || "Failed to remove key" });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleTestProvider(modelId) {
+    setBusy(`test:${modelId}`);
+    try {
+      const res = await post(`/api/models/${encodeURIComponent(modelId)}/test`, {});
+      setTestResults((r) => ({ ...r, [modelId]: res }));
+      await reload();
+    } catch (e) {
+      setTestResults((r) => ({ ...r, [modelId]: { ok: false, error: e.message || "Test failed" } }));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function applyPreset(preset) {
+    setNotice(null);
+    try {
+      await post("/api/models/switch", { type: "tts", model_id: preset.tts });
+      await post("/api/models/switch", { type: "stt", model_id: preset.stt });
+      setNotice({ type: "success", text: `Activated preset: ${preset.label}` });
+      await reload();
+    } catch (e) {
+      setNotice({ type: "error", text: e.message || "Preset requires provider API key setup first." });
+      setTab("tts");
+      setOpenSetup(preset.tts);
+    }
+  }
+
+  async function runBenchmark() {
+    setBenchBusy(true);
+    setNotice(null);
+    try {
+      const res = await post("/api/models/benchmark", {});
+      setNotice({ type: "success", text: `Benchmark completed across ${res.results?.length || 0} configured TTS provider(s).` });
+      await reload();
+    } catch (e) {
+      setNotice({ type: "error", text: e.message || "Benchmark failed" });
+    } finally {
+      setBenchBusy(false);
     }
   }
 
@@ -40,17 +122,41 @@ export default function ModelHub() {
             Model & Provider Engine
           </h1>
           <p className="text-xs text-dim mt-0.5">
-            Configure LLM, TTS and STT providers dynamically with live cost and benchmark tracking.
+            Configure LLM, TTS and STT providers dynamically with encrypted key storage and live benchmark tracking.
           </p>
         </div>
-        <button
-          onClick={() => reload()}
-          disabled={loading}
-          className="flex items-center gap-1.5 rounded-xl border border-line bg-panel-2 px-3 py-1.5 text-xs font-medium text-dim hover:text-white transition"
-        >
-          <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
-          Refresh Providers
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={runBenchmark}
+            disabled={benchBusy}
+            className="flex items-center gap-1.5 rounded-xl border border-line bg-panel-2 px-3 py-1.5 text-xs font-medium text-aqua hover:border-aqua/40 transition disabled:opacity-50"
+          >
+            <Gauge className={`size-3.5 ${benchBusy ? "animate-spin" : ""}`} />
+            {benchBusy ? "Benchmarking..." : "Run Benchmark"}
+          </button>
+          <button
+            onClick={() => reload()}
+            disabled={loading}
+            className="flex items-center gap-1.5 rounded-xl border border-line bg-panel-2 px-3 py-1.5 text-xs font-medium text-dim hover:text-white transition"
+          >
+            <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
+            Refresh Providers
+          </button>
+        </div>
+      </div>
+
+      {/* Quick Setup Presets */}
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+        {PRESETS.map((p) => (
+          <button
+            key={p.id}
+            onClick={() => applyPreset(p)}
+            className="rounded-xl border border-line bg-panel/70 px-3.5 py-2.5 text-left hover:border-aqua/50 hover:bg-panel-2 transition"
+          >
+            <p className="text-xs font-semibold text-white">{p.label}</p>
+            <p className="text-[11px] text-dim mt-0.5">{p.note}</p>
+          </button>
+        ))}
       </div>
 
       {/* Notice Banner */}
@@ -77,7 +183,7 @@ export default function ModelHub() {
           <div className="mt-2 flex items-center gap-2">
             <span className="inline-flex items-center gap-1 rounded-md bg-aqua/10 px-2 py-0.5 text-[10px] font-medium text-aqua">
               <Zap className="size-2.5" />
-              {activeLlm?.latency || "not measured"}
+              {activeLlm?.stats?.medianMs ? `p50: ${activeLlm.stats.medianMs}ms` : (activeLlm?.latency || "not measured")}
             </span>
             <span className="inline-flex items-center gap-1 rounded-md bg-violet/10 px-2 py-0.5 text-[10px] font-medium text-violet-soft">
               <DollarSign className="size-2.5" />
@@ -94,7 +200,7 @@ export default function ModelHub() {
           <div className="mt-2 flex items-center gap-2">
             <span className="inline-flex items-center gap-1 rounded-md bg-aqua/10 px-2 py-0.5 text-[10px] font-medium text-aqua">
               <Zap className="size-2.5" />
-              {activeTts?.latency || "not measured"}
+              {activeTts?.stats?.medianMs ? `p50: ${activeTts.stats.medianMs}ms` : (activeTts?.latency || "not measured")}
             </span>
             <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-400">
               <ShieldCheck className="size-2.5" />
@@ -114,7 +220,7 @@ export default function ModelHub() {
           <div className="mt-2 flex items-center gap-2">
             <span className="inline-flex items-center gap-1 rounded-md bg-aqua/10 px-2 py-0.5 text-[10px] font-medium text-aqua">
               <Zap className="size-2.5" />
-              {activeStt?.latency || "not measured"}
+              {activeStt?.stats?.medianMs ? `p50: ${activeStt.stats.medianMs}ms` : (activeStt?.latency || "not measured")}
             </span>
             <span className="inline-flex items-center gap-1 rounded-md bg-blue-500/10 px-2 py-0.5 text-[10px] font-medium text-blue-400">
               {activeStt?.cost || "Free Tier"}
@@ -159,86 +265,154 @@ export default function ModelHub() {
 
       {/* Model Cards Grid */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-        {currentList.map((m) => (
-          <div
-            key={m.id}
-            className={`flex flex-col justify-between rounded-2xl border p-4 transition ${
-              m.is_active
-                ? "border-aqua/60 bg-aqua/[0.04] shadow-lg shadow-aqua/5"
-                : "border-line bg-panel hover:border-line-2 hover:bg-panel-2"
-            }`}
-          >
-            <div>
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <span className="text-[10px] font-medium uppercase tracking-wider text-dim">
-                    {m.provider}
-                  </span>
-                  <h3 className="text-sm font-semibold text-white mt-0.5">{m.name}</h3>
+        {currentList.map((m) => {
+          const ks = m.keyStatus;
+          const tr = testResults[m.id];
+          const isSetupOpen = openSetup === m.id;
+          return (
+            <div
+              key={m.id}
+              className={`flex flex-col justify-between rounded-2xl border p-4 transition ${
+                m.is_active
+                  ? "border-aqua/60 bg-aqua/[0.04] shadow-lg shadow-aqua/5"
+                  : "border-line bg-panel hover:border-line-2 hover:bg-panel-2"
+              }`}
+            >
+              <div>
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <span className="text-[10px] font-medium uppercase tracking-wider text-dim">
+                      {m.provider}
+                    </span>
+                    <h3 className="text-sm font-semibold text-white mt-0.5">{m.name}</h3>
+                  </div>
+                  {m.is_active ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-aqua/15 px-2 py-0.5 text-[10px] font-semibold text-aqua">
+                      <CheckCircle2 className="size-3" />
+                      Active
+                    </span>
+                  ) : !m.configured ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-saffron/15 px-2 py-0.5 text-[10px] font-semibold text-saffron">
+                      <AlertTriangle className="size-3" />
+                      Key Missing
+                    </span>
+                  ) : null}
                 </div>
-                {m.is_active ? (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-aqua/15 px-2 py-0.5 text-[10px] font-semibold text-aqua">
-                    <CheckCircle2 className="size-3" />
-                    Active
-                  </span>
-                ) : !m.configured ? (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-saffron/15 px-2 py-0.5 text-[10px] font-semibold text-saffron">
-                    <AlertTriangle className="size-3" />
-                    Key Missing
-                  </span>
-                ) : null}
-              </div>
 
-              <div className="mt-3 flex flex-wrap items-center gap-1.5">
-                <span className="inline-flex items-center gap-1 rounded-md bg-panel-2 border border-line px-2 py-0.5 text-[10px] font-medium text-emerald-400">
-                  <Zap className="size-2.5" />
-                  {m.latency}
-                </span>
-                <span className="inline-flex items-center gap-1 rounded-md bg-panel-2 border border-line px-2 py-0.5 text-[10px] font-medium text-violet-soft">
-                  <DollarSign className="size-2.5" />
-                  {m.cost}
-                </span>
-                {m.badge && (
-                  <span className="inline-flex items-center gap-1 rounded-md bg-panel-2 border border-line px-2 py-0.5 text-[10px] font-medium text-dim">
-                    <Sparkles className="size-2.5 text-saffron" />
-                    {m.badge}
+                <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                  <span className="inline-flex items-center gap-1 rounded-md bg-panel-2 border border-line px-2 py-0.5 text-[10px] font-medium text-emerald-400">
+                    <Zap className="size-2.5" />
+                    {m.stats?.medianMs ? `p50: ${m.stats.medianMs}ms · p95: ${m.stats.p95Ms}ms` : m.latency}
                   </span>
+                  <span className="inline-flex items-center gap-1 rounded-md bg-panel-2 border border-line px-2 py-0.5 text-[10px] font-medium text-violet-soft">
+                    <DollarSign className="size-2.5" />
+                    {m.cost}
+                  </span>
+                  {m.badge && (
+                    <span className="inline-flex items-center gap-1 rounded-md bg-panel-2 border border-line px-2 py-0.5 text-[10px] font-medium text-dim">
+                      <Sparkles className="size-2.5 text-saffron" />
+                      {m.badge}
+                    </span>
+                  )}
+                </div>
+
+                <p className="mt-3 text-xs leading-relaxed text-dim">
+                  {m.description}
+                </p>
+
+                {m.keyEnv && (
+                  <p className="mt-2 text-[11px] text-dim font-mono">
+                    {ks?.configured
+                      ? `Key: ${ks.last4 ? `****${ks.last4}` : "configured"} · ${ks.source === "ui" ? "Saved in app" : "From .env"}`
+                      : `Key missing (${m.keyEnv})`}
+                  </p>
+                )}
+
+                {tr && (
+                  <p className={`mt-2 text-[11px] font-medium ${tr.ok ? "text-emerald-400" : "text-rose-400"}`}>
+                    {tr.ok ? `✓ Working (${tr.latencyMs} ms)` : `✗ ${tr.error}`}
+                  </p>
+                )}
+
+                {isSetupOpen && m.keyEnv && (
+                  <div className="mt-3 rounded-xl border border-line bg-panel-2 p-3 space-y-2">
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      placeholder={`Paste ${m.keyEnv}`}
+                      value={keyDrafts[m.id] || ""}
+                      onChange={(e) => setKeyDrafts((d) => ({ ...d, [m.id]: e.target.value }))}
+                      className="w-full rounded-lg border border-line bg-panel px-2.5 py-1.5 text-xs text-white outline-none focus:border-aqua/50"
+                    />
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        onClick={() => handleSaveKey(m.id)}
+                        disabled={busy === `key:${m.id}` || !(keyDrafts[m.id] || "").trim()}
+                        className="rounded-lg bg-aqua/20 px-2.5 py-1 text-[11px] font-medium text-aqua hover:bg-aqua/30 disabled:opacity-40"
+                      >
+                        {busy === `key:${m.id}` ? "Saving..." : "Save & Test"}
+                      </button>
+                      {ks?.source === "ui" && (
+                        <button
+                          onClick={() => handleDeleteKey(m.id)}
+                          disabled={busy === `del:${m.id}`}
+                          className="rounded-lg border border-line px-2.5 py-1 text-[11px] text-dim hover:text-white"
+                        >
+                          Remove UI Key
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 )}
               </div>
 
-              <p className="mt-3 text-xs leading-relaxed text-dim">
-                {m.description}
-              </p>
+              <div className="mt-5 pt-3 border-t border-line/60 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <button
+                    onClick={() => handleTestProvider(m.id)}
+                    disabled={busy === `test:${m.id}`}
+                    title="Run a quick provider check"
+                    className="rounded-lg border border-line bg-panel-2 p-1.5 text-dim hover:text-white transition"
+                  >
+                    <Play className="size-3" />
+                  </button>
+                  {m.keyEnv && (
+                    <button
+                      onClick={() => setOpenSetup(isSetupOpen ? null : m.id)}
+                      title="Configure API Key"
+                      className="rounded-lg border border-line bg-panel-2 p-1.5 text-dim hover:text-aqua transition"
+                    >
+                      <KeyRound className="size-3" />
+                    </button>
+                  )}
+                  <span className="text-[11px] text-dim font-mono truncate max-w-[110px]">
+                    {m.id}
+                  </span>
+                </div>
+                {m.is_active ? (
+                  <span className="text-xs text-aqua font-medium flex items-center gap-1 shrink-0">
+                    <CheckCircle2 className="size-3.5" /> Active Provider
+                  </span>
+                ) : !m.configured ? (
+                  <button
+                    onClick={() => m.keyEnv && setOpenSetup(isSetupOpen ? null : m.id)}
+                    className="rounded-xl border border-line bg-panel-2 px-3 py-1.5 text-xs font-medium text-saffron hover:border-saffron/40 shrink-0"
+                  >
+                    Setup Key
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => handleSwitch(tab, m.id)}
+                    disabled={busy === m.id}
+                    className="rounded-xl border border-line bg-panel-2 hover:bg-aqua/15 hover:border-aqua/50 hover:text-aqua px-3 py-1.5 text-xs font-medium text-white transition disabled:opacity-50 shrink-0"
+                  >
+                    {busy === m.id ? "Activating..." : "Switch to this"}
+                  </button>
+                )}
+              </div>
             </div>
-
-            <div className="mt-5 pt-3 border-t border-line/60 flex items-center justify-between">
-              <span className="text-[11px] text-dim font-mono truncate max-w-[150px]">
-                {m.id}
-              </span>
-              {m.is_active ? (
-                <span className="text-xs text-aqua font-medium flex items-center gap-1">
-                  <CheckCircle2 className="size-3.5" /> Active Provider
-                </span>
-              ) : !m.configured ? (
-                <button
-                  disabled
-                  title="Configure API key in backend/.env to activate"
-                  className="rounded-xl border border-line bg-panel-2 px-3 py-1.5 text-xs font-medium text-dim cursor-not-allowed opacity-50"
-                >
-                  Key Unconfigured
-                </button>
-              ) : (
-                <button
-                  onClick={() => handleSwitch(tab, m.id)}
-                  disabled={busy === m.id}
-                  className="rounded-xl border border-line bg-panel-2 hover:bg-aqua/15 hover:border-aqua/50 hover:text-aqua px-3 py-1.5 text-xs font-medium text-white transition disabled:opacity-50"
-                >
-                  {busy === m.id ? "Activating..." : "Switch to this"}
-                </button>
-              )}
-            </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );
