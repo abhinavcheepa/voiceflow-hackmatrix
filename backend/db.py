@@ -1884,18 +1884,6 @@ def delete_kb_doc(doc_id: int) -> None:
         conn.execute("DELETE FROM kb_docs WHERE id = ?", (doc_id,))
 
 
-def kb_chunks_for(agent_id: int | None) -> list[str]:
-    """Every chunk an agent may draw on: its own documents plus the global ones."""
-    with connect() as conn:
-        if agent_id is None:
-            rows = conn.execute("SELECT text FROM kb_chunks WHERE agent_id IS NULL").fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT text FROM kb_chunks WHERE agent_id = ? OR agent_id IS NULL", (agent_id,)
-            ).fetchall()
-    return [r["text"] for r in rows]
-
-
 def kb_chunks_with_embeddings(agent_id: int | None) -> list[tuple[str, bytes | None]]:
     """(text, embedding-bytes) for every chunk an agent may draw on. Embedding is
     NULL for chunks stored before semantic search — the caller falls back to BM25."""
@@ -2039,14 +2027,6 @@ def update_learned_status(learned_id: int, status: str) -> dict | None:
     if not r:
         return None
     return {"id": r["id"], "status": r["status"], "question": r["question"], "answer": r["answer"]}
-
-
-def increment_learned_use(learned_id: int) -> None:
-    with connect() as conn:
-        conn.execute(
-            "UPDATE learned_answers SET use_count = use_count + 1 WHERE id = ?",
-            (learned_id,),
-        )
 
 
 def delete_learned(learned_id: int) -> None:

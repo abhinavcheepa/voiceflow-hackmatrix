@@ -221,10 +221,6 @@ class WebCallGate:
         history[client_ip] = timestamps
         return True
 
-    async def check_ticket_rate_limit(self, client_ip: str) -> bool:
-        async with self._lock:
-            return self._check_rate_limit_locked(self._ip_history_ticket, client_ip, RATE_LIMIT_PER_IP)
-
     async def check_ws_rate_limit(self, client_ip: str) -> bool:
         async with self._lock:
             return self._check_rate_limit_locked(self._ip_history_ws, client_ip, WS_CONNECT_RATE_LIMIT_PER_IP)

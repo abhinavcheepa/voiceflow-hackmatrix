@@ -172,31 +172,3 @@ def learned_context_block(agent_id: int | None, query: str) -> str:
         "LEARNED FROM PAST CONVERSATIONS (use these if relevant — they are "
         "verified business answers):\n" + "\n\n".join(lines)
     )
-
-
-async def agentic_fallback(query: str, agent_id: int | None = None,
-                           agent_context: str = "") -> str | None:
-    """Multi-source answer chain — the "agentic AI" capability.
-
-    Tries KB, then learned answers, then generates a new answer from context.
-    Returns the answer text, or None if nothing useful could be produced.
-    """
-    import kb as kb_mod
-
-    # 1. KB search
-    kb_hits = kb_mod.search(agent_id, query)
-    if kb_hits:
-        return None  # KB has it, let the normal reply flow handle it
-
-    # 2. Learned answers (approved)
-    approved = db.approved_answers_for(agent_id)
-    query_words = set(re.findall(r"\w+", query.lower()))
-    for item in approved:
-        q_words = set(re.findall(r"\w+", item["question"].lower()))
-        overlap = len(query_words & q_words)
-        if overlap >= 2:  # At least 2 words match
-            return item["answer"]
-
-    # 3. Generative AI — let the LLM try with whatever context it has
-    # This is handled by the normal reply chain, so return None to let it proceed
-    return None
