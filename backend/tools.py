@@ -203,6 +203,20 @@ def _book_appointment(args: dict, ctx: dict) -> str:
         channel=ctx.get("channel", "call"),
     )
     when = f" for {booking['when']}" if booking.get("when") else ""
+    try:
+        import worker
+        worker.schedule(
+            "reminder",
+            {
+                "booking_id": booking["id"],
+                "phone": ctx.get("phone"),
+                "text": f"Booking #{booking['id']}: {item}{when}",
+                "url": "/app/bookings",
+            },
+            delay_seconds=3600,
+        )
+    except Exception as err:
+        log.debug("Could not schedule booking reminder: %s", err)
     return f"Booking #{booking['id']} saved: {item}{when}. Tell the customer it is noted and will be confirmed."
 
 

@@ -1350,10 +1350,6 @@ def auto_reply_block(phone: str, chat_id: str | None = None, is_group: bool = Fa
     return None if dec.allowed else dec.reason
 
 
-def should_auto_reply(phone: str) -> bool:
-    return bool(may_auto_reply(phone=phone))
-
-
 def log_decision(phone: str, path: str, decision: str, reason: str) -> dict:
     """Log an auto-reply decision to the database and structured logger."""
     masked = mask_phone(phone)
