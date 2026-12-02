@@ -73,6 +73,21 @@ PROVIDER_REGISTRY: Dict[str, Dict[str, Any]] = {
         "latency": "Depends on the selected engine and device", "cost": "Local compute",
         "description": "Transcribe web calls and WhatsApp voice notes with the studio's selected speech recognizer.",
     },
+    "sarvam": {
+        "id": "sarvam",
+        "type": "tts",
+        "provider": "sarvam",
+        "name": "Sarvam AI Bulbul v3",
+        "provider_display": "Sarvam AI",
+        "base_url": "https://api.sarvam.ai",
+        "key_env": "SARVAM_API_KEY",
+        "requires_nvidia": False,
+        "badge": "Fluent Hindi & Indic",
+        "latency": "measured per call",
+        "cost": "Free signup credits",
+        "description": "Natural Indian voices (Ritu, Priya, Shubh, etc.) across Hindi, Hinglish, Marathi, Tamil & Telugu.",
+        "eval_gate_required": False,
+    },
     "edge": {
         "id": "edge",
         "type": "tts",
@@ -162,20 +177,31 @@ def is_nvidia_enabled() -> bool:
     return os.getenv("NVIDIA_ENABLED", "0").strip().lower() in ("1", "true", "yes")
 
 
+def _lookup_key(env_name: str) -> str:
+    try:
+        import secrets_store
+        val = secrets_store.get(env_name)
+        if val:
+            return val
+    except Exception:
+        pass
+    return os.getenv(env_name, "").strip()
+
+
 def is_provider_configured(entry: Dict[str, Any]) -> bool:
     """Check if the provider entry has all mandatory credentials and feature flags."""
     if entry.get("requires_nvidia") and not is_nvidia_enabled():
         return False
     key_env = entry.get("key_env")
     if key_env:
-        val = os.getenv(key_env, "").strip()
+        val = _lookup_key(key_env)
         if not val:
             # Fallback check for CHAT_API_KEY when key_env is GROQ_API_KEY / NVIDIA_KEY
-            if key_env in ("GROQ_API_KEY", "NVIDIA_KEY_LLM_1") and os.getenv("CHAT_API_KEY", "").strip():
+            if key_env in ("GROQ_API_KEY", "NVIDIA_KEY_LLM_1") and _lookup_key("CHAT_API_KEY"):
                 return True
             if entry.get("requires_nvidia"):
                 for alt in ("NVIDIA_KEY_LLM_1", "NVIDIA_KEY_TTS", "NVIDIA_KEY_VISION", "NVIDIA_API_KEY", "NVIDIA_KEY_SPARE_1"):
-                    if os.getenv(alt, "").strip():
+                    if _lookup_key(alt):
                         return True
             return False
     return True

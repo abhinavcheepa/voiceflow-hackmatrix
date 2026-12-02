@@ -321,6 +321,24 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     revoked_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_auth_sessions_exp ON auth_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS secrets (
+    name       TEXT PRIMARY KEY,
+    value_enc  BLOB NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS provider_stats (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind       TEXT NOT NULL,
+    provider   TEXT NOT NULL,
+    language   TEXT NOT NULL DEFAULT '',
+    ok         INTEGER NOT NULL,
+    latency_ms INTEGER NOT NULL,
+    error      TEXT NOT NULL DEFAULT '',
+    ts         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_provider_stats_kind ON provider_stats(kind, provider, ts);
 """
 
 # Outcomes that count toward the success rate on the dashboard.
@@ -1350,10 +1368,6 @@ def auto_reply_block(phone: str, chat_id: str | None = None, is_group: bool = Fa
     return None if dec.allowed else dec.reason
 
 
-def should_auto_reply(phone: str) -> bool:
-    return bool(may_auto_reply(phone=phone))
-
-
 def log_decision(phone: str, path: str, decision: str, reason: str) -> dict:
     """Log an auto-reply decision to the database and structured logger."""
     masked = mask_phone(phone)
@@ -1884,18 +1898,6 @@ def delete_kb_doc(doc_id: int) -> None:
         conn.execute("DELETE FROM kb_docs WHERE id = ?", (doc_id,))
 
 
-def kb_chunks_for(agent_id: int | None) -> list[str]:
-    """Every chunk an agent may draw on: its own documents plus the global ones."""
-    with connect() as conn:
-        if agent_id is None:
-            rows = conn.execute("SELECT text FROM kb_chunks WHERE agent_id IS NULL").fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT text FROM kb_chunks WHERE agent_id = ? OR agent_id IS NULL", (agent_id,)
-            ).fetchall()
-    return [r["text"] for r in rows]
-
-
 def kb_chunks_with_embeddings(agent_id: int | None) -> list[tuple[str, bytes | None]]:
     """(text, embedding-bytes) for every chunk an agent may draw on. Embedding is
     NULL for chunks stored before semantic search — the caller falls back to BM25."""
@@ -2041,17 +2043,73 @@ def update_learned_status(learned_id: int, status: str) -> dict | None:
     return {"id": r["id"], "status": r["status"], "question": r["question"], "answer": r["answer"]}
 
 
-def increment_learned_use(learned_id: int) -> None:
-    with connect() as conn:
-        conn.execute(
-            "UPDATE learned_answers SET use_count = use_count + 1 WHERE id = ?",
-            (learned_id,),
-        )
-
-
 def delete_learned(learned_id: int) -> None:
     with connect() as conn:
         conn.execute("DELETE FROM learned_answers WHERE id = ?", (learned_id,))
+
+
+def secret_get(name: str) -> bytes | None:
+    with connect() as conn:
+        row = conn.execute("SELECT value_enc FROM secrets WHERE name = ?", (name,)).fetchone()
+    return bytes(row["value_enc"]) if row else None
+
+
+def secret_set(name: str, value_enc: bytes) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    with connect() as conn:
+        conn.execute(
+            """INSERT INTO secrets (name, value_enc, updated_at)
+               VALUES (?, ?, ?)
+               ON CONFLICT(name) DO UPDATE SET value_enc = excluded.value_enc, updated_at = excluded.updated_at""",
+            (name, sqlite3.Binary(value_enc), now),
+        )
+
+
+def secret_delete(name: str) -> None:
+    with connect() as conn:
+        conn.execute("DELETE FROM secrets WHERE name = ?", (name,))
+
+
+def record_provider_call(kind: str, provider: str, ok: bool, latency_ms: int, language: str = "", error: str = "") -> None:
+    """Record latency and outcome for a TTS/STT/LLM provider call (retains last 7 days)."""
+    now = datetime.now(timezone.utc)
+    ts = now.isoformat()
+    cutoff = (now - __import__("datetime").timedelta(days=7)).isoformat()
+    with connect() as conn:
+        conn.execute(
+            """INSERT INTO provider_stats (kind, provider, language, ok, latency_ms, error, ts)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (kind, provider, (language or "")[:16], 1 if ok else 0, max(0, int(latency_ms)), (error or "")[:200], ts),
+        )
+        conn.execute("DELETE FROM provider_stats WHERE ts < ?", (cutoff,))
+
+
+def provider_stats_summary(kind: str) -> dict[str, dict]:
+    """Return per-provider 7-day median/p95 latency and success rate for `kind`."""
+    from datetime import timedelta
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT provider, ok, latency_ms FROM provider_stats WHERE kind = ? AND ts >= ?",
+            (kind, cutoff),
+        ).fetchall()
+    grouped: dict[str, list[tuple[int, int]]] = {}
+    for r in rows:
+        grouped.setdefault(r["provider"], []).append((int(r["ok"]), int(r["latency_ms"])))
+    out: dict[str, dict] = {}
+    for prov, vals in grouped.items():
+        n = len(vals)
+        lats = sorted(v[1] for v in vals)
+        ok_cnt = sum(v[0] for v in vals)
+        p50 = lats[n // 2]
+        p95 = lats[min(n - 1, int(0.95 * (n - 1)))]
+        out[prov] = {
+            "medianMs": p50,
+            "p95Ms": p95,
+            "successRate": round(ok_cnt / n, 3) if n else None,
+            "n": n,
+        }
+    return out
 
 
 # --- stock ---------------------------------------------------------------

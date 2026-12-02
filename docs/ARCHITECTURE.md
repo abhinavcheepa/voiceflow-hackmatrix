@@ -33,8 +33,8 @@ flowchart LR
         STORE["db.py"]
     end
 
-    G["Groq"]
-    CA["Cartesia"]
+    G["Groq<br/>Whisper + LLM"]
+    CA["Sarvam / Edge / Cartesia<br/>+ OmniVoice"]
     DB[("SQLite")]
 
     BR <--> RT
@@ -60,8 +60,10 @@ or `db.py` changing at all.
 backend/
 ├── main.py            every HTTP route and the two webhooks
 ├── db.py              SQLite: schema, queries, migrations
-├── brain.py           Groq — transcription, replies, language detection
-├── voice.py           Cartesia — voice library, speech, cloning
+├── brain.py           LLM + STT (Groq Whisper, faster-whisper, NVIDIA NIM, Ollama)
+├── voice.py           TTS router (Sarvam Bulbul v3, Edge, Cartesia, Magpie, Studio, Clones)
+├── omnivoice_preview.py Consented zero-shot OmniVoice cloning (dev-only)
+├── cloning.py         Local OpenVoice v2 tone conversion
 ├── whatsapp.py        WhatsApp logic, provider-agnostic
 ├── whatsapp_web.py    client for the local wa-bridge
 ├── webcall.py         one browser call session
@@ -73,7 +75,7 @@ backend/
 | File | Owns | Swap it if… |
 | ---- | ---- | ----------- |
 | `brain.py` | api.groq.com | moving to OpenAI, Together, a local model |
-| `voice.py` | api.elevenlabs / cartesia | moving to ElevenLabs, PlayHT, Sarvam |
+| `voice.py` | Sarvam / Edge / Cartesia / Magpie | add or switch any TTS provider |
 | `whatsapp_web.py` | the local bridge | moving to Twilio or 360dialog |
 | `vapi.py` | api.vapi.ai | moving to Bland, Retell |
 | `asterisk_ari.py` | your Asterisk | moving to FreeSWITCH |
@@ -465,21 +467,11 @@ it completely.
 
 ---
 
-## 10. Known limits
+## 10. Security, WebCall Gate & Known Limits
 
-- **Phone-call audio isn't wired.** Answer and log only.
-- **No auth on `/api/*`.** There is no login — the dashboard is open to anyone
-  who can reach it, which is fine on a laptop and not fine on a public host.
-  The webhooks keep their own shared secrets and are unaffected.
-- **Background tasks are in-process**, but a lost reply is now recovered. An
-  incoming message is stored with `needs_reply`; the flag clears only once the
-  reply is actually sent. Startup and a two-minute sweep pick up anything left
-  set, so a deploy, a crash or a provider timeout no longer means the customer
-  never hears back. Capped at 20 minutes — answering yesterday's message is
-  worse than not answering it.
-- **SQLite.** One writer. Only `db.py` changes to move to Postgres.
-- **`detect_language` is a heuristic** — Unicode blocks plus a word list. It
-  labels the dashboard only; the reply language comes from the prompt.
-- **WhatsApp chat import is broken** by whatsapp-web.js drift. Live messages
-  work; `getChats()` does not.
-- **Voice cloning needs a paid Cartesia plan.**
+- **Dashboard Authentication (`backend/auth.py`)**: Every `/api/*` route is guarded by `TokenAuthMiddleware` (`API_TOKEN` Bearer, Argon2id passphrase -> HMAC-signed `HttpOnly` `vf_session` cookie, and `X-CSRF-Token` `vf_csrf` validation).
+- **WebCall Security Gate (`backend/webcall_gate.py`)**: Single-use 30s WebSocket tickets (`vf-ticket.<token>` subprotocol only, never URL query params), independent ticket & WS rate limits, concurrency caps (10 active), 5-min duration cap, global/per-IP daily minute budgets, and strict customer vs owner (`My Assistant`) tool isolation.
+- **Phone-call audio isn't wired.** Asterisk answers and logs; Vapi handles hosted calls.
+- **Background tasks are single-worker (`--workers 1`)**: SSE broadcaster and background worker (`worker.py`) run in-process alongside SQLite WAL mode.
+- **WhatsApp chat import is broken** by whatsapp-web.js drift. Live messages work.
+- **Consented Voice Cloning**: Free local OpenVoice v2 (`cloning.py`) and consented dev-only OmniVoice (`omnivoice_preview.py`, Kaggle T4 GPU or Local CPU) run without any paid Cartesia cloning plan.

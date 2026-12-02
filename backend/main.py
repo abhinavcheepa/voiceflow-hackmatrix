@@ -15,18 +15,19 @@ from dotenv import load_dotenv
 _base_dir = Path(__file__).resolve().parent
 _root_dir = _base_dir.parent
 
-if (_base_dir / ".env").is_file():
-    load_dotenv(_base_dir / ".env")
-if (_root_dir / ".env").is_file():
-    load_dotenv(_root_dir / ".env")
-load_dotenv()
-
-# If GROQ_API_KEY / CHAT_API_KEY was shadowed or empty, re-try loading with override
-if not os.getenv("GROQ_API_KEY") and not os.getenv("CHAT_API_KEY"):
+if os.getenv("VF_TEST_MODE") != "1":
     if (_base_dir / ".env").is_file():
-        load_dotenv(_base_dir / ".env", override=True)
+        load_dotenv(_base_dir / ".env")
     if (_root_dir / ".env").is_file():
-        load_dotenv(_root_dir / ".env", override=True)
+        load_dotenv(_root_dir / ".env")
+    load_dotenv()
+
+    # If GROQ_API_KEY / CHAT_API_KEY was shadowed or empty, re-try loading with override
+    if not os.getenv("GROQ_API_KEY") and not os.getenv("CHAT_API_KEY"):
+        if (_base_dir / ".env").is_file():
+            load_dotenv(_base_dir / ".env", override=True)
+        if (_root_dir / ".env").is_file():
+            load_dotenv(_root_dir / ".env", override=True)
 
 # A key that exists in .env but is left blank returns "", and os.getenv's
 # default never fires — so `CHAT_BASE_URL=` silently became an empty URL rather
@@ -429,6 +430,7 @@ def health() -> dict:
             "llm": brain.llm_status(),
             "whatsapp": {"provider": whatsapp.PROVIDER, "configured": whatsapp.configured()},
         }
+    import cloning as _cloning
     return {
         "ok": True,
         "vapi": vapi.configured(),
@@ -444,6 +446,7 @@ def health() -> dict:
         # a live call actually runs into, and it is invisible otherwise.
         "budget": brain.budget,
         "worker": worker.state(),
+        "clone": _cloning.last_result,
         "push": push.configured(),
         "sseClients": events.client_count(),
         "pendingJobs": db.get_pending_jobs_count(),
@@ -468,14 +471,30 @@ def _effective_tts_provider() -> str:
 
 @app.get("/api/models/hub")
 def get_models_hub() -> dict:
+    import secrets_store
     active_llm = brain.CHAT_MODEL
     active_tts = _effective_tts_provider()
     active_stt = brain.stt_backend()
+    stats_by_kind = {}
+    for k in ("llm", "tts", "stt"):
+        try:
+            stats_by_kind[k] = db.provider_stats_summary(k)
+        except Exception:
+            stats_by_kind[k] = {}
 
     providers_by_cat = {"llm": [], "tts": [], "stt": []}
     for model_id, entry in PROVIDER_REGISTRY.items():
         cat = entry["type"]
         is_conf = is_provider_configured(entry)
+        key_env = entry.get("key_env")
+        try:
+            key_status = (
+                secrets_store.status(key_env)
+                if key_env
+                else {"configured": True, "last4": None, "source": "local"}
+            )
+        except Exception:
+            key_status = {"configured": is_conf, "last4": None, "source": "env" if is_conf else None}
 
         if cat == "llm":
             active = (active_llm == model_id) and is_conf
@@ -500,6 +519,9 @@ def get_models_hub() -> dict:
             "description": entry["description"],
             "configured": is_conf,
             "is_active": active,
+            "keyEnv": key_env,
+            "keyStatus": key_status,
+            "stats": stats_by_kind.get(cat, {}).get(model_id),
         }
         if "model_name" in entry:
             card["model_name"] = entry["model_name"]
@@ -585,6 +607,152 @@ def switch_model(request: Request, payload: dict = Body(...)) -> dict:
 
     active_hub = get_models_hub()["active"]
     return {"ok": True, "active": active_hub}
+
+
+_KEY_WRITE_TIMESTAMPS: dict[str, list[float]] = {}
+
+
+def _enforce_key_write_rate(request: Request) -> None:
+    ip = webcall_gate.get_real_client_ip(request)
+    now = time.time()
+    recent = [t for t in _KEY_WRITE_TIMESTAMPS.get(ip, []) if t >= now - 60.0]
+    if len(recent) >= 10:
+        raise HTTPException(429, "Too many key update requests. Please wait a minute.")
+    recent.append(now)
+    _KEY_WRITE_TIMESTAMPS[ip] = recent
+
+
+def _require_key_management_allowed(request: Request) -> None:
+    if not auth._configured_api_token():
+        raise HTTPException(403, "Set API_TOKEN first before managing provider keys from UI")
+    auth.require_strict_principal(request)
+
+
+@app.put("/api/models/{model_id:path}/key")
+def set_model_key(model_id: str, request: Request, payload: dict = Body(...)) -> dict:
+    import secrets_store
+    _require_key_management_allowed(request)
+    _enforce_key_write_rate(request)
+    entry = PROVIDER_REGISTRY.get(model_id)
+    if not entry:
+        raise HTTPException(404, f"Unknown provider: {model_id}")
+    key_env = entry.get("key_env")
+    if not key_env:
+        raise HTTPException(400, f"Provider '{model_id}' does not require an API key")
+    value = (payload.get("value") or "").strip()
+    if not value:
+        raise HTTPException(400, "Key value must not be empty (use DELETE to remove)")
+    try:
+        secrets_store.set(key_env, value)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True, "keyEnv": key_env, "keyStatus": secrets_store.status(key_env)}
+
+
+@app.delete("/api/models/{model_id:path}/key")
+def delete_model_key(model_id: str, request: Request) -> dict:
+    import secrets_store
+    _require_key_management_allowed(request)
+    entry = PROVIDER_REGISTRY.get(model_id)
+    if not entry:
+        raise HTTPException(404, f"Unknown provider: {model_id}")
+    key_env = entry.get("key_env")
+    if not key_env:
+        raise HTTPException(400, f"Provider '{model_id}' does not use an API key")
+    secrets_store.delete(key_env)
+    return {"ok": True, "keyEnv": key_env, "keyStatus": secrets_store.status(key_env)}
+
+
+@app.post("/api/models/{model_id:path}/test")
+async def test_model_provider(model_id: str, request: Request) -> dict:
+    _require_key_management_allowed(request)
+    entry = PROVIDER_REGISTRY.get(model_id)
+    if not entry:
+        raise HTTPException(404, f"Unknown provider: {model_id}")
+    cat = entry["type"]
+    t0 = time.perf_counter()
+    try:
+        if cat == "tts":
+            if model_id == "sarvam":
+                audio = await voice._sarvam_speak("ok", "ritu", "hi")
+            elif model_id == "edge":
+                audio = await voice._edge_speak("ok", "hi-IN-SwaraNeural", "hi")
+            elif model_id == "cartesia":
+                audio = await voice._cartesia_speak("ok", voice.voice_id() or "default", "hi")
+            elif model_id == "magpie":
+                audio = await voice._magpie_speak("ok", "", "hi-IN")
+            elif model_id == studio.TTS:
+                models = await studio.models()
+                audio = b"ok" if models is not None else b""
+            else:
+                raise RuntimeError(f"Unsupported TTS test target: {model_id}")
+            if not audio:
+                raise RuntimeError("Empty audio response")
+        elif cat == "stt":
+            if model_id == "groq":
+                headers = brain._stt_headers()
+                if not headers.get("Authorization"):
+                    raise RuntimeError("GROQ_API_KEY missing")
+                import outbound_http
+                outbound_http.check_outbound_url_policy(f"{brain.GROQ_URL}/models", purpose="stt")
+                async with httpx.AsyncClient(timeout=6.0) as client:
+                    r = await client.get(f"{brain.GROQ_URL}/models", headers=headers)
+                    if r.status_code != 200:
+                        raise RuntimeError(f"HTTP {r.status_code}")
+            elif model_id == "local":
+                if not brain._local_stt_available():
+                    raise RuntimeError("faster-whisper not installed")
+            elif model_id == studio.ASR:
+                await studio.models()
+        elif cat == "llm":
+            key = brain._secret(entry.get("key_env") or "CHAT_API_KEY") or brain._secret("GROQ_API_KEY")
+            if not key and entry.get("key_env"):
+                raise RuntimeError(f"Missing {entry['key_env']}")
+            import outbound_http
+            outbound_http.check_outbound_url_policy(f"{entry['base_url']}/models", purpose="llm")
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                r = await client.get(f"{entry['base_url']}/models", headers={"Authorization": f"Bearer {key}"} if key else {})
+                if r.status_code != 200:
+                    raise RuntimeError(f"HTTP {r.status_code}")
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        db.record_provider_call(cat, model_id, True, latency_ms)
+        return {"ok": True, "latencyMs": latency_ms, "error": None}
+    except Exception as e:
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        safe_err = webcall.mask_error(e)[:180]
+        try:
+            db.record_provider_call(cat, model_id, False, latency_ms, error=safe_err)
+        except Exception:
+            pass
+        return {"ok": False, "latencyMs": latency_ms, "error": safe_err}
+
+
+@app.post("/api/models/benchmark")
+async def run_models_benchmark(request: Request) -> dict:
+    """Measure latency across configured TTS providers and save summary."""
+    _require_key_management_allowed(request)
+    import json as _json
+    results = []
+    for mid, entry in PROVIDER_REGISTRY.items():
+        if entry["type"] != "tts" or not is_provider_configured(entry) or mid == studio.TTS:
+            continue
+        res = await test_model_provider(mid, request)
+        results.append({"id": mid, "name": entry["name"], **res})
+    summary = {"ts": datetime.now(timezone.utc).isoformat() if "datetime" in globals() else time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "results": results}
+    db.set_setting("benchmark:latest", _json.dumps(summary))
+    return summary
+
+
+@app.get("/api/models/benchmark/latest")
+def get_latest_benchmark() -> dict:
+    import json as _json
+    raw = db.get_setting("benchmark:latest")
+    if not raw:
+        return {"ts": None, "results": []}
+    try:
+        return _json.loads(raw)
+    except Exception:
+        return {"ts": None, "results": []}
 
 @app.post("/api/events/ticket")
 def sse_ticket() -> dict:
