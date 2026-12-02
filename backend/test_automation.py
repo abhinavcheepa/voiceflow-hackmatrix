@@ -22,7 +22,7 @@ def setup_test_db(tmp_path, monkeypatch):
             pass
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_emit_event_and_idempotency():
     payload = {"caller_phone": "+919999999999", "duration": 45}
     key = "idem_test_01"
@@ -43,7 +43,7 @@ async def test_emit_event_and_idempotency():
         assert row[2] == key
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_rule_matching_and_dlq_routing():
     # Insert a rule: trigger on 'telephony.call.ended' when intent == 'enquiry'
     with automation.connect() as conn:
