@@ -296,6 +296,7 @@ def profile() -> dict:
         "canClone": bool(API_KEY) if PROVIDER == "cartesia" else _clone_missing() is None,
         # Why local cloning can't run yet (what to install), or None.
         "cloneMissing": None if PROVIDER == "cartesia" else _clone_missing(),
+        "cloneLastError": _clone_last_error(),
         "gender": gender(vid) if vid else None,
         **tuning(),
     }
@@ -758,6 +759,13 @@ def _clone_missing() -> str | None:
     return cloning.missing()
 
 
+def _clone_last_error() -> str | None:
+    import cloning
+
+    res = getattr(cloning, "last_result", None) or {}
+    return res.get("error") if res.get("ok") is False else None
+
+
 async def _clone_speak(text: str, vid: str, locale: str, prosody: dict | None = None) -> bytes:
     """Edge says the words in the caller's language, the converter re-voices
     them as the owner. The base voice matches the owner's gender — converting
@@ -768,21 +776,31 @@ async def _clone_speak(text: str, vid: str, locale: str, prosody: dict | None = 
     base_voice = by_language.get(locale) or by_language[DEFAULT_LANGUAGE]
     base = await _edge_speak(text, base_voice, locale, prosody=prosody)
     if cloning.missing():
+        reason = cloning.missing()
+        if hasattr(cloning, "_record_result"):
+            cloning._record_result(False, f"cloning missing: {reason}")
         log.warning(
             "Voice cloning unavailable (%s); reply synthesized using default base voice: %s (locale: %s)",
-            cloning.missing(), base_voice, locale,
+            reason, base_voice, locale,
         )
         return base
+    clone_timeout = float(os.getenv("CLONE_TIMEOUT_SECONDS", "30.0"))
     try:
-        clone_timeout = float(os.getenv("CLONE_TIMEOUT_SECONDS", "30.0"))
         res = await asyncio.wait_for(
             asyncio.to_thread(cloning.convert, base, vid[len(CLONE_PREFIX):], 0.20, text, True),
             timeout=clone_timeout,
         )
         log.info("Reply synthesized using cloned voice: %s (base: %s, locale: %s)", vid, base_voice, locale)
         return res
+    except asyncio.TimeoutError:
+        if hasattr(cloning, "_record_result"):
+            cloning._record_result(False, f"timeout after {clone_timeout:g}s")
+        log.warning("Clone conversion timed out after %ss; falling back to base voice: %s", clone_timeout, base_voice)
+        return base
     except Exception as e:  # noqa: BLE001 - a stock voice beats a silent turn
-        log.warning("Clone conversion failed or timed out (%s); reply synthesized using fallback base voice: %s: %s", type(e).__name__, base_voice, e)
+        if hasattr(cloning, "_record_result"):
+            cloning._record_result(False, f"{type(e).__name__}: {e}"[:200])
+        log.warning("Clone conversion failed (%s); reply synthesized using fallback base voice: %s: %s", type(e).__name__, base_voice, e)
         return base
 
 

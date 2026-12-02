@@ -98,3 +98,28 @@ def test_clone_ids_cannot_escape_the_voices_folder():
         pass
     else:
         raise AssertionError("path traversal must be rejected")
+
+
+def test_convert_missing_converter_records_last_result(monkeypatch):
+    """S4: Silent fallback when ToneColorConverter is unavailable must record failure in last_result."""
+    monkeypatch.setattr(cloning, "_CONVERTER", None)
+    monkeypatch.setattr(cloning, "_init_models", lambda: None)
+    out = cloning.convert(b"BASE_AUDIO", "test_id")
+    assert out == b"BASE_AUDIO"
+    assert cloning.last_result["ok"] is False
+    assert cloning.last_result["error"] == "ToneColorConverter unavailable"
+
+
+def test_enroll_processes_all_clips(monkeypatch, tmp_path):
+    """S5: enrolling 3 clips forwards all 3 normalized clip files to enroll_samples."""
+    captured = []
+    monkeypatch.setattr(cloning, "_normalize_audio_to_wav", lambda b: b"RIFF" + b)
+
+    def fake_enroll_samples(paths, cid):
+        captured.extend(paths)
+        return {"id": cid, "path": str(tmp_path / f"{cid}.pt"), "size_bytes": 12}
+
+    monkeypatch.setattr(cloning, "enroll_samples", fake_enroll_samples)
+    cid = cloning.enroll([b"clip1", b"clip2", b"clip3"])
+    assert len(cid) == 16
+    assert len(captured) == 3
