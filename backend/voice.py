@@ -229,7 +229,19 @@ SARVAM_LOCALES = {
 
 
 def _sarvam_key() -> str:
-    return (os.getenv("SARVAM_API_KEY") or "").strip()
+    try:
+        import secrets_store
+        return secrets_store.get("SARVAM_API_KEY")
+    except Exception:
+        return (os.getenv("SARVAM_API_KEY") or "").strip()
+
+
+def _cartesia_key() -> str:
+    try:
+        import secrets_store
+        return API_KEY or secrets_store.get("CARTESIA_API_KEY")
+    except Exception:
+        return API_KEY or (os.getenv("CARTESIA_API_KEY") or "").strip()
 
 
 def tts_status() -> dict:
@@ -247,7 +259,7 @@ def tts_status() -> dict:
         vid = voice_id()
         return {"provider": "edge", "status": "ok", "voice": vid, "detail": f"Edge TTS (voice: {vid})"}
     if provider == "cartesia":
-        if not API_KEY:
+        if not _cartesia_key():
             return {"provider": "cartesia", "status": "fail", "reason": "CARTESIA_API_KEY missing"}
         return {"provider": "cartesia", "status": "ok", "voice": voice_id(), "detail": f"Cartesia TTS (voice: {voice_id()})"}
     return {"provider": provider, "status": "unknown", "detail": f"Provider {provider}"}
@@ -260,7 +272,7 @@ def configured() -> bool:
         return True
     if p == SARVAM_MODEL:
         return bool(_sarvam_key())
-    return bool(API_KEY)
+    return bool(_cartesia_key())
 
 
 def voice_id() -> str:
@@ -352,9 +364,10 @@ def select(voice_id: str, name: str) -> None:
 
 
 def _headers() -> dict:
-    if not API_KEY:
+    key = _cartesia_key()
+    if not key:
         raise RuntimeError("CARTESIA_API_KEY is not set — add it to backend/.env")
-    return {"Authorization": f"Bearer {API_KEY}", "Cartesia-Version": API_VERSION}
+    return {"Authorization": f"Bearer {key}", "Cartesia-Version": API_VERSION}
 
 
 # ── voice library ───────────────────────────────────────────────────────
