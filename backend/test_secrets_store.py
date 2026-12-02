@@ -65,3 +65,4 @@ def test_short_secret_hides_last4():
     secrets_store.set("CARTESIA_API_KEY", "short1")
     st = secrets_store.status("CARTESIA_API_KEY")
     assert st == {"configured": True, "last4": None, "source": "ui"}
+
