@@ -23,7 +23,7 @@ log = logging.getLogger("voiceflow.brain")
 
 GROQ_URL = "https://api.groq.com/openai/v1"
 GROQ_KEY = os.getenv("GROQ_API_KEY", "")
-if not GROQ_KEY and not os.getenv("CHAT_API_KEY"):
+if os.getenv("VF_TEST_MODE") != "1" and not GROQ_KEY and not os.getenv("CHAT_API_KEY"):
     from pathlib import Path
     from dotenv import load_dotenv
     _b = Path(__file__).resolve().parent

@@ -15,3 +15,4 @@ fastembed==0.8.0   # multilingual semantic KB search (ONNX runtime, no torch)
 imageio-ffmpeg>=0.6   # bundled ffmpeg: stitches call recordings, decodes audio
 pywebpush>=2.0.0      # Web Push notifications (VAPID)
 argon2-cffi>=23.1.0   # Argon2id password/passphrase hashing (F153)
+cryptography>=42.0.0  # Fernet encryption for UI-stored provider keys (K1)

@@ -6,6 +6,7 @@ dist
 
 # backend
 .env
+backend/.secrets_key
 venv/
 __pycache__/
 *.db
