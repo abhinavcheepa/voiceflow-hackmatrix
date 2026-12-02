@@ -77,3 +77,4 @@ def test_provider_live_test_endpoint_masks_errors(client, monkeypatch):
     data = r.json()
     assert data["ok"] is False
     assert "sk-abcde12345678" not in (data["error"] or "")
+

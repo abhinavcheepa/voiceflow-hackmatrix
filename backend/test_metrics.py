@@ -13,3 +13,4 @@ def test_cer_matches_character_distance():
     assert metrics.cer("ritu", "ritu") == 0.0
     assert metrics.cer("abcd", "abce") == 0.25
     assert metrics.cer("", "x") == 1.0
+

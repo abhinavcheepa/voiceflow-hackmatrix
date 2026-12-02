@@ -43,3 +43,4 @@ def cer(reference: str, hypothesis: str) -> float:
     if not ref_chars:
         return 0.0 if not hyp_chars else 1.0
     return round(_levenshtein(ref_chars, hyp_chars) / len(ref_chars), 4)
+
