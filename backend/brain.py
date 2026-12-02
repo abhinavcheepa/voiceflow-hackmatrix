@@ -75,15 +75,31 @@ FALLBACK_API_KEY = os.getenv("FALLBACK_API_KEY", "")
 FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "")
 
 
+def _secret(name: str, fallback: str = "") -> str:
+    try:
+        import secrets_store
+        st = secrets_store.status(name)
+        if st.get("source") == "ui":
+            return secrets_store.get(name)
+    except Exception:
+        pass
+    if fallback:
+        return fallback
+    env_v = os.getenv(name, "").strip()
+    if env_v:
+        return env_v
+    return ""
+
+
 def chat_providers() -> list[dict]:
     """Ordered chat endpoints to try. Each is tried in turn until one answers,
     so a provider outage degrades to the next instead of dropping the reply."""
-    chat_key = CHAT_API_KEY or os.getenv("CHAT_API_KEY", "")
+    chat_key = _secret("CHAT_API_KEY", CHAT_API_KEY) or _secret("GROQ_API_KEY", GROQ_KEY)
     primary_base = (CHAT_BASE_URL or os.getenv("CHAT_BASE_URL", "")).rstrip("/")
     primary_model = CHAT_MODEL or os.getenv("CHAT_MODEL", "")
     providers = [{"base": primary_base, "key": chat_key, "model": primary_model}]
 
-    groq_k = GROQ_KEY or os.getenv("GROQ_API_KEY")
+    groq_k = _secret("GROQ_API_KEY", GROQ_KEY)
     fb_chat_model = CHAT_FALLBACK_MODEL or os.getenv("CHAT_FALLBACK_MODEL")
 
     # If primary is NVIDIA, add Groq primary as failover backup
@@ -156,19 +172,21 @@ DEFAULT_STYLE = (
 
 
 def configured() -> bool:
-    return bool(CHAT_API_KEY)
+    return bool(_secret("CHAT_API_KEY", CHAT_API_KEY) or _secret("GROQ_API_KEY", GROQ_KEY))
 
 
 def _chat_headers() -> dict:
-    if not CHAT_API_KEY:
+    key = _secret("CHAT_API_KEY", CHAT_API_KEY) or _secret("GROQ_API_KEY", GROQ_KEY)
+    if not key:
         raise RuntimeError("No chat key set — add GROQ_API_KEY (or CHAT_API_KEY) to backend/.env")
-    return {"Authorization": f"Bearer {CHAT_API_KEY}"}
+    return {"Authorization": f"Bearer {key}"}
 
 
 def _stt_headers() -> dict:
-    if not GROQ_KEY:
+    key = _secret("GROQ_API_KEY", GROQ_KEY)
+    if not key:
         raise RuntimeError("GROQ_API_KEY is not set — needed to transcribe voice notes")
-    return {"Authorization": f"Bearer {GROQ_KEY}"}
+    return {"Authorization": f"Bearer {key}"}
 
 
 ANALYSIS_SYSTEM = """You review a finished customer call and return ONLY JSON.
@@ -452,7 +470,7 @@ def stt_backend() -> str:
     """Which transcription backend will actually run."""
     if STT_PROVIDER in ("groq", "local", studio.ASR):
         return STT_PROVIDER
-    return "groq" if GROQ_KEY else "local"
+    return "groq" if _secret("GROQ_API_KEY", GROQ_KEY) else "local"
 
 
 # Groq's free tier caps requests and tokens per minute. A burst of WhatsApp
