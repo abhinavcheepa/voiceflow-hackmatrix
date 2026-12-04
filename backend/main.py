@@ -1584,11 +1584,21 @@ def booking_delete(booking_id: int, tenant_id: str = Depends(auth.require_princi
 
 @app.post("/api/voice/preview")
 async def voice_preview(
-    text: str = Body(...), voice_id: str = Body(None), language: str = Body(None)
+    text: str = Body(...),
+    voice_id: str = Body(None),
+    language: str = Body(None),
+    provider: str = Body(None),
 ) -> Response:
-    """Speak `text`. Pass `voice_id` to audition a voice without selecting it."""
+    """Speak `text`. Pass `voice_id` or `provider` to audition without switching."""
+    chosen_provider = (provider or "").strip().lower() or None
+    if chosen_provider is not None:
+        entry = PROVIDER_REGISTRY.get(chosen_provider)
+        if not entry or entry.get("type") != "tts":
+            raise HTTPException(400, f"Unknown TTS provider: {provider!r}")
+        if not is_provider_configured(entry):
+            raise HTTPException(400, f"TTS provider {chosen_provider!r} is not configured")
     try:
-        audio = await voice.synthesize(text, language, as_voice=voice_id)
+        audio = await voice.synthesize(text, language, as_voice=voice_id, provider=chosen_provider)
     except RuntimeError as e:
         raise HTTPException(503, str(e))
     return Response(content=audio, media_type=voice.OUTPUT_MIME)

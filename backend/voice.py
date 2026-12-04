@@ -763,7 +763,14 @@ def _default_voice_for(provider: str, locale: str, vid: str = "") -> str:
     return "default"
 
 
-async def _speak_with(provider: str, text: str, vid: str, locale: str, prosody: dict | None = None) -> bytes:
+async def _speak_with(
+    provider: str,
+    text: str,
+    vid: str,
+    locale: str,
+    prosody: dict | None = None,
+    allow_fallback: bool = True,
+) -> bytes:
     if provider == studio.TTS:
         return await _timed_tts(studio.TTS, locale, studio.speak(text, vid, locale))
     if vid.startswith(CLONE_PREFIX):
@@ -784,7 +791,7 @@ async def _speak_with(provider: str, text: str, vid: str, locale: str, prosody: 
             return await _timed_tts(EDGE_MODEL, locale, _edge_speak(text, vid, locale, prosody=prosody))
         except Exception as edge_err:
             nv_enabled = os.getenv("NVIDIA_ENABLED", "0").lower() in ("1", "true", "yes")
-            if nv_enabled and os.getenv("NVIDIA_KEY_TTS"):
+            if allow_fallback and nv_enabled and os.getenv("NVIDIA_KEY_TTS"):
                 if not _allow_external_tts():
                     raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false).") from edge_err
                 log.warning("Edge TTS failed (%s), attempting Magpie TTS fallback", edge_err)
@@ -858,10 +865,12 @@ async def _omni_speak(
 async def synthesize(text: str, language: str | None = None,
                      as_voice: str | None = None,
                      prosody: dict | None = None,
-                     channel: str = "call") -> bytes:
+                     channel: str = "call",
+                     provider: str | None = None) -> bytes:
     """Speak `text`. Returns mp3 bytes.
 
     `as_voice` auditions a specific voice without changing the saved one.
+    `provider` auditions a single TTS provider once (no router, no fallback).
     """
     if not circuit_breaker.can_attempt():
         raise RuntimeError("TTS circuit breaker is OPEN (text-only mode active)")
@@ -875,34 +884,61 @@ async def synthesize(text: str, language: str | None = None,
         log.debug("synthesize: skipped empty/emoji-only text: %r", clean_raw)
         return b""
 
-    vid = as_voice or voice_id()
-    if not vid:
-        raise RuntimeError("No voice selected — pick one in Voice Studio first")
     locale = LANGUAGE_CODES.get(language or "", DEFAULT_LANGUAGE)
 
-    log.info("TTS SPEECH: text=%r vid=%s prosody=%s (emotion=%s)", text[:60], vid, effective_prosody, emotion)
-
-    provider = _current_provider()
-    if provider not in VALID_PROVIDERS:
-        raise RuntimeError(
-            f"VOICE_PROVIDER={provider!r} is not supported. Use one of: {sorted(p for p in VALID_PROVIDERS if p)}"
-        )
-    if not provider or provider in ("none", "disabled", "text-only"):
-        raise RuntimeError("TTS is disabled by configuration (VOICE_PROVIDER is unset or set to none/text-only). Operating in text-only mode.")
-
-    # OmniVoice, clone voices, and VoiceStudio skip the router (single path).
-    if provider != studio.TTS and vid.startswith(OMNI_PREFIX):
+    if provider is not None:
+        explicit_provider = provider.strip().lower()
+        if (
+            not explicit_provider
+            or explicit_provider in ("none", "disabled", "text-only")
+            or explicit_provider not in VALID_PROVIDERS
+        ):
+            raise RuntimeError(f"Unsupported TTS provider override: {provider!r}")
+        saved_vid = voice_id()
+        if as_voice:
+            explicit_vid = as_voice
+        elif explicit_provider == _current_provider() and saved_vid and not saved_vid.startswith((CLONE_PREFIX, OMNI_PREFIX)):
+            explicit_vid = saved_vid
+        else:
+            explicit_vid = _default_voice_for(explicit_provider, locale, saved_vid)
+        log.info("TTS AUDITION: provider=%s vid=%s locale=%s", explicit_provider, explicit_vid, locale)
         try:
-            audio = await _omni_speak(provider, text, vid, locale, effective_prosody, channel)
+            audio = await _speak_with(
+                explicit_provider, text, explicit_vid, locale, effective_prosody, allow_fallback=False
+            )
             circuit_breaker.record_success()
             return audio
         except Exception:
             circuit_breaker.record_failure()
             raise
 
-    if provider == studio.TTS or vid.startswith(CLONE_PREFIX):
+    vid = as_voice or voice_id()
+    if not vid:
+        raise RuntimeError("No voice selected — pick one in Voice Studio first")
+
+    log.info("TTS SPEECH: text=%r vid=%s prosody=%s (emotion=%s)", text[:60], vid, effective_prosody, emotion)
+
+    active_provider = _current_provider()
+    if active_provider not in VALID_PROVIDERS:
+        raise RuntimeError(
+            f"VOICE_PROVIDER={active_provider!r} is not supported. Use one of: {sorted(p for p in VALID_PROVIDERS if p)}"
+        )
+    if not active_provider or active_provider in ("none", "disabled", "text-only"):
+        raise RuntimeError("TTS is disabled by configuration (VOICE_PROVIDER is unset or set to none/text-only). Operating in text-only mode.")
+
+    # OmniVoice, clone voices, and VoiceStudio skip the router (single path).
+    if active_provider != studio.TTS and vid.startswith(OMNI_PREFIX):
         try:
-            audio = await _speak_with(provider, text, vid, locale, effective_prosody)
+            audio = await _omni_speak(active_provider, text, vid, locale, effective_prosody, channel)
+            circuit_breaker.record_success()
+            return audio
+        except Exception:
+            circuit_breaker.record_failure()
+            raise
+
+    if active_provider == studio.TTS or vid.startswith(CLONE_PREFIX):
+        try:
+            audio = await _speak_with(active_provider, text, vid, locale, effective_prosody)
             circuit_breaker.record_success()
             return audio
         except Exception:
@@ -913,7 +949,7 @@ async def synthesize(text: str, language: str | None = None,
     candidates, _ = provider_router.order("tts", locale)
     if not candidates:
         try:
-            audio = await _speak_with(provider, text, vid, locale, effective_prosody)
+            audio = await _speak_with(active_provider, text, vid, locale, effective_prosody)
             circuit_breaker.record_success()
             return audio
         except Exception:
@@ -928,7 +964,7 @@ async def synthesize(text: str, language: str | None = None,
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        use_vid = vid if cand == provider else _default_voice_for(cand, locale, vid)
+        use_vid = vid if cand == active_provider else _default_voice_for(cand, locale, vid)
         try:
             audio = await asyncio.wait_for(
                 _speak_with(cand, text, use_vid, locale, effective_prosody),
