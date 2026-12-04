@@ -335,10 +335,10 @@ async def startup() -> None:
         brain.CHAT_MODEL = persisted_llm
         if "nvidia" in persisted_llm or "deepseek" in persisted_llm or "nemotron" in persisted_llm:
             brain.CHAT_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
-            brain.CHAT_API_KEY = os.getenv("NVIDIA_KEY_LLM_1") or os.getenv("CHAT_API_KEY", "")
+            brain.CHAT_API_KEY = lookup_key("NVIDIA_KEY_LLM_1") or lookup_key("CHAT_API_KEY")
         elif "groq" in persisted_llm or "gpt-oss" in persisted_llm:
             brain.CHAT_BASE_URL = brain.GROQ_URL
-            brain.CHAT_API_KEY = brain.GROQ_KEY
+            brain.CHAT_API_KEY = lookup_key("GROQ_API_KEY")
 
     persisted_tts = db.get_setting("voice_provider")
     if persisted_tts:
@@ -460,13 +460,12 @@ from provider_registry import (
     is_nvidia_enabled,
     is_provider_configured,
     check_rag_eval_gate,
+    lookup_key,
 )
 
 
 def _effective_tts_provider() -> str:
-    prov = getattr(voice, "PROVIDER", "edge").lower()
-    entry = PROVIDER_REGISTRY.get(prov, {})
-    return prov if is_provider_configured(entry) else "edge"
+    return (getattr(voice, "PROVIDER", "") or "edge").strip().lower() or "edge"
 
 
 @app.get("/api/models/hub")
@@ -527,12 +526,25 @@ def get_models_hub() -> dict:
             card["model_name"] = entry["model_name"]
         providers_by_cat[cat].append(card)
 
+    tts_entry = PROVIDER_REGISTRY.get(active_tts, {})
+    tts_configured = is_provider_configured(tts_entry) if tts_entry else False
+    tts_misconfigured = not tts_configured
+    if tts_misconfigured:
+        key_env = tts_entry.get("key_env")
+        tts_misconfigured_reason = (
+            f"{active_tts} key missing ({key_env})" if key_env else f"{active_tts} key missing"
+        )
+    else:
+        tts_misconfigured_reason = None
+
     return {
         "active": {
             "llm": active_llm,
             "llm_name": PROVIDER_REGISTRY.get(active_llm, {}).get("name", active_llm),
             "tts": active_tts,
-            "tts_name": PROVIDER_REGISTRY.get(active_tts, {}).get("name", "Microsoft Edge Neural TTS"),
+            "tts_name": tts_entry.get("name", active_tts),
+            "ttsMisconfigured": tts_misconfigured,
+            "ttsMisconfiguredReason": tts_misconfigured_reason,
             "stt": active_stt,
             "stt_name": PROVIDER_REGISTRY.get(active_stt, {}).get("name", "Groq Whisper Large V3 Turbo"),
             "stt_model": PROVIDER_REGISTRY.get(active_stt, {}).get("model_name", "whisper-large-v3-turbo"),
@@ -573,7 +585,10 @@ def switch_model(request: Request, payload: dict = Body(...)) -> dict:
 
     # 4. Credential configuration check
     if not is_provider_configured(entry):
-        raise HTTPException(400, f"Cannot activate {model_id}: Required key ({entry.get('key_env')}) is not configured in backend/.env")
+        raise HTTPException(
+            400,
+            f"Cannot activate {model_id}: Required key ({entry.get('key_env')}) is not configured (set it in Model Engine or backend/.env)",
+        )
 
     # 5. Customer-facing RAG eval gate check for LLMs
     # TTS (Magpie) requires only NVIDIA_ENABLED=1; LLMs require BOTH NVIDIA_ENABLED=1 and eval pass (dev + held-out)
@@ -590,7 +605,7 @@ def switch_model(request: Request, payload: dict = Body(...)) -> dict:
         brain.CHAT_BASE_URL = entry["base_url"]
         key_env = entry.get("key_env")
         if key_env:
-            brain.CHAT_API_KEY = os.getenv(key_env) or brain.CHAT_API_KEY
+            brain.CHAT_API_KEY = lookup_key(key_env) or brain.CHAT_API_KEY
         db.set_setting("chat_model", model_id)
         db.set_setting("chat_provider", entry["provider"])
         log.info("Switched primary LLM to %s (provider: %s)", model_id, entry["provider"])
