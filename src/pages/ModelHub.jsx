@@ -1,6 +1,13 @@
-import { useState } from "react";
-import { Cpu, Zap, DollarSign, CheckCircle2, ShieldCheck, Sparkles, RefreshCw, AlertTriangle, KeyRound, Play, Gauge } from "lucide-react";
-import { useApi, post, put, del } from "../api.js";
+import { useEffect, useRef, useState } from "react";
+import { Cpu, Zap, DollarSign, CheckCircle2, ShieldCheck, Sparkles, RefreshCw, AlertTriangle, KeyRound, Play, Gauge, Volume2 } from "lucide-react";
+import { useApi, post, put, del, requestResponse } from "../api.js";
+
+const ROUTING_MODES = [
+  { id: "manual", label: "Manual" },
+  { id: "fastest", label: "Fastest" },
+  { id: "balanced", label: "Balanced" },
+  { id: "accurate", label: "Most accurate" },
+];
 
 const PRESETS = [
   { id: "free", label: "Free (₹0 Local)", tts: "edge", stt: "local", note: "Edge TTS + Faster-Whisper CPU" },
@@ -11,6 +18,7 @@ const PRESETS = [
 
 export default function ModelHub() {
   const { data: hub, reload, loading } = useApi("/api/models/hub", null, 0);
+  const { data: latestBench, reload: reloadBench } = useApi("/api/models/benchmark/latest", null, 0);
   const [tab, setTab] = useState("llm");
   const [busy, setBusy] = useState(null);
   const [notice, setNotice] = useState(null);
@@ -18,6 +26,53 @@ export default function ModelHub() {
   const [keyDrafts, setKeyDrafts] = useState({});
   const [testResults, setTestResults] = useState({});
   const [benchBusy, setBenchBusy] = useState(false);
+  const [samplePlayback, setSamplePlayback] = useState(null);
+  const sampleAudioRef = useRef(null);
+
+  useEffect(() => {
+    if (!samplePlayback?.blob) return;
+    const url = URL.createObjectURL(samplePlayback.blob);
+    if (sampleAudioRef.current) {
+      sampleAudioRef.current.src = url;
+      sampleAudioRef.current.play?.().catch(() => {});
+    }
+    return () => URL.revokeObjectURL(url);
+  }, [samplePlayback]);
+
+  async function handleRoutingMode(mode) {
+    setBusy(`routing:${mode}`);
+    setNotice(null);
+    try {
+      await put("/api/models/routing", { mode });
+      await reload();
+    } catch (e) {
+      setNotice({ type: "error", text: e.message || "Failed to update routing mode" });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handlePlaySample(providerId) {
+    setBusy(`play:${providerId}`);
+    setNotice(null);
+    try {
+      const resp = await requestResponse("/api/voice/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Namaste, VoiceFlow AI mein aapka swagat hai.",
+          language: "Hindi",
+          provider: providerId,
+        }),
+      });
+      const blob = await resp.blob();
+      setSamplePlayback({ providerId, blob });
+    } catch (e) {
+      setNotice({ type: "error", text: e.message || "Failed to play sample" });
+    } finally {
+      setBusy(null);
+    }
+  }
 
   async function handleSwitch(type, modelId) {
     setBusy(modelId);
@@ -93,12 +148,15 @@ export default function ModelHub() {
   }
 
   async function runBenchmark() {
+    if (!window.confirm("This sends real requests to paid providers and may use credits")) {
+      return;
+    }
     setBenchBusy(true);
     setNotice(null);
     try {
       const res = await post("/api/models/benchmark", {});
       setNotice({ type: "success", text: `Benchmark completed across ${res.results?.length || 0} configured TTS provider(s).` });
-      await reload();
+      await Promise.all([reload(), reloadBench()]);
     } catch (e) {
       setNotice({ type: "error", text: e.message || "Benchmark failed" });
     } finally {
@@ -174,6 +232,19 @@ export default function ModelHub() {
         </div>
       )}
 
+      {/* TTS Misconfigured Warning Banner */}
+      {hub?.active?.ttsMisconfigured && (
+        <div
+          role="alert"
+          className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs font-medium text-amber-200 flex items-center gap-2"
+        >
+          <AlertTriangle className="size-4 shrink-0 text-amber-400" />
+          <span>
+            Active TTS configuration warning: {hub.active.ttsMisconfiguredReason || "Missing API key for selected TTS provider."}
+          </span>
+        </div>
+      )}
+
       {/* Live Active Stack Overview */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <div className="rounded-xl border border-line bg-panel p-3.5">
@@ -227,6 +298,38 @@ export default function ModelHub() {
               {activeStt?.cost || "Free Tier"}
             </span>
           </div>
+        </div>
+      </div>
+
+      {/* Segmented Routing Mode Control */}
+      <div className="rounded-xl border border-line bg-panel p-3.5 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <p className="text-xs font-semibold text-white">Automatic Routing Mode</p>
+          <p className="text-[11px] text-dim mt-0.5">
+            {hub?.routing?.note === "no data yet"
+              ? "no data yet, using manual"
+              : (hub?.routing?.note || "manual")}
+          </p>
+        </div>
+        <div role="group" aria-label="Routing mode" className="inline-flex flex-wrap rounded-xl border border-line bg-panel-2 p-1 gap-1">
+          {ROUTING_MODES.map((rm) => {
+            const activeMode = (hub?.routing?.mode || "manual") === rm.id;
+            return (
+              <button
+                key={rm.id}
+                type="button"
+                disabled={busy === `routing:${rm.id}`}
+                onClick={() => handleRoutingMode(rm.id)}
+                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  activeMode
+                    ? "bg-aqua/20 text-aqua border border-aqua/40"
+                    : "text-dim hover:text-white"
+                }`}
+              >
+                {rm.label}
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -301,10 +404,22 @@ export default function ModelHub() {
                 </div>
 
                 <div className="mt-3 flex flex-wrap items-center gap-1.5">
-                  <span className="inline-flex items-center gap-1 rounded-md bg-panel-2 border border-line px-2 py-0.5 text-[10px] font-medium text-emerald-400">
-                    <Zap className="size-2.5" />
-                    {m.stats?.medianMs ? `p50: ${m.stats.medianMs}ms · p95: ${m.stats.p95Ms}ms` : m.latency}
-                  </span>
+                  {m.liveLatency ? (
+                    <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                      <Zap className="size-2.5" />
+                      {m.liveLatency}
+                    </span>
+                  ) : m.stats?.n ? (
+                    <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                      <Zap className="size-2.5" />
+                      p50: {m.stats.median_ms ?? m.stats.medianMs}ms · p95: {m.stats.p95_ms ?? m.stats.p95Ms}ms · {Math.round(((m.stats.success_rate ?? m.stats.successRate) || 0) * 100)}% ok · n={m.stats.n}
+                    </span>
+                  ) : null}
+                  {m.stats?.n > 0 && (
+                    <span className="inline-flex items-center gap-1 rounded-md bg-panel-2 border border-line px-2 py-0.5 text-[10px] font-medium text-dim">
+                      Success {Math.round(((m.stats.success_rate ?? m.stats.successRate) || 0) * 100)}% (n={m.stats.n})
+                    </span>
+                  )}
                   <span className="inline-flex items-center gap-1 rounded-md bg-panel-2 border border-line px-2 py-0.5 text-[10px] font-medium text-violet-soft">
                     <DollarSign className="size-2.5" />
                     {m.cost}
@@ -316,6 +431,11 @@ export default function ModelHub() {
                     </span>
                   )}
                 </div>
+                <p className="mt-1.5 text-[10px] text-dim/80">
+                  {String(m.latency || "").toLowerCase().includes("indicative")
+                    ? m.latency
+                    : `indicative: ${m.latency || "not measured"}`}
+                </p>
 
                 <p className="mt-3 text-xs leading-relaxed text-dim">
                   {m.description}
@@ -377,6 +497,16 @@ export default function ModelHub() {
                   >
                     <Play className="size-3" />
                   </button>
+                  {tab === "tts" && (
+                    <button
+                      onClick={() => handlePlaySample(m.id)}
+                      disabled={!m.configured || busy === `play:${m.id}`}
+                      className="rounded-lg border border-line bg-panel-2 px-2 py-1 text-[11px] font-medium text-aqua hover:border-aqua/40 transition disabled:opacity-40 inline-flex items-center gap-1"
+                    >
+                      <Volume2 className="size-3" />
+                      {busy === `play:${m.id}` ? "Playing..." : "Play sample"}
+                    </button>
+                  )}
                   {m.keyEnv && (
                     <button
                       onClick={() => setOpenSetup(isSetupOpen ? null : m.id)}
@@ -415,6 +545,35 @@ export default function ModelHub() {
           );
         })}
       </div>
+
+      {samplePlayback && (
+        <div className="rounded-xl border border-line bg-panel p-3 flex flex-wrap items-center gap-3">
+          <span className="text-xs font-medium text-aqua">Sample preview ({samplePlayback.providerId}):</span>
+          <audio ref={sampleAudioRef} controls className="h-8 flex-1 min-w-[200px]" aria-label="TTS provider sample audio" />
+        </div>
+      )}
+
+      {latestBench?.results?.length > 0 && (
+        <div className="rounded-xl border border-line bg-panel p-4 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold text-white">Latest TTS Benchmark Results</h3>
+            <span className="text-[11px] text-dim">
+              Metric note: intelligibility (round-trip WER), not naturalness
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            {latestBench.results.map((r) => (
+              <div key={r.id} className="rounded-lg border border-line bg-panel-2 px-3 py-2 text-xs">
+                <p className="font-medium text-white">{r.name || r.id}</p>
+                <p className={r.ok ? "text-emerald-400" : "text-rose-400"}>
+                  {r.ok ? `${r.latencyMs} ms` : (r.error || "Failed")}
+                  {typeof r.wer === "number" ? ` · WER: ${(r.wer * 100).toFixed(1)}%` : ""}
+                </p>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
