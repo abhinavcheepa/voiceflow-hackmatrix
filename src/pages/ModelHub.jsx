@@ -5,6 +5,7 @@ import { useApi, post, put, del } from "../api.js";
 const PRESETS = [
   { id: "free", label: "Free (₹0 Local)", tts: "edge", stt: "local", note: "Edge TTS + Faster-Whisper CPU" },
   { id: "sarvam", label: "Sarvam Hindi", tts: "sarvam", stt: "groq", note: "Sarvam Bulbul v3 + Groq Whisper" },
+  { id: "sarvam-full", label: "Sarvam TTS + STT", tts: "sarvam", stt: "sarvam-stt", note: "Sarvam Bulbul v3 + Sarvam STT" },
   { id: "cartesia", label: "Groq + Cartesia", tts: "cartesia", stt: "groq", note: "Cartesia Sonic + Groq Whisper" },
 ];
 
@@ -146,7 +147,7 @@ export default function ModelHub() {
       </div>
 
       {/* Quick Setup Presets */}
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
         {PRESETS.map((p) => (
           <button
             key={p.id}
