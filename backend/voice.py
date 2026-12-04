@@ -91,7 +91,12 @@ def _allow_external_tts() -> bool:
 
 
 def _current_provider() -> str:
-    return os.getenv("VOICE_PROVIDER", "").strip().lower()
+    env_val = os.getenv("VOICE_PROVIDER", "").strip().lower()
+    if "VOICE_PROVIDER" in globals() and env_val != VOICE_PROVIDER:
+        return env_val
+    if "PROVIDER" in globals():
+        return (PROVIDER or "").strip().lower()
+    return env_val
 
 
 ALLOW_EXTERNAL_TTS = _allow_external_tts()
@@ -679,13 +684,69 @@ async def _timed_tts(provider_id: str, locale: str, coro):
     t0 = time.perf_counter()
     try:
         audio = await coro
-    except Exception as e:
+    except (Exception, asyncio.CancelledError) as e:
         ms = int((time.perf_counter() - t0) * 1000)
         _record_tts(provider_id, False, ms, locale, e)
         raise
     ms = int((time.perf_counter() - t0) * 1000)
     _record_tts(provider_id, True, ms, locale, None)
     return audio
+
+
+def _default_voice_for(provider: str, locale: str, vid: str = "") -> str:
+    """Default voice belonging to `provider` (never another provider's voice id)."""
+    if provider == SARVAM_MODEL:
+        return SARVAM_DEFAULT_VOICE
+    if provider == EDGE_MODEL:
+        by_language = EDGE_MALE_BY_LANGUAGE if gender(vid) == "male" else EDGE_BY_LANGUAGE
+        return by_language.get(locale) or EDGE_BY_LANGUAGE.get(DEFAULT_LANGUAGE, "hi-IN-SwaraNeural")
+    if provider == "cartesia":
+        return (os.getenv("CARTESIA_DEFAULT_VOICE") or os.getenv("VOICE_ID") or "default").strip()
+    if provider == "magpie":
+        return (os.getenv("NVIDIA_MAGPIE_VOICE") or "Magpie-Multilingual.EN-US.Mia").strip()
+    if provider == studio.TTS:
+        return db.get_setting("studio_voice_id") or "default"
+    return "default"
+
+
+async def _speak_with(provider: str, text: str, vid: str, locale: str, prosody: dict | None = None) -> bytes:
+    if provider == studio.TTS:
+        return await _timed_tts(studio.TTS, locale, studio.speak(text, vid, locale))
+    if vid.startswith(CLONE_PREFIX):
+        log.info("Reply voice requested: clone %s (locale: %s)", vid, locale)
+        return await _timed_tts("openvoice", locale, _clone_speak(text, vid, locale, prosody=prosody))
+    if provider == "magpie" or vid.startswith("Magpie"):
+        if not _allow_external_tts():
+            raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). NVIDIA Magpie TTS connects to external cloud endpoints.")
+        log.info("Reply synthesized using Magpie voice: %s (locale: %s)", vid, locale)
+        return await _timed_tts("magpie", locale, _magpie_speak(text, vid, locale))
+    if provider == EDGE_MODEL:
+        if not _allow_external_tts():
+            raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Edge TTS connects to external cloud endpoints.")
+        by_language = EDGE_MALE_BY_LANGUAGE if gender(vid) == "male" else EDGE_BY_LANGUAGE
+        effective_voice = vid if vid.startswith(f"{locale}-") else by_language.get(locale, vid)
+        log.info("Reply synthesized using Edge voice: %s (locale: %s)", effective_voice, locale)
+        try:
+            return await _timed_tts(EDGE_MODEL, locale, _edge_speak(text, vid, locale, prosody=prosody))
+        except Exception as edge_err:
+            nv_enabled = os.getenv("NVIDIA_ENABLED", "0").lower() in ("1", "true", "yes")
+            if nv_enabled and os.getenv("NVIDIA_KEY_TTS"):
+                if not _allow_external_tts():
+                    raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false).") from edge_err
+                log.warning("Edge TTS failed (%s), attempting Magpie TTS fallback", edge_err)
+                return await _timed_tts("magpie", locale, _magpie_speak(text, vid, locale))
+            raise
+    if provider == SARVAM_MODEL:
+        if not _allow_external_tts():
+            raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Sarvam TTS connects to external cloud endpoints.")
+        log.info("Reply synthesized using Sarvam Bulbul v3 voice: %s (locale: %s)", vid, locale)
+        return await _timed_tts(SARVAM_MODEL, locale, _sarvam_speak(text, vid, locale, prosody=prosody))
+    if provider == "cartesia":
+        if not _allow_external_tts():
+            raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Cartesia TTS connects to external cloud endpoints.")
+        log.info("Reply synthesized using Cartesia voice: %s (locale: %s)", vid, locale)
+        return await _timed_tts("cartesia", locale, _cartesia_speak(text, vid, locale))
+    raise RuntimeError(f"Unreachable TTS provider: {provider!r}")
 
 
 async def synthesize(text: str, language: str | None = None,
@@ -722,51 +783,55 @@ async def synthesize(text: str, language: str | None = None,
     if not provider or provider in ("none", "disabled", "text-only"):
         raise RuntimeError("TTS is disabled by configuration (VOICE_PROVIDER is unset or set to none/text-only). Operating in text-only mode.")
 
-    try:
-        if provider == studio.TTS:
-            audio = await _timed_tts(studio.TTS, locale, studio.speak(text, vid, locale))
-        elif vid.startswith(CLONE_PREFIX):
-            log.info("Reply voice requested: clone %s (locale: %s)", vid, locale)
-            audio = await _timed_tts("openvoice", locale, _clone_speak(text, vid, locale, prosody=effective_prosody))
-        elif provider == "magpie" or vid.startswith("Magpie"):
-            if not _allow_external_tts():
-                raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). NVIDIA Magpie TTS connects to external cloud endpoints.")
-            log.info("Reply synthesized using Magpie voice: %s (locale: %s)", vid, locale)
-            audio = await _timed_tts("magpie", locale, _magpie_speak(text, vid, locale))
-        elif provider == EDGE_MODEL:
-            if not _allow_external_tts():
-                raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Edge TTS connects to external cloud endpoints.")
-            by_language = EDGE_MALE_BY_LANGUAGE if gender(vid) == "male" else EDGE_BY_LANGUAGE
-            effective_voice = vid if vid.startswith(f"{locale}-") else by_language.get(locale, vid)
-            log.info("Reply synthesized using Edge voice: %s (locale: %s)", effective_voice, locale)
-            try:
-                audio = await _timed_tts(EDGE_MODEL, locale, _edge_speak(text, vid, locale, prosody=effective_prosody))
-            except Exception as edge_err:
-                nv_enabled = os.getenv("NVIDIA_ENABLED", "0").lower() in ("1", "true", "yes")
-                if nv_enabled and os.getenv("NVIDIA_KEY_TTS"):
-                    if not _allow_external_tts():
-                        raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false).") from edge_err
-                    log.warning("Edge TTS failed (%s), attempting Magpie TTS fallback", edge_err)
-                    audio = await _timed_tts("magpie", locale, _magpie_speak(text, vid, locale))
-                else:
-                    raise
-        elif provider == SARVAM_MODEL:
-            if not _allow_external_tts():
-                raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Sarvam TTS connects to external cloud endpoints.")
-            log.info("Reply synthesized using Sarvam Bulbul v3 voice: %s (locale: %s)", vid, locale)
-            audio = await _timed_tts(SARVAM_MODEL, locale, _sarvam_speak(text, vid, locale, prosody=effective_prosody))
-        elif provider == "cartesia":
-            if not _allow_external_tts():
-                raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Cartesia TTS connects to external cloud endpoints.")
-            log.info("Reply synthesized using Cartesia voice: %s (locale: %s)", vid, locale)
-            audio = await _timed_tts("cartesia", locale, _cartesia_speak(text, vid, locale))
-        else:
-            raise RuntimeError(f"Unreachable TTS provider: {provider!r}")
-        circuit_breaker.record_success()
-        return audio
-    except Exception:
-        circuit_breaker.record_failure()
-        raise
+    # Clone/omni voices and VoiceStudio skip the router (single attempt).
+    if provider == studio.TTS or vid.startswith(CLONE_PREFIX) or vid.startswith("omni:"):
+        try:
+            audio = await _speak_with(provider, text, vid, locale, effective_prosody)
+            circuit_breaker.record_success()
+            return audio
+        except Exception:
+            circuit_breaker.record_failure()
+            raise
+
+    import provider_router
+    candidates, _ = provider_router.order("tts", locale)
+    if not candidates:
+        try:
+            audio = await _speak_with(provider, text, vid, locale, effective_prosody)
+            circuit_breaker.record_success()
+            return audio
+        except Exception:
+            circuit_breaker.record_failure()
+            raise
+
+    budget = float(os.getenv("TTS_TOTAL_BUDGET_SECONDS") or 10)
+    deadline = time.monotonic() + max(0.05, budget)
+    last_err: Exception | None = None
+
+    for idx, cand in enumerate(candidates):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        use_vid = vid if cand == provider else _default_voice_for(cand, locale, vid)
+        try:
+            audio = await asyncio.wait_for(
+                _speak_with(cand, text, use_vid, locale, effective_prosody),
+                timeout=remaining,
+            )
+            circuit_breaker.record_success()
+            return audio
+        except asyncio.TimeoutError:
+            last_err = TimeoutError(f"TTS provider {cand} exceeded total budget ({budget}s)")
+            log.warning("TTS provider %s timed out within budget; aborting further fallbacks", cand)
+            break
+        except Exception as e:
+            last_err = e
+            log.warning("TTS provider %s failed (%s); trying fallback if budget allows", cand, type(e).__name__)
+
+    circuit_breaker.record_failure()
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("No TTS provider succeeded")
 
 
 async def warm_up() -> None:

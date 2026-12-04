@@ -431,6 +431,7 @@ def health() -> dict:
             "whatsapp": {"provider": whatsapp.PROVIDER, "configured": whatsapp.configured()},
         }
     import cloning as _cloning
+    import provider_router as _provider_router
     return {
         "ok": True,
         "vapi": vapi.configured(),
@@ -451,6 +452,7 @@ def health() -> dict:
         "sseClients": events.client_count(),
         "pendingJobs": db.get_pending_jobs_count(),
         "automation": worker.automation_enabled(),
+        "routing": _provider_router.routing_summary(),
         "self_check": self_chk,
     }
 
@@ -544,6 +546,7 @@ def get_models_hub() -> dict:
     else:
         tts_misconfigured_reason = None
 
+    import provider_router as _provider_router
     return {
         "active": {
             "llm": active_llm,
@@ -556,8 +559,27 @@ def get_models_hub() -> dict:
             "stt_name": PROVIDER_REGISTRY.get(active_stt, {}).get("name", "Groq Whisper Large V3 Turbo"),
             "stt_model": PROVIDER_REGISTRY.get(active_stt, {}).get("model_name", "whisper-large-v3-turbo"),
         },
+        "routing": _provider_router.routing_summary(),
         "providers": providers_by_cat,
     }
+
+
+@app.get("/api/models/routing")
+def get_models_routing() -> dict:
+    import provider_router
+    return provider_router.routing_summary()
+
+
+@app.put("/api/models/routing")
+def put_models_routing(request: Request, payload: dict = Body(...)) -> dict:
+    _require_key_management_allowed(request)
+    import provider_router
+    mode = (payload.get("mode") or "").strip().lower()
+    try:
+        provider_router.set_routing_mode(mode)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return provider_router.routing_summary()
 
 
 @app.post("/api/models/switch")

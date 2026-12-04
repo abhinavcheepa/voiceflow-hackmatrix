@@ -723,13 +723,62 @@ async def _timed_stt(provider_id: str, language: str | None, coro):
     t0 = time.perf_counter()
     try:
         res = await coro
-    except Exception as e:
+    except (Exception, asyncio.CancelledError) as e:
         ms = int((time.perf_counter() - t0) * 1000)
         _record_stt(provider_id, False, ms, language, e)
         raise
     ms = int((time.perf_counter() - t0) * 1000)
     _record_stt(provider_id, True, ms, language, None)
     return res
+
+
+async def _run_stt(
+    backend: str,
+    audio: bytes,
+    filename: str = "note.ogg",
+    vocab: str = "",
+    language: str | None = None,
+    fallback_language: str | None = None,
+) -> tuple[str, str, str]:
+    """Execute one STT backend and return (text, status, reason)."""
+    if backend == studio.ASR:
+        raw_text = await _timed_stt(backend, language, studio.transcribe(audio, filename, language, vocab))
+        cleaned = _clean(raw_text)
+        if vocab and _echoes_vocab(raw_text, vocab):
+            cleaned = ""
+        status = "valid" if cleaned else "silence"
+        reason = "ok" if cleaned else "studio_empty_or_degenerate"
+        return cleaned, status, reason
+
+    if backend == "local":
+        raw_text = await _timed_stt(
+            backend, language, asyncio.to_thread(_transcribe_local, audio, vocab, language, fallback_language)
+        )
+        if not raw_text.strip():
+            return "", "silence", "local_empty"
+        cleaned = _clean(raw_text)
+        if not cleaned:
+            return "", "silence", "local_hallucination_or_degenerate"
+        return cleaned, "valid", "ok"
+
+    if backend == "voice-core":
+        from voice_core_client import voice_core_client
+        vc_res = await _timed_stt("voice-core", language, voice_core_client.transcribe(audio, language=language or "auto"))
+        raw_text = vc_res.get("text", "")
+        cleaned = _clean(raw_text)
+        status = "valid" if cleaned else "silence"
+        reason = "voice_core_ok" if cleaned else "voice_core_empty"
+        return cleaned, status, reason
+
+    if backend == "groq":
+        raw_text, status, reason = await _timed_stt(
+            backend, language, _transcribe_groq_detailed(audio, filename, vocab, language, fallback_language)
+        )
+        if vocab and _echoes_vocab(raw_text, vocab):
+            return "", "silence", "echoes_vocab"
+        return raw_text, status, reason
+
+    raise RuntimeError(f"Unknown STT backend: {backend!r}")
 
 
 async def transcribe_detailed(
@@ -764,77 +813,59 @@ async def transcribe_detailed(
     vocab = vocab[:VOCAB_CHARS]
 
     backend = stt_backend()
-
     if backend == studio.ASR:
-        raw_text = await _timed_stt(backend, language, studio.transcribe(audio, filename, language, vocab))
-        cleaned = _clean(raw_text)
-        if vocab and _echoes_vocab(raw_text, vocab):
-            cleaned = ""
-        last_stt_status = "valid" if cleaned else "silence"
-        last_stt_reason = "ok" if cleaned else "studio_empty_or_degenerate"
-        return cleaned, last_stt_status, last_stt_reason
-
-    if backend == "local":
-        raw_text = await _timed_stt(backend, language, asyncio.to_thread(_transcribe_local, audio, vocab, language, fallback_language))
-        if not raw_text.strip():
-            last_stt_status = "silence"
-            last_stt_reason = "local_empty"
-            return "", "silence", "local_empty"
-        cleaned = _clean(raw_text)
-        if not cleaned:
-            last_stt_status = "silence"
-            last_stt_reason = "local_hallucination_or_degenerate"
-            return "", "silence", last_stt_reason
-        last_stt_status = "valid"
-        last_stt_reason = "ok"
-        return cleaned, "valid", "ok"
-
-    if not ALLOW_EXTERNAL_STT:
-        # Route inbound WhatsApp voice-note STT through voice-core local faster-whisper
-        try:
-            from voice_core_client import voice_core_client
-            vc_res = await _timed_stt("voice-core", language, voice_core_client.transcribe(audio, language=language or "auto"))
-            raw_text = vc_res.get("text", "")
-            cleaned = _clean(raw_text)
-            last_stt_status = "valid" if cleaned else "silence"
-            last_stt_reason = "voice_core_ok" if cleaned else "voice_core_empty"
-            return cleaned, last_stt_status, last_stt_reason
-        except Exception as vc_err:
-            log.info("voice-core transcription attempted, falling back to local faster-whisper (%s)", vc_err)
-            if _local_stt_available():
-                raw_text = await _timed_stt("local", language, asyncio.to_thread(_transcribe_local, audio, vocab, language, fallback_language))
-                cleaned = _clean(raw_text)
-                last_stt_status = "valid" if cleaned else "silence"
-                last_stt_reason = "local_ok" if cleaned else "local_empty"
-                return cleaned, last_stt_status, last_stt_reason
-            raise RuntimeError(f"Local voice-core STT unavailable and ALLOW_EXTERNAL_STT=false: {vc_err}")
-
-    try:
-        raw_text, status, reason = await _timed_stt(backend, language, _transcribe_groq_detailed(audio, filename, vocab, language, fallback_language))
-        if vocab and _echoes_vocab(raw_text, vocab):
-            last_stt_status = "silence"
-            last_stt_reason = "echoes_vocab"
-            return "", "silence", "echoes_vocab"
+        cleaned, status, stt_reason = await _run_stt(
+            studio.ASR, audio, filename, vocab, language, fallback_language
+        )
         last_stt_status = status
-        last_stt_reason = reason
-        return raw_text, status, reason
-    except Exception as e:  # noqa: BLE001 - any Groq failure is worth a local retry
-        if not _local_stt_available():
-            raise
-        log.warning("Groq STT failed (%s) — falling back to local whisper", type(e).__name__)
-        raw_text = await _timed_stt("local", language, asyncio.to_thread(_transcribe_local, audio, vocab, language, fallback_language))
-        if not raw_text.strip():
-            last_stt_status = "silence"
-            last_stt_reason = "fallback_local_empty"
-            return "", "silence", "fallback_local_empty"
-        cleaned = _clean(raw_text)
-        if not cleaned:
-            last_stt_status = "silence"
-            last_stt_reason = "fallback_local_hallucination"
-            return "", "silence", last_stt_reason
-        last_stt_status = "valid"
-        last_stt_reason = "ok"
-        return cleaned, "valid", "ok"
+        last_stt_reason = stt_reason
+        return cleaned, status, stt_reason
+
+    import provider_router
+    candidates, _ = provider_router.order("stt", language)
+    if not candidates:
+        if not provider_router._stt_external_allowed():
+            try:
+                cleaned, status, stt_reason = await _run_stt(
+                    "voice-core", audio, filename, vocab, language, fallback_language
+                )
+                last_stt_status = status
+                last_stt_reason = stt_reason
+                return cleaned, status, stt_reason
+            except Exception as vc_err:
+                raise RuntimeError(
+                    f"Local voice-core STT unavailable and ALLOW_EXTERNAL_STT=false: {vc_err}"
+                ) from vc_err
+        candidates = [backend]
+
+    budget = float(os.getenv("STT_TOTAL_BUDGET_SECONDS") or 6)
+    deadline = time.monotonic() + max(0.05, budget)
+    last_err: Exception | None = None
+
+    for idx, cand in enumerate(candidates):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            text, status, stt_reason = await asyncio.wait_for(
+                _run_stt(cand, audio, filename, vocab, language, fallback_language),
+                timeout=remaining,
+            )
+            # Fall back only on exceptions or provider errors, never on valid silence/rejected/valid.
+            last_stt_status = status
+            last_stt_reason = stt_reason
+            return text, status, stt_reason
+        except asyncio.TimeoutError:
+            last_err = TimeoutError(f"STT provider {cand} exceeded total budget ({budget}s)")
+            log.warning("STT provider %s timed out within budget; aborting further fallbacks", cand)
+            break
+        except Exception as e:
+            last_err = e
+            log.warning("STT provider %s failed (%s); trying fallback if budget allows", cand, type(e).__name__)
+
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("No STT provider succeeded")
 
 
 async def transcribe(
