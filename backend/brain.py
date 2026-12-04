@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import time
 from typing import Any
 
 import httpx
@@ -710,6 +711,27 @@ def check_audio_loudness(audio: bytes, min_duration_sec: float = 0.25, min_rms: 
     return True, "ok"
 
 
+def _record_stt(provider_id: str, ok: bool, ms: int, language: str | None = "", err: Exception | None = None) -> None:
+    try:
+        err_name = type(err).__name__ if err is not None else ""
+        db.record_provider_call("stt", provider_id, ok, ms, language=language or "", error=err_name)
+    except Exception:
+        pass
+
+
+async def _timed_stt(provider_id: str, language: str | None, coro):
+    t0 = time.perf_counter()
+    try:
+        res = await coro
+    except Exception as e:
+        ms = int((time.perf_counter() - t0) * 1000)
+        _record_stt(provider_id, False, ms, language, e)
+        raise
+    ms = int((time.perf_counter() - t0) * 1000)
+    _record_stt(provider_id, True, ms, language, None)
+    return res
+
+
 async def transcribe_detailed(
     audio: bytes,
     filename: str = "note.ogg",
@@ -741,8 +763,10 @@ async def transcribe_detailed(
         filename = "note.webm"
     vocab = vocab[:VOCAB_CHARS]
 
-    if stt_backend() == studio.ASR:
-        raw_text = await studio.transcribe(audio, filename, language, vocab)
+    backend = stt_backend()
+
+    if backend == studio.ASR:
+        raw_text = await _timed_stt(backend, language, studio.transcribe(audio, filename, language, vocab))
         cleaned = _clean(raw_text)
         if vocab and _echoes_vocab(raw_text, vocab):
             cleaned = ""
@@ -750,8 +774,8 @@ async def transcribe_detailed(
         last_stt_reason = "ok" if cleaned else "studio_empty_or_degenerate"
         return cleaned, last_stt_status, last_stt_reason
 
-    if stt_backend() == "local":
-        raw_text = await asyncio.to_thread(_transcribe_local, audio, vocab, language, fallback_language)
+    if backend == "local":
+        raw_text = await _timed_stt(backend, language, asyncio.to_thread(_transcribe_local, audio, vocab, language, fallback_language))
         if not raw_text.strip():
             last_stt_status = "silence"
             last_stt_reason = "local_empty"
@@ -769,7 +793,7 @@ async def transcribe_detailed(
         # Route inbound WhatsApp voice-note STT through voice-core local faster-whisper
         try:
             from voice_core_client import voice_core_client
-            vc_res = await voice_core_client.transcribe(audio, language=language or "auto")
+            vc_res = await _timed_stt("voice-core", language, voice_core_client.transcribe(audio, language=language or "auto"))
             raw_text = vc_res.get("text", "")
             cleaned = _clean(raw_text)
             last_stt_status = "valid" if cleaned else "silence"
@@ -778,7 +802,7 @@ async def transcribe_detailed(
         except Exception as vc_err:
             log.info("voice-core transcription attempted, falling back to local faster-whisper (%s)", vc_err)
             if _local_stt_available():
-                raw_text = await asyncio.to_thread(_transcribe_local, audio, vocab, language, fallback_language)
+                raw_text = await _timed_stt("local", language, asyncio.to_thread(_transcribe_local, audio, vocab, language, fallback_language))
                 cleaned = _clean(raw_text)
                 last_stt_status = "valid" if cleaned else "silence"
                 last_stt_reason = "local_ok" if cleaned else "local_empty"
@@ -786,7 +810,7 @@ async def transcribe_detailed(
             raise RuntimeError(f"Local voice-core STT unavailable and ALLOW_EXTERNAL_STT=false: {vc_err}")
 
     try:
-        raw_text, status, reason = await _transcribe_groq_detailed(audio, filename, vocab, language, fallback_language)
+        raw_text, status, reason = await _timed_stt(backend, language, _transcribe_groq_detailed(audio, filename, vocab, language, fallback_language))
         if vocab and _echoes_vocab(raw_text, vocab):
             last_stt_status = "silence"
             last_stt_reason = "echoes_vocab"
@@ -798,7 +822,7 @@ async def transcribe_detailed(
         if not _local_stt_available():
             raise
         log.warning("Groq STT failed (%s) — falling back to local whisper", type(e).__name__)
-        raw_text = await asyncio.to_thread(_transcribe_local, audio, vocab, language, fallback_language)
+        raw_text = await _timed_stt("local", language, asyncio.to_thread(_transcribe_local, audio, vocab, language, fallback_language))
         if not raw_text.strip():
             last_stt_status = "silence"
             last_stt_reason = "fallback_local_empty"
