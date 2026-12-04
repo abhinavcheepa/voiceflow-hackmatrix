@@ -2103,10 +2103,14 @@ def provider_stats_summary(kind: str) -> dict[str, dict]:
         ok_cnt = sum(v[0] for v in vals)
         p50 = lats[n // 2]
         p95 = lats[min(n - 1, int(0.95 * (n - 1)))]
+        rate = round(ok_cnt / n, 3) if n else None
         out[prov] = {
+            "median_ms": p50,
+            "p95_ms": p95,
+            "success_rate": rate,
             "medianMs": p50,
             "p95Ms": p95,
-            "successRate": round(ok_cnt / n, 3) if n else None,
+            "successRate": rate,
             "n": n,
         }
     return out

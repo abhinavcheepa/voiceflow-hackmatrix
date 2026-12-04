@@ -508,20 +508,27 @@ def get_models_hub() -> dict:
         if entry.get("requires_nvidia") and cat == "llm" and not check_rag_eval_gate(model_id):
             badge = "experimental: test calls only, never customer traffic"
 
+        stats = stats_by_kind.get(cat, {}).get(model_id)
         card = {
             "id": entry["id"],
             "name": entry["name"],
             "provider": entry["provider_display"],
             "badge": badge,
             "latency": entry["latency"],
+            "indicative": bool(entry.get("indicative", True)),
             "cost": entry["cost"],
             "description": entry["description"],
             "configured": is_conf,
             "is_active": active,
             "keyEnv": key_env,
             "keyStatus": key_status,
-            "stats": stats_by_kind.get(cat, {}).get(model_id),
+            "stats": stats,
         }
+        if stats and stats.get("n"):
+            pct = int(round((stats.get("success_rate") or 0) * 100)) if stats.get("success_rate") is not None else 0
+            med = stats.get("median_ms", stats.get("medianMs", 0))
+            p95 = stats.get("p95_ms", stats.get("p95Ms", 0))
+            card["liveLatency"] = f"median {med} ms, p95 {p95} ms, {pct}% ok, n={stats['n']}"
         if "model_name" in entry:
             card["model_name"] = entry["model_name"]
         providers_by_cat[cat].append(card)
