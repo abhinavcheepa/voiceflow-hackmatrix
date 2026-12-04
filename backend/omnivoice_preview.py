@@ -58,6 +58,72 @@ _CHALLENGE_MAX_ATTEMPTS = int(os.getenv("OMNIVOICE_CHALLENGE_MAX", "10"))
 _CHALLENGE_WINDOW_SECONDS = int(os.getenv("OMNIVOICE_CHALLENGE_WINDOW", "60"))
 _CHALLENGE_RATE: dict[str, list[float]] = {}
 
+last_result: dict[str, object] = {
+    "ok": None,
+    "error": None,
+    "elapsed_ms": None,
+    "at": None,
+}
+
+
+class OmniVoiceError(RuntimeError):
+    """Domain error raised during OmniVoice live synthesis or preview."""
+
+    def __init__(self, reason: str, kind: str = "failed"):
+        super().__init__(reason)
+        self.reason = reason
+        self.kind = kind  # revoked | missing | unavailable | failed
+
+
+def _record_result(ok: bool, error: str | None = None, elapsed_ms: int | None = None) -> None:
+    last_result["ok"] = ok
+    last_result["error"] = error
+    last_result["elapsed_ms"] = elapsed_ms
+    last_result["at"] = datetime.now(timezone.utc).isoformat()
+
+
+def _normalize_omni_language(language: str | None) -> str:
+    raw = (language or "hi").strip()
+    low = raw.lower()
+    if raw in PREVIEW_LANGUAGES:
+        return raw
+    if low in PREVIEW_LANGUAGES:
+        return low
+    if low in ("hindi", "hi-in"):
+        return "hi"
+    if low in ("english", "en-in", "en-us"):
+        return "en"
+    if low in ("hinglish",):
+        return "hinglish"
+    head = low.split("-")[0].split("_")[0]
+    if head in PREVIEW_LANGUAGES:
+        return head
+    return "hi"
+
+
+def is_voice_usable(tenant: str, voice_id: str) -> tuple[bool, str | None]:
+    """Return (True, None) if voice exists and is not revoked; else (False, reason)."""
+    if not _SAFE_TENANT.match(tenant or ""):
+        return False, "Invalid tenant scope."
+    try:
+        UUID(str(voice_id))
+    except Exception:
+        return False, "Invalid OmniVoice id."
+    folder = _private_dir(tenant)
+    meta_path = folder / f"{voice_id}.json"
+    prompt_path = folder / f"{voice_id}.pt"
+    if not meta_path.is_file():
+        return False, "Voice not found."
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False, "Voice metadata unreadable."
+    if meta.get("revoked_at"):
+        return False, "Consent for this voice has been revoked."
+    if not prompt_path.is_file():
+        return False, "Voice not found."
+    return True, None
+
 
 def _check_challenge_rate_limit(request: Request, tenant: str) -> None:
     ip = request.client.host if request.client else "unknown"
@@ -350,6 +416,10 @@ async def create_challenge(
 
 @router.get("")
 async def workspace(tenant: str = Depends(auth.require_strict_principal)):
+    import db as _db
+    import voice as _voice
+
+    safe_tenant = tenant if _SAFE_TENANT.match(tenant or "") else "default"
     folder = _private_dir(tenant)
     voices = []
     for meta_file in sorted(folder.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
@@ -357,6 +427,7 @@ async def workspace(tenant: str = Depends(auth.require_strict_principal)):
             item = json.loads(meta_file.read_text(encoding="utf-8"))
             status = "revoked" if item.get("revoked_at") else ("ready" if (folder / f"{item['id']}.pt").is_file() else "purged")
             if status in ("ready", "revoked"):
+                lat_raw = _db.get_setting(f"omni_latency_ms:{item['id']}")
                 voices.append({
                     "id": item["id"],
                     "name": item["name"],
@@ -364,6 +435,7 @@ async def workspace(tenant: str = Depends(auth.require_strict_principal)):
                     "language": item.get("language", "hi"),
                     "consented_at": item.get("consented_at"),
                     "audio_hash": item.get("audio_hash"),
+                    "latency_ms": int(lat_raw) if lat_raw and str(lat_raw).isdigit() else None,
                 })
         except Exception:
             continue
@@ -373,6 +445,9 @@ async def workspace(tenant: str = Depends(auth.require_strict_principal)):
     return {
         "unavailable": unavailable_reason(),
         "mode": "kaggle_gpu" if k_enabled else "local_cpu",
+        "tenant": safe_tenant,
+        "live_calls": _db.get_setting("omni_live_calls") == "1",
+        "selected_voice": _voice.voice_id(),
         "phrases": {"hi": ch_hi["phrase"], "en": ch_en["phrase"]},
         "challenges": {"hi": ch_hi["challenge_id"], "en": ch_en["challenge_id"]},
         "preview_languages": PREVIEW_LANGUAGES,
@@ -474,6 +549,68 @@ class Preview(BaseModel):
     language: str = Field(default="hi", min_length=2, max_length=10)
 
 
+async def synthesize_voice(tenant: str, voice_id: str, text: str, language: str = "hi") -> bytes:
+    """Generate WAV audio for an enrolled, unrevoked OmniVoice id. Raises OmniVoiceError."""
+    t0 = time.perf_counter()
+    if reason := unavailable_reason():
+        _record_result(False, reason, int((time.perf_counter() - t0) * 1000))
+        raise OmniVoiceError(reason, "unavailable")
+
+    safe_text = (text or "").strip()
+    if not safe_text:
+        reason = "Empty text passed to OmniVoice."
+        _record_result(False, reason, int((time.perf_counter() - t0) * 1000))
+        raise OmniVoiceError(reason, "failed")
+
+    folder = _private_dir(tenant)
+    meta_path = folder / f"{voice_id}.json"
+    prompt_path = folder / f"{voice_id}.pt"
+    if not meta_path.is_file():
+        _record_result(False, "Voice not found.", int((time.perf_counter() - t0) * 1000))
+        raise OmniVoiceError("Voice not found.", "missing")
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        reason = f"Voice metadata unreadable: {exc}"
+        _record_result(False, reason, int((time.perf_counter() - t0) * 1000))
+        raise OmniVoiceError(reason, "missing") from exc
+    if meta.get("revoked_at"):
+        reason = "Consent for this voice has been revoked."
+        _record_result(False, reason, int((time.perf_counter() - t0) * 1000))
+        raise OmniVoiceError(reason, "revoked")
+    if not prompt_path.is_file():
+        _record_result(False, "Voice not found.", int((time.perf_counter() - t0) * 1000))
+        raise OmniVoiceError("Voice not found.", "missing")
+
+    norm_lang = _normalize_omni_language(language)
+    try:
+        k_enabled, _, _ = _kaggle_config()
+        if k_enabled and meta.get("backend") == "kaggle_gpu":
+            gen_lang = None if norm_lang == "hinglish" else norm_lang
+            resp = await _kaggle_request(
+                "POST",
+                "/preview",
+                json={"voice_id": str(voice_id), "text": safe_text, "language": gen_lang},
+            )
+            audio = resp.content
+        else:
+            audio = await asyncio.to_thread(_preview_sync, prompt_path, safe_text, norm_lang)
+    except HTTPException as exc:
+        elapsed = int((time.perf_counter() - t0) * 1000)
+        _record_result(False, str(exc.detail), elapsed)
+        kind = "unavailable" if exc.status_code == 503 else "failed"
+        raise OmniVoiceError(str(exc.detail), kind) from exc
+    except Exception as exc:
+        elapsed = int((time.perf_counter() - t0) * 1000)
+        _record_result(False, f"{type(exc).__name__}: {exc}"[:200], elapsed)
+        log.exception("OmniVoice synthesis failed")
+        raise OmniVoiceError(f"{exc}", "failed") from exc
+
+    elapsed = int((time.perf_counter() - t0) * 1000)
+    _record_result(True, None, elapsed)
+    return audio
+
+
 @router.post("/{voice_id}/preview")
 async def preview(
     voice_id: UUID,
@@ -487,34 +624,14 @@ async def preview(
     if not payload.text.strip():
         raise HTTPException(422, "Enter preview text.")
 
-    folder = _private_dir(tenant)
-    meta_path = folder / f"{voice_id}.json"
-    prompt_path = folder / f"{voice_id}.pt"
-    if not meta_path.is_file():
-        raise HTTPException(404, "Voice not found.")
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    if meta.get("revoked_at"):
-        raise HTTPException(403, "Consent for this voice has been revoked.")
-    if not prompt_path.is_file():
-        raise HTTPException(404, "Voice not found.")
-
     try:
-        k_enabled, _, _ = _kaggle_config()
-        if k_enabled and meta.get("backend") == "kaggle_gpu":
-            gen_lang = None if payload.language == "hinglish" else payload.language
-            resp = await _kaggle_request(
-                "POST",
-                "/preview",
-                json={"voice_id": str(voice_id), "text": payload.text.strip(), "language": gen_lang},
-            )
-            audio = resp.content
-        else:
-            audio = await asyncio.to_thread(_preview_sync, prompt_path, payload.text.strip(), payload.language)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        log.exception("OmniVoice preview failed")
-        raise HTTPException(503, f"OmniVoice could not generate a preview: {exc}") from exc
+        audio = await synthesize_voice(tenant, str(voice_id), payload.text.strip(), payload.language)
+    except OmniVoiceError as err:
+        if err.kind in ("unavailable", "revoked"):
+            raise HTTPException(403, err.reason) from err
+        if err.kind == "missing":
+            raise HTTPException(404, err.reason) from err
+        raise HTTPException(503, f"OmniVoice could not generate a preview: {err.reason}") from err
 
     return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
@@ -545,6 +662,8 @@ async def revoke(
             await _kaggle_request("DELETE", f"/voices/{voice_id}")
         except Exception as exc:
             log.warning("Remote Kaggle voice delete skipped: %s", exc)
+    import voice as _voice
+    _voice.on_voice_removed(f"omni:{tenant}:{voice_id}")
     return {"status": "revoked", "revoked_at": meta["revoked_at"]}
 
 
@@ -561,4 +680,6 @@ async def remove(
         except Exception as exc:
             log.warning("Remote Kaggle voice purge skipped: %s", exc)
     _purge_voice_files(folder, str(voice_id))
+    import voice as _voice
+    _voice.on_voice_removed(f"omni:{tenant}:{voice_id}")
     return {"status": "purged"}

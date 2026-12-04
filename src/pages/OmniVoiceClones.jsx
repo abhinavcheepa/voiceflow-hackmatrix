@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { del, request, requestResponse, useApi } from "../api.js";
+import { del, post, put, request, requestResponse, useApi } from "../api.js";
 import { Card } from "../ui.jsx";
 
 const path = "/api/voice/omnivoice";
@@ -8,6 +8,7 @@ const button = "rounded-lg border border-line px-3 py-2 text-sm disabled:opacity
 
 export default function OmniVoiceClones({ recorder }) {
   const { data, error, reload, loading } = useApi(path, null, 0);
+  const { data: profileData, reload: reloadProfile } = useApi("/api/voice/profile", null, 0);
   const [name, setName] = useState("");
   const [language, setLanguage] = useState("hi");
   const [text, setText] = useState("");
@@ -16,6 +17,7 @@ export default function OmniVoiceClones({ recorder }) {
   const [file, setFile] = useState(null);
   const [busy, setBusy] = useState("");
   const [message, setMessage] = useState("");
+  const [benchResult, setBenchResult] = useState({});
   const [playback, setPlayback] = useState(null);
   const audioRef = useRef(null);
   const [fileKey, setFileKey] = useState(0);
@@ -25,6 +27,19 @@ export default function OmniVoiceClones({ recorder }) {
   const query = languageSearch.trim().toLowerCase();
   const matches = Object.entries(languages).filter(([id, label]) =>
     id.includes(query) || label.toLowerCase().includes(query));
+  const tenantId = data?.tenant || "default";
+  const selectedVoiceId = profileData?.voiceId || data?.selected_voice || "";
+  const liveCallsEnabled = !!data?.live_calls;
+  const measuredLatencies = (data?.voices || [])
+    .filter(v => v.status === "ready")
+    .map(v => benchResult[v.id]?.median_ms ?? v.latency_ms)
+    .filter(v => typeof v === "number");
+  const activeOmniUuid = selectedVoiceId.startsWith("omni:") ? selectedVoiceId.split(":")[2] : null;
+  const activeLatencyMs = activeOmniUuid
+    ? (benchResult[activeOmniUuid]?.median_ms ?? data?.voices?.find(v => v.id === activeOmniUuid)?.latency_ms ?? null)
+    : (measuredLatencies.length ? Math.max(...measuredLatencies) : null);
+  const liveCallsTooSlow = typeof activeLatencyMs === "number" && activeLatencyMs > 3000;
+  const omniLastError = profileData?.omniLastError || null;
 
   useEffect(() => {
     if (recorder.recording && recorder.seconds >= 11) recorder.stop();
@@ -123,8 +138,31 @@ export default function OmniVoiceClones({ recorder }) {
         {message && <p role="status" className="text-sm text-saffron">{message}</p>}
       </fieldset>
     </Card>
+    {omniLastError && (
+      <div role="alert" className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+        Last OmniVoice error: {omniLastError}
+      </div>
+    )}
     {!!data?.voices.length && <Card>
-      <h2 className="font-semibold">Your preview voices</h2>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="font-semibold">Your preview voices</h2>
+        <label className="flex items-center gap-2 text-xs text-dim">
+          <input
+            type="checkbox"
+            checked={liveCallsEnabled && !liveCallsTooSlow}
+            disabled={!!busy || liveCallsTooSlow}
+            onChange={e => perform("live-calls", async () => {
+              await put(`${path}/live-calls`, { enabled: e.target.checked });
+              await reload();
+            })}
+          />
+          <span>
+            {liveCallsTooSlow
+              ? `Too slow for live calls (${(activeLatencyMs / 1000).toFixed(1)} s per sentence)`
+              : "Use in live calls"}
+          </span>
+        </label>
+      </div>
       <label className="mt-3 block text-sm">Find a language
         <input type="search" className={field} placeholder="Search by name or language code"
           value={languageSearch} onChange={e => setLanguageSearch(e.target.value)} />
@@ -139,30 +177,54 @@ export default function OmniVoiceClones({ recorder }) {
       {!matches.length && <p role="status" className="mt-1 text-sm text-dim">No languages match your search.</p>}
       <label className="mt-3 block text-sm">Preview text <textarea className={field} maxLength={240}
         placeholder={`Enter text in ${languages[previewLanguage]}`} value={text} onChange={e => setText(e.target.value)} /></label>
-      {data.voices.map(voice => <div key={voice.id} className="mt-3 flex flex-wrap items-center gap-3">
-        <span className="mr-auto">{voice.name}</span>
-        <button className={button} disabled={disabled || !text.trim() || voice.status !== "ready"} onClick={() => perform(voice.id, async () => {
-          const result = await requestResponse(`${path}/${voice.id}/preview`, { method: "POST",
-            headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, language: previewLanguage }) });
-          setPlayback({ voice: voice.id, blob: await result.blob() });
-        })}>{busy === voice.id ? "Generating…" : "Preview"}</button>
-        {voice.status === "ready" && (
-          <button className={button} disabled={!!busy} onClick={() => perform("revoke", async () => {
-            await request(`${path}/${voice.id}/revoke`, { method: "POST" });
-            if (playback?.voice === voice.id) setPlayback(null);
-            setMessage("Consent revoked and reference audio/prompt removed.");
-            await reload();
-          })}>Revoke</button>
-        )}
-        <button className={button} disabled={!!busy} onClick={() => {
-          if (window.confirm(`Delete the recording and clone for ${voice.name}?`)) perform("delete", async () => {
-            const result = await del(`${path}/${voice.id}`);
-            if (playback?.voice === voice.id) setPlayback(null);
-            setMessage(result.status === "purged" ? "Voice deleted." : "Voice revoked. Retry deletion to remove remaining files.");
-            await reload();
-          });
-        }}>Delete</button>
-      </div>)}
+      {data.voices.map(voice => {
+        const omniVid = `omni:${tenantId}:${voice.id}`;
+        const isSelected = selectedVoiceId === omniVid;
+        const medianMs = benchResult[voice.id]?.median_ms ?? voice.latency_ms;
+        return <div key={voice.id} className="mt-3 flex flex-wrap items-center gap-2 border-t border-line/40 pt-3">
+          <div className="mr-auto">
+            <span className="font-medium">{voice.name}</span>
+            {isSelected && <span className="ml-2 rounded bg-aqua/20 px-2 py-0.5 text-[11px] text-aqua">Active WhatsApp voice</span>}
+            {typeof medianMs === "number" && <p className="text-xs text-dim">Median speed: {medianMs} ms ({(medianMs / 1000).toFixed(2)} s/sentence)</p>}
+          </div>
+          <button className={button} disabled={disabled || !text.trim() || voice.status !== "ready"} onClick={() => perform(voice.id, async () => {
+            const result = await requestResponse(`${path}/${voice.id}/preview`, { method: "POST",
+              headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, language: previewLanguage }) });
+            setPlayback({ voice: voice.id, blob: await result.blob() });
+          })}>{busy === voice.id ? "Generating…" : "Preview"}</button>
+          {voice.status === "ready" && (
+            <button className={button} disabled={!!busy} onClick={() => perform(`select-${voice.id}`, async () => {
+              await post("/api/voice/select", { voice_id: omniVid, name: voice.name });
+              setMessage(`Selected ${voice.name} for WhatsApp voice notes.`);
+              await Promise.all([reload(), reloadProfile()]);
+            })}>Use for WhatsApp voice notes</button>
+          )}
+          {voice.status === "ready" && (
+            <button className={button} disabled={disabled} onClick={() => perform(`bench-${voice.id}`, async () => {
+              const res = await post(`${path}/${voice.id}/benchmark`, {});
+              setBenchResult(prev => ({ ...prev, [voice.id]: res }));
+              setMessage(`Speed test median: ${res.median_ms} ms per sentence.`);
+              await reload();
+            })}>{busy === `bench-${voice.id}` ? "Testing…" : "Run speed test"}</button>
+          )}
+          {voice.status === "ready" && (
+            <button className={button} disabled={!!busy} onClick={() => perform("revoke", async () => {
+              await request(`${path}/${voice.id}/revoke`, { method: "POST" });
+              if (playback?.voice === voice.id) setPlayback(null);
+              setMessage("Consent revoked and reference audio/prompt removed.");
+              await Promise.all([reload(), reloadProfile()]);
+            })}>Revoke</button>
+          )}
+          <button className={button} disabled={!!busy} onClick={() => {
+            if (window.confirm(`Delete the recording and clone for ${voice.name}?`)) perform("delete", async () => {
+              const result = await del(`${path}/${voice.id}`);
+              if (playback?.voice === voice.id) setPlayback(null);
+              setMessage(result.status === "purged" ? "Voice deleted." : "Voice revoked. Retry deletion to remove remaining files.");
+              await Promise.all([reload(), reloadProfile()]);
+            });
+          }}>Delete</button>
+        </div>;
+      })}
       {playback && <audio controls ref={audioRef} className="mt-3 w-full" aria-label="Generated OmniVoice preview" />}
     </Card>}
   </div>;
