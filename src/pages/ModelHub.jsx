@@ -10,7 +10,7 @@ const ROUTING_MODES = [
 ];
 
 const PRESETS = [
-  { id: "free", label: "Free (₹0 Local)", tts: "edge", stt: "local", note: "Edge TTS + Faster-Whisper CPU" },
+  { id: "free", label: "No-Key (Edge + Local CPU)", tts: "edge", stt: "local", note: "Unofficial Edge TTS + Faster-Whisper CPU" },
   { id: "sarvam", label: "Sarvam Hindi", tts: "sarvam", stt: "groq", note: "Sarvam Bulbul v3 + Groq Whisper" },
   { id: "sarvam-full", label: "Sarvam TTS + STT", tts: "sarvam", stt: "sarvam-stt", note: "Sarvam Bulbul v3 + Sarvam STT" },
   { id: "cartesia", label: "Groq + Cartesia", tts: "cartesia", stt: "groq", note: "Cartesia Sonic + Groq Whisper" },
@@ -259,7 +259,7 @@ export default function ModelHub() {
             </span>
             <span className="inline-flex items-center gap-1 rounded-md bg-violet/10 px-2 py-0.5 text-[10px] font-medium text-violet-soft">
               <DollarSign className="size-2.5" />
-              {activeLlm?.cost || "Free Tier"}
+              {activeLlm?.cost || "See provider pricing"}
             </span>
           </div>
         </div>
@@ -295,7 +295,7 @@ export default function ModelHub() {
               {activeStt?.stats?.medianMs ? `p50: ${activeStt.stats.medianMs}ms` : (activeStt?.latency || "not measured")}
             </span>
             <span className="inline-flex items-center gap-1 rounded-md bg-blue-500/10 px-2 py-0.5 text-[10px] font-medium text-blue-400">
-              {activeStt?.cost || "Free Tier"}
+              {activeStt?.cost || "See provider pricing"}
             </span>
           </div>
         </div>
