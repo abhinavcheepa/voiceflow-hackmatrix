@@ -785,6 +785,12 @@ async def _clone_speak(text: str, vid: str, locale: str, prosody: dict | None = 
     across genders is where tone-colour conversion sounds worst."""
     import cloning
 
+    if not _allow_external_tts():
+        reason = "External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Edge base TTS connects to external cloud endpoints."
+        if hasattr(cloning, "_record_result"):
+            cloning._record_result(False, reason)
+        raise RuntimeError(reason)
+
     by_language = EDGE_MALE_BY_LANGUAGE if gender(vid) == "male" else EDGE_BY_LANGUAGE
     base_voice = by_language.get(locale) or by_language[DEFAULT_LANGUAGE]
     base = await _edge_speak(text, base_voice, locale, prosody=prosody)
