@@ -448,6 +448,7 @@ def health() -> dict:
         "budget": brain.budget,
         "worker": worker.state(),
         "clone": _cloning.last_result,
+        "omnivoice": omnivoice_preview.last_result,
         "push": push.configured(),
         "sseClients": events.client_count(),
         "pendingJobs": db.get_pending_jobs_count(),
@@ -1382,8 +1383,72 @@ def voice_tuning(rate: str = Body(None), pitch: str = Body(None)) -> dict:
 
 @app.post("/api/voice/select")
 def voice_select(voice_id: str = Body(...), name: str = Body(...)) -> dict:
-    voice.select(voice_id, name)
+    try:
+        voice.select(voice_id, name)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
     return voice.profile()
+
+
+@app.post("/api/voice/omnivoice/{voice_id}/benchmark")
+async def omnivoice_benchmark(
+    voice_id: str,
+    tenant: str = Depends(auth.require_strict_principal),
+) -> dict:
+    from uuid import UUID as _UUID
+    import json as _json
+    try:
+        parsed_id = str(_UUID(voice_id))
+    except Exception as e:
+        raise HTTPException(400, "Invalid OmniVoice voice_id") from e
+
+    lang = "hi"
+    try:
+        meta_path = omnivoice_preview._private_dir(tenant) / f"{parsed_id}.json"
+        if meta_path.is_file():
+            lang = (_json.loads(meta_path.read_text(encoding="utf-8")).get("language") or "hi").lower()
+    except Exception:
+        lang = "hi"
+
+    sentences = (
+        (
+            "Hello, how can I help you today?",
+            "Your appointment is confirmed for tomorrow morning.",
+            "Thank you for calling us today.",
+        )
+        if lang == "en"
+        else (
+            "Namaste, main aapki kaise madad kar sakti hoon?",
+            "Aapka appointment kal subah 10 baje confirm hai.",
+            "Dhanyavaad, phir milenge.",
+        )
+    )
+    samples_ms: list[int] = []
+    for sentence in sentences:
+        t0 = time.perf_counter()
+        try:
+            await omnivoice_preview.synthesize_voice(tenant, parsed_id, sentence, lang)
+        except omnivoice_preview.OmniVoiceError as err:
+            if err.kind in ("unavailable", "revoked"):
+                raise HTTPException(403, err.reason) from err
+            if err.kind == "missing":
+                raise HTTPException(404, err.reason) from err
+            raise HTTPException(503, err.reason) from err
+        samples_ms.append(int((time.perf_counter() - t0) * 1000))
+
+    median_ms = sorted(samples_ms)[len(samples_ms) // 2]
+    db.set_setting(f"omni_latency_ms:{parsed_id}", str(median_ms))
+    return {"voice_id": parsed_id, "samples_ms": samples_ms, "median_ms": median_ms}
+
+
+@app.put("/api/voice/omnivoice/live-calls")
+def omnivoice_live_calls_toggle(
+    enabled: bool = Body(..., embed=True),
+    tenant: str = Depends(auth.require_strict_principal),
+) -> dict:
+    _ = tenant
+    db.set_setting("omni_live_calls", "1" if enabled else "0")
+    return {"enabled": enabled, "omni_live_calls": "1" if enabled else "0"}
 
 
 @app.post("/api/voice/clone")

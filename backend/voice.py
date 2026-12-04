@@ -120,6 +120,8 @@ VOICE_SOURCE_KEY = "voice_source"  # "library" | "cloned"
 # A locally cloned voice (cloning.py) is stored as "clone:<id>" — Edge speaks the
 # words, the converter turns them into the owner's timbre.
 CLONE_PREFIX = "clone:"
+OMNI_PREFIX = "omni:"
+_OMNI_TENANT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 VOICE_GENDER_KEY = "voice_gender"  # "female" | "male"
 RATE_KEY = "voice_rate"
 PITCH_KEY = "voice_pitch"
@@ -288,21 +290,51 @@ def voice_id() -> str:
         return db.get_setting("studio_voice_id") or "default"
     chosen = db.get_setting(VOICE_ID_KEY) or os.getenv("VOICE_ID", "")
     if provider == SARVAM_MODEL:
-        if chosen and (chosen.lower() in SARVAM_SPEAKERS or chosen.startswith(CLONE_PREFIX)):
-            return chosen.lower() if not chosen.startswith(CLONE_PREFIX) else chosen
+        if chosen and (chosen.lower() in SARVAM_SPEAKERS or chosen.startswith((CLONE_PREFIX, OMNI_PREFIX))):
+            return chosen if chosen.startswith((CLONE_PREFIX, OMNI_PREFIX)) else chosen.lower()
         return SARVAM_DEFAULT_VOICE
     if chosen:
         return chosen
     return EDGE_BY_LANGUAGE[DEFAULT_LANGUAGE] if provider == EDGE_MODEL else ""
 
 
+def _parse_omni_id(vid: str) -> tuple[str, str]:
+    """Parse 'omni:<tenant>:<uuid>' into (tenant, uuid). Raises ValueError on bad format."""
+    if not vid or not vid.startswith(OMNI_PREFIX):
+        raise ValueError("Not an OmniVoice id")
+    rest = vid[len(OMNI_PREFIX):]
+    parts = rest.split(":")
+    if len(parts) != 2:
+        raise ValueError("OmniVoice id must match omni:<tenant>:<uuid>")
+    tenant, raw_uuid = parts
+    if not _OMNI_TENANT_RE.match(tenant) or not raw_uuid:
+        raise ValueError("Invalid OmniVoice tenant or id")
+    return tenant, raw_uuid
+
+
+def _omni_status(vid: str) -> tuple[bool, str | None]:
+    try:
+        import omnivoice_preview
+        unavail = omnivoice_preview.unavailable_reason()
+        last_err = omnivoice_preview.last_result.get("error")
+        if vid and vid.startswith(OMNI_PREFIX):
+            tenant, raw_uuid = _parse_omni_id(vid)
+            usable, _ = omnivoice_preview.is_voice_usable(tenant, raw_uuid)
+            return (unavail is None and usable), last_err if isinstance(last_err, str) else None
+        return (unavail is None), last_err if isinstance(last_err, str) else None
+    except Exception:
+        return False, None
+
+
 def profile() -> dict:
-    if PROVIDER == studio.TTS:
-        return {"voiceId": voice_id(), "name": db.get_setting("studio_voice_name") or "Engine default",
-                "source": "studio", "ready": True, "cloned": False, "configured": True,
-                "provider": PROVIDER, "canClone": True, "cloneMissing": None, "gender": gender(), **tuning()}
-    source = db.get_setting(VOICE_SOURCE_KEY)
     vid = voice_id()
+    omni_ready, omni_last_err = _omni_status(vid)
+    if PROVIDER == studio.TTS:
+        return {"voiceId": vid, "name": db.get_setting("studio_voice_name") or "Engine default",
+                "source": "studio", "ready": True, "cloned": False, "configured": True,
+                "provider": PROVIDER, "canClone": True, "cloneMissing": None, "gender": gender(),
+                "omniReady": omni_ready, "omniLastError": omni_last_err, **tuning()}
+    source = db.get_setting(VOICE_SOURCE_KEY)
     return {
         "voiceId": vid,
         "name": db.get_setting(VOICE_NAME_KEY) or vid,
@@ -315,6 +347,8 @@ def profile() -> dict:
         # Why local cloning can't run yet (what to install), or None.
         "cloneMissing": None if PROVIDER == "cartesia" else _clone_missing(),
         "cloneLastError": _clone_last_error(),
+        "omniReady": omni_ready,
+        "omniLastError": omni_last_err,
         "gender": gender(vid) if vid else None,
         **tuning(),
     }
@@ -362,11 +396,31 @@ def select(voice_id: str, name: str) -> None:
         db.set_setting("studio_voice_id", voice_id)
         db.set_setting("studio_voice_name", name)
         return
+    if voice_id.startswith(OMNI_PREFIX):
+        tenant, raw_uuid = _parse_omni_id(voice_id)
+        import omnivoice_preview
+        usable, reason = omnivoice_preview.is_voice_usable(tenant, raw_uuid)
+        if not usable:
+            raise ValueError(reason or "OmniVoice voice does not exist or has been revoked.")
     db.set_setting(VOICE_ID_KEY, voice_id)
     db.set_setting(VOICE_NAME_KEY, name)
-    db.set_setting(VOICE_SOURCE_KEY, "library")
+    db.set_setting(VOICE_SOURCE_KEY, "cloned" if voice_id.startswith((CLONE_PREFIX, OMNI_PREFIX)) else "library")
     db.set_setting(VOICE_GENDER_KEY, "")  # re-derive for the new voice
     db.set_setting(VOICE_GENDER_KEY, gender(voice_id))
+
+
+def on_voice_removed(vid: str) -> None:
+    """Clear saved voice and agent references when a voice clone is revoked or deleted."""
+    if not vid:
+        return
+    try:
+        if db.get_setting(VOICE_ID_KEY) == vid:
+            for key in (VOICE_ID_KEY, VOICE_NAME_KEY, VOICE_SOURCE_KEY, VOICE_GENDER_KEY):
+                db.set_setting(key, "")
+        with db.connect() as conn:
+            conn.execute("UPDATE agents SET voice_id = '' WHERE voice_id = ?", (vid,))
+    except Exception as exc:
+        log.warning("on_voice_removed cleanup error for %s: %s", vid, exc)
 
 
 def _headers() -> dict:
@@ -749,9 +803,62 @@ async def _speak_with(provider: str, text: str, vid: str, locale: str, prosody: 
     raise RuntimeError(f"Unreachable TTS provider: {provider!r}")
 
 
+async def _omni_speak(
+    provider: str,
+    text: str,
+    vid: str,
+    locale: str,
+    prosody: dict | None,
+    channel: str,
+) -> bytes:
+    import cloning
+    import omnivoice_preview
+
+    async def _fallback_base() -> bytes:
+        base_vid = _default_voice_for(provider, locale, vid)
+        return await _speak_with(provider, text, base_vid, locale, prosody)
+
+    if channel == "call" and db.get_setting("omni_live_calls") != "1":
+        omnivoice_preview._record_result(False, "omni disabled for live calls", 0)
+        log.info("OmniVoice skipped on live call (omni_live_calls disabled); using base default voice")
+        return await _fallback_base()
+
+    try:
+        tenant, raw_uuid = _parse_omni_id(vid)
+    except ValueError as err:
+        omnivoice_preview._record_result(False, str(err), 0)
+        log.warning("Invalid OmniVoice id %r (%s); using base default voice", vid, err)
+        return await _fallback_base()
+
+    timeout = float(os.getenv("OMNIVOICE_TIMEOUT_SECONDS") or 20)
+    try:
+        wav = await _timed_tts(
+            "omnivoice",
+            locale,
+            asyncio.wait_for(
+                omnivoice_preview.synthesize_voice(tenant, raw_uuid, text, locale),
+                timeout=timeout,
+            ),
+        )
+    except omnivoice_preview.OmniVoiceError as err:
+        if err.kind == "revoked":
+            on_voice_removed(vid)
+        omnivoice_preview._record_result(False, err.reason, 0)
+        log.warning("OmniVoice synthesis unavailable (%s: %s); falling back to %s default", err.kind, err.reason, provider)
+        return await _fallback_base()
+    except asyncio.TimeoutError:
+        msg = f"OmniVoice timed out after {timeout}s"
+        omnivoice_preview._record_result(False, msg, int(timeout * 1000))
+        log.warning("%s; falling back to %s default", msg, provider)
+        return await _fallback_base()
+
+    return cloning._wav_to_mp3(wav, strict=True)
+
+
 async def synthesize(text: str, language: str | None = None,
                      as_voice: str | None = None,
-                     prosody: dict | None = None) -> bytes:
+                     prosody: dict | None = None,
+                     channel: str = "call") -> bytes:
     """Speak `text`. Returns mp3 bytes.
 
     `as_voice` auditions a specific voice without changing the saved one.
@@ -783,8 +890,17 @@ async def synthesize(text: str, language: str | None = None,
     if not provider or provider in ("none", "disabled", "text-only"):
         raise RuntimeError("TTS is disabled by configuration (VOICE_PROVIDER is unset or set to none/text-only). Operating in text-only mode.")
 
-    # Clone/omni voices and VoiceStudio skip the router (single attempt).
-    if provider == studio.TTS or vid.startswith(CLONE_PREFIX) or vid.startswith("omni:"):
+    # OmniVoice, clone voices, and VoiceStudio skip the router (single path).
+    if provider != studio.TTS and vid.startswith(OMNI_PREFIX):
+        try:
+            audio = await _omni_speak(provider, text, vid, locale, effective_prosody, channel)
+            circuit_breaker.record_success()
+            return audio
+        except Exception:
+            circuit_breaker.record_failure()
+            raise
+
+    if provider == studio.TTS or vid.startswith(CLONE_PREFIX):
         try:
             audio = await _speak_with(provider, text, vid, locale, effective_prosody)
             circuit_breaker.record_success()

@@ -341,16 +341,21 @@ def convert(
                     pass
 
 
-def _wav_to_mp3(wav_bytes: bytes) -> bytes:
-    """Convert WAV bytes to MP3 bytes using pydub or return WAV if pydub/ffmpeg not found."""
+def _wav_to_mp3(wav_bytes: bytes, strict: bool = False) -> bytes:
+    """Convert WAV bytes to MP3 bytes using pydub, raising on failure when strict=True."""
     try:
         from pydub import AudioSegment
         seg = AudioSegment.from_wav(io.BytesIO(wav_bytes))
         mp3_io = io.BytesIO()
         seg.export(mp3_io, format="mp3", bitrate="128k")
-        return mp3_io.getvalue()
+        out = mp3_io.getvalue()
+        if not out:
+            raise RuntimeError("Empty MP3 output from pydub")
+        return out
     except Exception as e:
         logger.debug("pydub mp3 export fallback: %s", e)
+        if strict:
+            raise RuntimeError(f"WAV to MP3 conversion failed: {e}") from e
         return wav_bytes
 
 
