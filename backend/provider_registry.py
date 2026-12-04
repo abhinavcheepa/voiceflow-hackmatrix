@@ -187,6 +187,27 @@ PROVIDER_REGISTRY: Dict[str, Dict[str, Any]] = {
         "description": "On-device CPU inference without sending audio outside your server.",
         "eval_gate_required": False,
     },
+    "sarvam-stt": {
+        "id": "sarvam-stt",
+        "type": "stt",
+        "provider": "sarvam",
+        "name": "Sarvam AI Saaras STT",
+        "provider_display": "Sarvam AI",
+        "base_url": "https://api.sarvam.ai",
+        "key_env": "SARVAM_API_KEY",
+        "model_name": "saaras:v4",
+        "requires_nvidia": False,
+        "languages": [
+            "hi", "en", "bn", "ta", "te", "gu", "kn", "ml", "mr", "pa", "or",
+            "as", "ur", "ne", "kok", "ks", "sd", "sa", "sat", "mni", "brx", "mai", "doi",
+        ],
+        "badge": "Indic + English STT",
+        "latency": "indicative: not measured",
+        "indicative": True,
+        "cost": "Pay-as-you-go (see sarvam.ai/api-pricing)",
+        "description": "Speech-to-text transcription for 22 Indian languages and English via Sarvam AI.",
+        "eval_gate_required": False,
+    },
 }
 
 

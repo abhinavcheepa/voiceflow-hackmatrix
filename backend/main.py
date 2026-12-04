@@ -746,6 +746,17 @@ async def test_model_provider(model_id: str, request: Request) -> dict:
             elif model_id == "local":
                 if not brain._local_stt_available():
                     raise RuntimeError("faster-whisper not installed")
+            elif model_id == "sarvam-stt":
+                import io as _io, struct as _struct, wave as _wave
+                if not brain._secret("SARVAM_API_KEY"):
+                    raise RuntimeError("SARVAM_API_KEY missing")
+                buf = _io.BytesIO()
+                with _wave.open(buf, "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(16000)
+                    wf.writeframes(_struct.pack("<4800h", *([0] * 4800)))
+                await brain._transcribe_sarvam(buf.getvalue(), "test.wav", "", "hi", None)
             elif model_id == studio.ASR:
                 await studio.models()
         elif cat == "llm":
@@ -764,6 +775,9 @@ async def test_model_provider(model_id: str, request: Request) -> dict:
     except Exception as e:
         latency_ms = int((time.perf_counter() - t0) * 1000)
         safe_err = webcall.mask_error(e)[:180]
+        _k = brain._secret(entry.get("key_env") or "") if entry.get("key_env") else ""
+        if _k and _k in safe_err:
+            safe_err = safe_err.replace(_k, "***")
         try:
             db.record_provider_call(cat, model_id, False, latency_ms, error=safe_err)
         except Exception:

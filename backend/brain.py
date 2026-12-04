@@ -469,7 +469,7 @@ def _clean(text: str) -> str:
 
 def stt_backend() -> str:
     """Which transcription backend will actually run."""
-    if STT_PROVIDER in ("groq", "local", studio.ASR):
+    if STT_PROVIDER in ("groq", "local", "sarvam-stt", studio.ASR):
         return STT_PROVIDER
     return "groq" if _secret("GROQ_API_KEY", GROQ_KEY) else "local"
 
@@ -778,6 +778,17 @@ async def _run_stt(
             return "", "silence", "echoes_vocab"
         return raw_text, status, reason
 
+    if backend == "sarvam-stt":
+        raw_text = await _timed_stt(
+            backend, language, _transcribe_sarvam(audio, filename, vocab, language, fallback_language)
+        )
+        if not raw_text.strip():
+            return "", "silence", "sarvam_empty"
+        cleaned = _clean(raw_text)
+        if not cleaned:
+            return "", "silence", "sarvam_hallucination_or_degenerate"
+        return cleaned, "valid", "ok"
+
     raise RuntimeError(f"Unknown STT backend: {backend!r}")
 
 
@@ -1001,6 +1012,125 @@ async def _transcribe_groq(
     return text
 
 
+SARVAM_STT_URL = "https://api.sarvam.ai/speech-to-text"
+SARVAM_STT_MODEL = "saaras:v4"
+_INITIAL_ALLOW_EXTERNAL_STT = ALLOW_EXTERNAL_STT
+
+_SARVAM_LANG_MAP = {
+    "hi": "hi-IN", "hindi": "hi-IN", "hinglish": "hi-IN",
+    "en": "en-IN", "english": "en-IN",
+    "bn": "bn-IN", "bengali": "bn-IN",
+    "ta": "ta-IN", "tamil": "ta-IN",
+    "te": "te-IN", "telugu": "te-IN",
+    "gu": "gu-IN", "gujarati": "gu-IN",
+    "kn": "kn-IN", "kannada": "kn-IN",
+    "ml": "ml-IN", "malayalam": "ml-IN",
+    "mr": "mr-IN", "marathi": "mr-IN",
+    "pa": "pa-IN", "punjabi": "pa-IN",
+    "or": "od-IN", "od": "od-IN", "odia": "od-IN", "oriya": "od-IN",
+    "ur": "ur-IN", "urdu": "ur-IN",
+    "as": "as-IN", "assamese": "as-IN",
+    "ne": "ne-IN", "nepali": "ne-IN",
+    "kok": "kok-IN", "ks": "ks-IN", "sd": "sd-IN", "sa": "sa-IN",
+    "sat": "sat-IN", "mni": "mni-IN", "brx": "brx-IN", "mai": "mai-IN", "doi": "doi-IN",
+}
+
+_SARVAM_MIME_BY_EXT = {
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".webm": "audio/webm",
+    ".flac": "audio/flac",
+    ".aac": "audio/aac",
+    ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4",
+    ".amr": "audio/amr",
+}
+
+
+def _allow_external_stt_runtime() -> bool:
+    if bool(ALLOW_EXTERNAL_STT) != bool(_INITIAL_ALLOW_EXTERNAL_STT):
+        return bool(ALLOW_EXTERNAL_STT)
+    if "ALLOW_EXTERNAL_STT" in os.environ:
+        return os.getenv("ALLOW_EXTERNAL_STT", "false").strip().lower() in ("true", "1", "yes")
+    return bool(ALLOW_EXTERNAL_STT)
+
+
+def _sarvam_language_code(language: str | None, fallback_language: str | None = None) -> str:
+    """Map VoiceFlow language name/ISO code to Sarvam BCP-47 code or 'unknown'."""
+    raw = (language or "").strip()
+    if not raw:
+        fb = (fallback_language or "").strip()
+        if not fb:
+            return "unknown"
+        raw = fb
+    low = raw.lower()
+    if low in _SARVAM_LANG_MAP:
+        return _SARVAM_LANG_MAP[low]
+    if "-" in raw:
+        head, tail = raw.split("-", 1)
+        mapped = _SARVAM_LANG_MAP.get(head.lower())
+        if mapped:
+            return mapped
+        if head.isalpha() and len(head) in (2, 3) and tail:
+            return f"{head.lower()}-{tail.upper()}"
+    iso = to_iso_lang(raw)
+    if iso and iso in _SARVAM_LANG_MAP:
+        return _SARVAM_LANG_MAP[iso]
+    return "unknown"
+
+
+async def _transcribe_sarvam(
+    audio: bytes,
+    filename: str = "note.ogg",
+    vocab: str = "",
+    language: str | None = None,
+    fallback_language: str | None = None,
+) -> str:
+    """Speech-to-text via Sarvam AI Saaras REST API (/speech-to-text)."""
+    _ = vocab  # Sarvam STT mode='transcribe' runs cleanly without Whisper prompt vocab
+    if not _allow_external_stt_runtime():
+        raise RuntimeError("External STT disabled by policy (ALLOW_EXTERNAL_STT=false).")
+    key = _secret("SARVAM_API_KEY")
+    if not key:
+        raise RuntimeError("SARVAM_API_KEY is not configured (set it in Model Engine or backend/.env).")
+
+    ext = os.path.splitext((filename or "note.ogg").lower())[1]
+    mime = _SARVAM_MIME_BY_EXT.get(ext, "application/octet-stream")
+    lang_code = _sarvam_language_code(language, fallback_language)
+    data = {
+        "model": SARVAM_STT_MODEL,
+        "language_code": lang_code,
+        "mode": "transcribe",
+    }
+
+    try:
+        r = await http().post(
+            SARVAM_STT_URL,
+            headers={"api-subscription-key": key},
+            files={"file": (filename or "note.ogg", audio, mime)},
+            data=data,
+            timeout=30.0,
+        )
+    except httpx.TimeoutException as e:
+        raise RuntimeError("Sarvam STT timed out before responding.") from e
+    except httpx.HTTPError as e:
+        raise RuntimeError(f"Sarvam STT network error: {type(e).__name__}") from e
+
+    if r.status_code in (401, 403):
+        raise RuntimeError(f"Sarvam STT authentication failed (HTTP {r.status_code}) — check SARVAM_API_KEY.")
+    if r.status_code == 402:
+        raise RuntimeError("Sarvam STT quota or credits exhausted (HTTP 402).")
+    if r.status_code == 429:
+        raise RuntimeError("Sarvam STT rate limit exceeded (HTTP 429).")
+    if r.status_code >= 400:
+        raise RuntimeError(f"Sarvam STT request failed (HTTP {r.status_code}).")
+
+    body = r.json()
+    return (body.get("transcript") or "").strip()
+
+
 _local_model = None
 
 
@@ -1037,6 +1167,11 @@ def stt_status() -> dict:
                 "detail": "VoiceStudio transcription. Connection status is available in Voice Studio."}
     model_name = os.getenv("WHISPER_MODEL") or os.getenv("LOCAL_STT_MODEL") or "base"
     compute = os.getenv("WHISPER_COMPUTE") or "int8"
+    if backend == "sarvam-stt":
+        has_key = bool(_secret("SARVAM_API_KEY"))
+        if not has_key:
+            return {"backend": "sarvam-stt", "status": "fail", "model": SARVAM_STT_MODEL, "reason": "SARVAM_API_KEY missing"}
+        return {"backend": "sarvam-stt", "status": "ok", "model": SARVAM_STT_MODEL, "detail": f"Sarvam AI STT ({SARVAM_STT_MODEL})"}
     if backend == "groq":
         return {"backend": "groq", "status": "ok", "model": STT_MODEL, "detail": f"hosted Groq Whisper API ({STT_MODEL})"}
     if not _local_stt_available():

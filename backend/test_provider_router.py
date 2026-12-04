@@ -106,7 +106,7 @@ def test_language_filter_and_unconfigured_and_external_policy(router_db, monkeyp
     monkeypatch.setattr(brain, "ALLOW_EXTERNAL_STT", True)
     monkeypatch.setattr(brain, "stt_backend", lambda: "groq")
     stt_allowed, _ = provider_router.order("stt", "hi")
-    assert stt_allowed == ["groq", "local"]
+    assert stt_allowed == ["groq", "local", "sarvam-stt"]
 
 
 def test_no_data_behaves_like_manual(router_db, monkeypatch):

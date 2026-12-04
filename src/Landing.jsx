@@ -237,7 +237,7 @@ const flow = [
   },
   {
     icon: Mic,
-    title: "Voice cloning TTS · personalised text",
+    title: "Voice cloning TTS/STT · personalised text",
     body: "Sarvam plus your cloned voice model speaks the reply; the text generator matches your writing style.",
     tint: "text-violet-soft",
   },
