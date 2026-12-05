@@ -1416,6 +1416,33 @@ def delete_whatsapp_contact_style(phone: str, tenant_id: str = Depends(auth.requ
     return {"ok": True, "deleted": tone_adapter.delete_contact_style(norm, tenant_id=tenant_id)}
 
 
+async def _maybe_deep_sync_contact(phone: str, limit: int = 40) -> dict:
+    """Pull up to `limit` historical messages for one direct contact, rate-limited to 1/hour."""
+    norm = db.normalize_phone(phone)
+    if not norm or "@" in norm or whatsapp.PROVIDER != "web" or db.is_opted_out(norm):
+        return {"synced": False, "reason": "ineligible"}
+    key = f"tone_deep_sync_at:{norm}"
+    now_ts = int(time.time())
+    try:
+        prev_ts = int(db.get_setting(key, "0") or "0")
+    except (TypeError, ValueError):
+        prev_ts = 0
+    if prev_ts > 0 and (now_ts - prev_ts) < 3600:
+        return {"synced": False, "reason": "rate_limited"}
+    try:
+        threads = await whatsapp_web.sync_chat(norm, limit=min(40, max(1, int(limit))))
+    except Exception as exc:
+        log.warning("single-chat deep sync failed for *%s: %s", norm[-4:], type(exc).__name__)
+        return {"synced": False, "reason": "bridge_unavailable"}
+    db.set_setting(key, str(now_ts))
+    if not threads:
+        return {"synced": True, "messages": 0}
+    count, _ = await asyncio.to_thread(db.import_whatsapp_history_detailed, threads)
+    if count:
+        events.broadcast("message_update", {"history": True, "messages": count})
+    return {"synced": True, "messages": count}
+
+
 @app.post("/api/whatsapp/styles/{phone}/refresh")
 async def refresh_whatsapp_contact_style(
     phone: str,
@@ -1425,7 +1452,13 @@ async def refresh_whatsapp_contact_style(
     norm = db.normalize_phone(phone)
     if not norm or "@" in norm:
         raise HTTPException(422, "Tone learning applies to direct individual chats only")
+    need = tone_adapter._min_owner_messages()
     _, owner_cnt, _ = tone_adapter.fetch_owner_training_pairs(norm, tenant_id=tenant_id)
+    deep_sync = None
+    if owner_cnt < need:
+        deep_sync = await _maybe_deep_sync_contact(norm, limit=40)
+        if deep_sync.get("synced"):
+            _, owner_cnt, _ = tone_adapter.fetch_owner_training_pairs(norm, tenant_id=tenant_id)
     try:
         saved = await tone_adapter.refresh_contact_style(norm, tenant_id=tenant_id, force=True)
     except tone_adapter.ToneBudgetError as exc:
@@ -1433,14 +1466,14 @@ async def refresh_whatsapp_contact_style(
     except Exception as exc:
         raise HTTPException(503, f"Could not analyze contact tone: {type(exc).__name__}")
     if not saved:
-        need = tone_adapter._min_owner_messages()
         return {
             "ok": False,
             "detail": f"Need at least {need} eligible messages written by you in this chat (currently {owner_cnt}).",
             "owner_message_count": owner_cnt,
+            "deep_sync": deep_sync,
             "profile": tone_adapter.get_contact_style(norm, tenant_id=tenant_id),
         }
-    return {"ok": True, "owner_message_count": owner_cnt, "profile": saved}
+    return {"ok": True, "owner_message_count": owner_cnt, "deep_sync": deep_sync, "profile": saved}
 
 
 @app.post("/api/whatsapp/styles/{phone}/approve")
