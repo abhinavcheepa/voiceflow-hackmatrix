@@ -1014,6 +1014,7 @@ async def _transcribe_groq(
 
 SARVAM_STT_URL = "https://api.sarvam.ai/speech-to-text"
 SARVAM_STT_MODEL = "saaras:v4"
+SARVAM_STT_MAX_SECONDS = 30.0
 _INITIAL_ALLOW_EXTERNAL_STT = ALLOW_EXTERNAL_STT
 
 _SARVAM_LANG_MAP = {
@@ -1081,6 +1082,69 @@ def _sarvam_language_code(language: str | None, fallback_language: str | None = 
     return "unknown"
 
 
+def _wav_duration_seconds(audio: bytes) -> float | None:
+    """Return WAV duration in seconds, or None if bytes are not valid RIFF/WAVE."""
+    if len(audio) < 44 or audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
+        return None
+    try:
+        import wave
+
+        with wave.open(io.BytesIO(audio), "rb") as w:
+            fr = w.getframerate()
+            nf = w.getnframes()
+            if fr > 0 and nf >= 0:
+                return nf / float(fr)
+    except Exception:
+        return None
+    return None
+
+
+def _probe_duration_ffmpeg(audio: bytes, filename: str) -> float | None:
+    """Probe compressed audio duration via bundled ffmpeg; returns None if unknown."""
+    if len(audio) < 512:
+        return None
+    try:
+        import subprocess
+        import tempfile
+        import recording
+
+        exe = recording.ffmpeg_exe()
+        if not exe:
+            return None
+        ext = os.path.splitext((filename or "note.ogg").lower())[1] or ".bin"
+        if not re.fullmatch(r"\.[a-z0-9]{1,8}", ext):
+            ext = ".bin"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            clip_path = os.path.join(tmpdir, f"probe{ext}")
+            with open(clip_path, "wb") as f:
+                f.write(audio)
+            proc = subprocess.run(
+                [exe, "-hide_banner", "-i", clip_path, "-f", "null", "-"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        stderr = proc.stderr or ""
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
+        if not m:
+            times = re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
+            if times:
+                h, mn, s = times[-1]
+                return int(h) * 3600 + int(mn) * 60 + float(s)
+            return None
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    except Exception:
+        return None
+
+
+async def _audio_duration_seconds(audio: bytes, filename: str = "note.ogg") -> float | None:
+    """Measure audio duration in seconds for length-capped STT providers."""
+    wav_dur = _wav_duration_seconds(audio)
+    if wav_dur is not None:
+        return wav_dur
+    return await asyncio.to_thread(_probe_duration_ffmpeg, audio, filename)
+
+
 async def _transcribe_sarvam(
     audio: bytes,
     filename: str = "note.ogg",
@@ -1095,6 +1159,12 @@ async def _transcribe_sarvam(
     key = _secret("SARVAM_API_KEY")
     if not key:
         raise RuntimeError("SARVAM_API_KEY is not configured (set it in Model Engine or backend/.env).")
+
+    dur = await _audio_duration_seconds(audio, filename)
+    if dur is not None and dur > SARVAM_STT_MAX_SECONDS:
+        raise RuntimeError(
+            f"Audio duration {dur:.1f}s exceeds Sarvam STT max of {int(SARVAM_STT_MAX_SECONDS)}s."
+        )
 
     ext = os.path.splitext((filename or "note.ogg").lower())[1]
     mime = _SARVAM_MIME_BY_EXT.get(ext, "application/octet-stream")

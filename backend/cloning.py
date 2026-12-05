@@ -105,10 +105,26 @@ def is_available() -> bool:
     return missing() is None
 
 
+def _configure_pydub_ffmpeg() -> None:
+    """Point pydub at bundled imageio-ffmpeg when ffmpeg isn't on PATH."""
+    if shutil.which("ffmpeg"):
+        return
+    try:
+        import recording
+        from pydub import AudioSegment
+
+        exe = recording.ffmpeg_exe()
+        if exe:
+            AudioSegment.converter = exe
+    except Exception:
+        pass
+
+
 def _normalize_audio_to_wav(data: bytes) -> bytes:
     """Normalize input audio data (WebM, OGG, MP3, WAV) into standard 16kHz mono PCM WAV."""
     try:
         from pydub import AudioSegment
+        _configure_pydub_ffmpeg()
         seg = AudioSegment.from_file(io.BytesIO(data))
         seg = seg.set_channels(1).set_frame_rate(16000)
         out = io.BytesIO()
@@ -345,6 +361,7 @@ def _wav_to_mp3(wav_bytes: bytes, strict: bool = False) -> bytes:
     """Convert WAV bytes to MP3 bytes using pydub, raising on failure when strict=True."""
     try:
         from pydub import AudioSegment
+        _configure_pydub_ffmpeg()
         seg = AudioSegment.from_wav(io.BytesIO(wav_bytes))
         mp3_io = io.BytesIO()
         seg.export(mp3_io, format="mp3", bitrate="128k")
