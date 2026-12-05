@@ -1305,7 +1305,7 @@ async def whatsapp_send(to: str = Body(...), text: str = Body(...), tenant_id: s
         result = await whatsapp.send_text(to, text)
     except RuntimeError as e:
         raise HTTPException(503, str(e))
-    db.add_message(to, "us", "text", text, wa_id=whatsapp.receipt_id(result))
+    db.add_message(to, "us", "text", text, wa_id=whatsapp.receipt_id(result), origin="human_dashboard")
     events.broadcast("message_update", {"phone": to, "direction": "us"})
     return result
 

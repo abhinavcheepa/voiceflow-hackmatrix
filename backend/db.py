@@ -69,7 +69,30 @@ CREATE TABLE IF NOT EXISTS messages (
     wa_id           TEXT UNIQUE,
     created_at      TEXT NOT NULL,
     reply_status    TEXT DEFAULT NULL,
-    imported        INTEGER NOT NULL DEFAULT 0
+    imported        INTEGER NOT NULL DEFAULT 0,
+    origin          TEXT DEFAULT NULL
+);
+
+CREATE TABLE IF NOT EXISTS contact_styles (
+    tenant_id        TEXT NOT NULL DEFAULT 'default',
+    phone            TEXT NOT NULL,
+    enabled          INTEGER NOT NULL DEFAULT 1,
+    status           TEXT NOT NULL DEFAULT 'pending',
+    relationship     TEXT NOT NULL DEFAULT 'unknown',
+    formality        TEXT NOT NULL DEFAULT 'neutral',
+    address_form     TEXT NOT NULL DEFAULT '',
+    language_mix     TEXT NOT NULL DEFAULT '',
+    length_style     TEXT NOT NULL DEFAULT 'short',
+    emoji_habit      TEXT NOT NULL DEFAULT 'none',
+    slang_phrases    TEXT NOT NULL DEFAULT '[]',
+    style_summary    TEXT NOT NULL DEFAULT '',
+    example_phrases  TEXT NOT NULL DEFAULT '[]',
+    manual_override  TEXT NOT NULL DEFAULT '',
+    locked           INTEGER NOT NULL DEFAULT 0,
+    source_msg_count INTEGER NOT NULL DEFAULT 0,
+    last_msg_id      INTEGER NOT NULL DEFAULT 0,
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, phone)
 );
 
 
@@ -602,6 +625,39 @@ def _migrate(conn) -> None:
         )
         current_version = 5
 
+    if current_version < 6:
+        existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
+        if "origin" not in existing_cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN origin TEXT DEFAULT NULL")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS contact_styles (
+                tenant_id        TEXT NOT NULL DEFAULT 'default',
+                phone            TEXT NOT NULL,
+                enabled          INTEGER NOT NULL DEFAULT 1,
+                status           TEXT NOT NULL DEFAULT 'pending',
+                relationship     TEXT NOT NULL DEFAULT 'unknown',
+                formality        TEXT NOT NULL DEFAULT 'neutral',
+                address_form     TEXT NOT NULL DEFAULT '',
+                language_mix     TEXT NOT NULL DEFAULT '',
+                length_style     TEXT NOT NULL DEFAULT 'short',
+                emoji_habit      TEXT NOT NULL DEFAULT 'none',
+                slang_phrases    TEXT NOT NULL DEFAULT '[]',
+                style_summary    TEXT NOT NULL DEFAULT '',
+                example_phrases  TEXT NOT NULL DEFAULT '[]',
+                manual_override  TEXT NOT NULL DEFAULT '',
+                locked           INTEGER NOT NULL DEFAULT 0,
+                source_msg_count INTEGER NOT NULL DEFAULT 0,
+                last_msg_id      INTEGER NOT NULL DEFAULT 0,
+                updated_at       TEXT NOT NULL,
+                PRIMARY KEY (tenant_id, phone)
+            )
+        """)
+        conn.execute(
+            "INSERT INTO schema_version (version, applied_at, description) VALUES (6, ?, ?)",
+            (now, "Add messages.origin provenance column and tenant-scoped contact_styles table")
+        )
+        current_version = 6
+
 
 def init() -> None:
     # Use isolation_level=None with BEGIN IMMEDIATE to serialize concurrent startup
@@ -1013,13 +1069,48 @@ def _upsert_conversation(conn, phone, name, language, at, auto_reply):
     ).fetchone()[0]
 
 
-def import_whatsapp_history(threads: list[dict]) -> int:
-    """Commit bridge history in batches. Only a live delivery may claim a reply."""
+def _normalize_fingerprint_body(text: str | None) -> str:
+    return " ".join((text or "").strip().casefold().split())
+
+
+def is_training_text(body: str | None, kind: str = "text") -> bool:
+    """Return True only for real written text eligible for per-contact tone learning."""
+    if (kind or "text").strip().lower() != "text":
+        return False
+    text = (body or "").strip()
+    if not text:
+        return False
+    if text in ("Voice note", "[Voice note]", "[Purged: Retention policy]"):
+        return False
+    if text.startswith(("[auto-reply", "[Reply failed")):
+        return False
+    return True
+
+
+def _matches_recent_bot_message(conn, conv_id: int, body: str, when_dt: datetime) -> bool:
+    """True when a sender='us' row in this conversation matches normalized body within +/- 5 minutes."""
+    norm = _normalize_fingerprint_body(body)
+    if not norm:
+        return False
+    win_start = (when_dt - timedelta(minutes=5)).isoformat()
+    win_end = (when_dt + timedelta(minutes=5)).isoformat()
+    candidates = conn.execute(
+        """SELECT body FROM messages
+           WHERE conversation_id = ? AND sender = 'us'
+             AND created_at >= ? AND created_at <= ?""",
+        (conv_id, win_start, win_end),
+    ).fetchall()
+    return any(_normalize_fingerprint_body(r["body"]) == norm for r in candidates)
+
+
+def import_whatsapp_history_detailed(threads: list[dict]) -> tuple[int, list[str]]:
+    """Commit bridge history in batches and return (inserted_count, touched_direct_phones)."""
     import brain
     import hashlib
 
     cutoff = datetime.now(timezone.utc) - timedelta(days=get_retention_days())
     inserted = 0
+    touched_direct_phones: list[str] = []
     with connect() as conn:
         for thread in threads:
             phone = normalize_phone(thread["from"])
@@ -1031,18 +1122,26 @@ def import_whatsapp_history(threads: list[dict]) -> int:
             name = thread.get("name")
             rows = []
             for m in messages:
-                when = _parse(m["at"]).astimezone(timezone.utc)
+                when_dt = _parse(m["at"]).astimezone(timezone.utc)
                 sender = "owner" if m["sender"] in ("us", "owner") else "them"
                 kind = "voice" if m["type"] == "audio" else "text"
                 body = m["text"] or ("Voice note" if kind == "voice" else "")
                 # Older bridge versions omitted the ID for some LID messages.
                 wa_id = m.get("id") or "history-" + hashlib.sha256(
-                    repr((phone, sender, when.isoformat(), kind, body)).encode()
+                    repr((phone, sender, when_dt.isoformat(), kind, body)).encode()
                 ).hexdigest()
-                if not allowed_number and when < cutoff:
+                if not allowed_number and when_dt < cutoff:
                     body = "[Purged: Retention policy]"
-                rows.append({"sender": sender, "kind": kind, "body": body, "wa_id": wa_id,
-                             "at": when.isoformat(), "status": "imported" if allowed_number else "skipped_not_allowed"})
+                rows.append({
+                    "sender": sender,
+                    "kind": kind,
+                    "body": body,
+                    "wa_id": wa_id,
+                    "at": when_dt.isoformat(),
+                    "when_dt": when_dt,
+                    "status": "imported" if allowed_number else "skipped_not_allowed",
+                    "origin": None,
+                })
             latest = max(rows, key=lambda row: row["at"])
             conv_id = _upsert_conversation(conn, phone, name, brain.detect_language(latest["body"]),
                                            latest["at"], allowed_number)
@@ -1060,13 +1159,35 @@ def import_whatsapp_history(threads: list[dict]) -> int:
                            AND strftime('%s', created_at) = strftime('%s', :at) HAVING COUNT(*) = 1)
                        AND NOT EXISTS (SELECT 1 FROM messages WHERE wa_id = :wa_id)""", rows,
                 )
+
+            # Determine positive provenance ('human_phone') ONLY for owner rows not matching any bot row
+            for row in rows:
+                if row["sender"] == "owner":
+                    existing_wa = conn.execute(
+                        "SELECT 1 FROM messages WHERE wa_id = ? LIMIT 1", (row["wa_id"],)
+                    ).fetchone()
+                    if existing_wa:
+                        row["origin"] = None
+                    elif _matches_recent_bot_message(conn, conv_id, row["body"], row["when_dt"]):
+                        row["origin"] = "ai"
+                    else:
+                        row["origin"] = "human_phone"
+
             count = conn.executemany(
-                """INSERT INTO messages (conversation_id, sender, kind, body, wa_id, created_at, reply_status, imported, read)
-                   VALUES (:conv,:sender,:kind,:body,:wa_id,:at,:status,1,1) ON CONFLICT(wa_id) DO NOTHING""", rows,
+                """INSERT INTO messages (conversation_id, sender, kind, body, wa_id, created_at, reply_status, imported, read, origin)
+                   VALUES (:conv,:sender,:kind,:body,:wa_id,:at,:status,1,1,:origin) ON CONFLICT(wa_id) DO NOTHING""", rows,
             ).rowcount
             if count and direct:
                 _touch_contact(conn, phone, name, latest["at"])
+                if any(r["origin"] == "human_phone" for r in rows) and phone not in touched_direct_phones:
+                    touched_direct_phones.append(phone)
             inserted += count
+    return inserted, touched_direct_phones
+
+
+def import_whatsapp_history(threads: list[dict]) -> int:
+    """Commit bridge history in batches. Only a live delivery may claim a reply."""
+    inserted, _ = import_whatsapp_history_detailed(threads)
     return inserted
 
 
@@ -1074,7 +1195,7 @@ def add_message(phone: str, sender: str, kind: str, body: str, seconds: int | No
                 name: str | None = None, language: str = "Hindi", failed: bool = False,
                 at: str | None = None, wa_id: str | None = None,
                 needs_reply: bool = False, reply_status: str | None = None,
-                imported: int = 0) -> int | None:
+                imported: int = 0, origin: str | None = None) -> int | None:
     """Append a message.
 
     `at` preserves the original timestamp when importing history — without it
@@ -1091,15 +1212,16 @@ def add_message(phone: str, sender: str, kind: str, body: str, seconds: int | No
         row = conn.execute(
             """INSERT OR IGNORE INTO messages
                    (conversation_id, sender, kind, body, seconds, failed, needs_reply,
-                    wa_id, reply_status, imported, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                    wa_id, reply_status, imported, origin, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(wa_id) DO UPDATE SET
                    conversation_id = excluded.conversation_id, sender = excluded.sender, kind = excluded.kind,
                    body = excluded.body, seconds = excluded.seconds, needs_reply = excluded.needs_reply,
-                   reply_status = excluded.reply_status, imported = 0, read = 0
+                   reply_status = excluded.reply_status, imported = 0, read = 0,
+                   origin = COALESCE(excluded.origin, messages.origin)
                WHERE messages.imported = 1 AND excluded.imported = 0
                RETURNING id""",
-            (conv_id, sender, kind, body, seconds, int(failed), int(needs_reply), wa_id, reply_status, int(imported), now),
+            (conv_id, sender, kind, body, seconds, int(failed), int(needs_reply), wa_id, reply_status, int(imported), origin, now),
         ).fetchone()
         if row and "@" not in phone:
             _touch_contact(conn, phone, name, now)
@@ -1426,6 +1548,15 @@ def purge_old_non_allowed_messages(days: int | None = None) -> int:
     from datetime import timedelta
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     with connect() as conn:
+        affected = conn.execute(
+            """SELECT DISTINCT c.phone, COALESCE(c.tenant_id, 'default') AS tenant_id
+               FROM messages m
+               JOIN conversations c ON c.id = m.conversation_id
+               WHERE m.reply_status = 'skipped_not_allowed'
+                 AND m.created_at < ?
+                 AND m.body != '[Purged: Retention policy]'""",
+            (cutoff,),
+        ).fetchall()
         cur = conn.execute(
             """UPDATE messages
                SET body = '[Purged: Retention policy]'
@@ -1434,6 +1565,13 @@ def purge_old_non_allowed_messages(days: int | None = None) -> int:
                  AND body != '[Purged: Retention policy]'""",
             (cutoff,)
         )
+        for r in affected:
+            norm = normalize_phone(r["phone"])
+            if norm:
+                conn.execute(
+                    "DELETE FROM contact_styles WHERE tenant_id = ? AND phone = ?",
+                    (r["tenant_id"], norm),
+                )
         return cur.rowcount
 
 
@@ -1957,7 +2095,18 @@ def delete_booking(booking_id: int) -> None:
 
 def delete_contact(contact_id: int) -> None:
     with connect() as conn:
+        row = conn.execute(
+            "SELECT phone, COALESCE(tenant_id, 'default') AS tenant_id FROM contacts WHERE id = ?",
+            (contact_id,),
+        ).fetchone()
         conn.execute("DELETE FROM contacts WHERE id = ?", (contact_id,))
+        if row:
+            norm = normalize_phone(row["phone"])
+            if norm:
+                conn.execute(
+                    "DELETE FROM contact_styles WHERE tenant_id = ? AND phone = ?",
+                    (row["tenant_id"], norm),
+                )
 
 
 def delete_campaign(campaign_id: int) -> None:
@@ -1970,8 +2119,19 @@ def delete_campaign(campaign_id: int) -> None:
 def delete_conversation(conversation_id: int) -> None:
     """Delete a conversation and safely clean up all its messages children first."""
     with connect() as conn:
+        row = conn.execute(
+            "SELECT phone, COALESCE(tenant_id, 'default') AS tenant_id FROM conversations WHERE id = ?",
+            (conversation_id,),
+        ).fetchone()
         conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
         conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+        if row:
+            norm = normalize_phone(row["phone"])
+            if norm:
+                conn.execute(
+                    "DELETE FROM contact_styles WHERE tenant_id = ? AND phone = ?",
+                    (row["tenant_id"], norm),
+                )
 
 
 # --- adaptive learning ---------------------------------------------------
@@ -2755,8 +2915,8 @@ def delete_cloned_audio(audio_id: int, tenant_id: str = "default") -> str | None
 
 # --- opt-out / suppression list (ISSUE-15) -------------------------------
 
-def opt_out(phone: str, reason: str = "user_requested") -> None:
-    """Add phone to suppression list and disable auto_reply for this conversation."""
+def opt_out(phone: str, reason: str = "user_requested", tenant_id: str | None = None) -> None:
+    """Add phone to suppression list, disable auto_reply, and remove derived tone data."""
     norm = normalize_phone(phone)
     if not norm:
         return
@@ -2770,6 +2930,14 @@ def opt_out(phone: str, reason: str = "user_requested") -> None:
         conn.execute(
             "UPDATE conversations SET auto_reply = 0 WHERE phone = ?", (norm,)
         )
+        if tenant_id is not None:
+            clean_tenant = (tenant_id or "default").strip() or "default"
+            conn.execute(
+                "DELETE FROM contact_styles WHERE tenant_id = ? AND phone = ?",
+                (clean_tenant, norm),
+            )
+        else:
+            conn.execute("DELETE FROM contact_styles WHERE phone = ?", (norm,))
 
 
 def opt_in(phone: str) -> None:
@@ -2863,3 +3031,20 @@ def revoke_auth_session(jti: str) -> None:
             "UPDATE auth_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE jti = ?",
             (int(_time.time()), jti),
         )
+
+
+def delete_contact_style(phone: str, tenant_id: str | None = "default") -> bool:
+    """Remove derived per-contact tone data for `phone` (scoped to `tenant_id`, or all tenants if None)."""
+    norm = normalize_phone(phone)
+    if not norm:
+        return False
+    with connect() as conn:
+        if tenant_id is None:
+            cur = conn.execute("DELETE FROM contact_styles WHERE phone = ?", (norm,))
+        else:
+            clean_tenant = (tenant_id or "default").strip() or "default"
+            cur = conn.execute(
+                "DELETE FROM contact_styles WHERE tenant_id = ? AND phone = ?",
+                (clean_tenant, norm),
+            )
+        return cur.rowcount > 0
