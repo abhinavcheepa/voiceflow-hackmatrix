@@ -17,7 +17,47 @@ import {
   Bot,
 } from "lucide-react";
 import { EmptyState, ErrorNote, Waveform } from "../ui.jsx";
-import { useApi, post, put } from "../api.js";
+import { useApi, get, post, put, del } from "../api.js";
+
+function formatLanguageMix(mix) {
+  const map = {
+    hinglish_latin: "Hinglish",
+    hindi_devanagari: "Hindi",
+    english: "English",
+    mixed: "Mixed",
+  };
+  return map[mix] || "";
+}
+
+function formatToneError(err, fallback = "Action failed") {
+  const msg = String(err?.message || "");
+  if (/401|unauth|not authenticated/i.test(msg)) {
+    return "Session expired or unauthorized (401) — please sign in again.";
+  }
+  if (/429|budget|limit/i.test(msg)) {
+    return `Daily tone analysis budget reached (429) — ${msg}`;
+  }
+  return msg || fallback;
+}
+
+function toneChipLabel(toneData) {
+  if (!toneData) return "Tone";
+  const p = toneData.profile;
+  const cnt = toneData.owner_message_count ?? 0;
+  const min = toneData.min_owner_messages ?? 5;
+  if (!p) {
+    return `Need ${min} of your messages (${cnt}/${min})`;
+  }
+  const parts = [];
+  if (p.formality) {
+    parts.push(p.formality.charAt(0).toUpperCase() + p.formality.slice(1).replace(/_/g, " "));
+  }
+  if (p.address_form) parts.push(p.address_form);
+  const lang = formatLanguageMix(p.language_mix);
+  if (lang) parts.push(lang);
+  const base = parts.join(" · ") || "Tone profile";
+  return p.status === "pending" ? `${base} · Pending approval` : base;
+}
 
 /** Small switch. `on` drives the colour; the label sits outside. */
 function Toggle({ on, onChange, disabled, title }) {
@@ -245,9 +285,22 @@ export default function WhatsApp() {
   const { data: decisions, reload: reloadDecisions } = useApi("/api/whatsapp/decisions", [], 5000);
   const { data: sysInfo } = useApi("/api/system/info", null, 30000);
   const { data: agents = [] } = useApi("/api/agents", [], 0);
+  const { data: toneSettings, reload: reloadToneSettings } = useApi(
+    "/api/whatsapp/tone-settings",
+    { enabled: false, min_owner_messages: 5 },
+    0,
+  );
 
   const [selectedAgentId, setSelectedAgentId] = useState(null);
   const [agentSaving, setAgentSaving] = useState(false);
+
+  const [showTonePanel, setShowTonePanel] = useState(false);
+  const [toneData, setToneData] = useState(null);
+  const [toneNote, setToneNote] = useState("");
+  const [toneBusy, setToneBusy] = useState("");
+  const [toneNotice, setToneNotice] = useState(null);
+  const [previewInput, setPreviewInput] = useState("");
+  const [previewOut, setPreviewOut] = useState(null);
 
   const [search, setSearch] = useState("");
   const [showSettings, setShowSettings] = useState(false);
@@ -318,6 +371,35 @@ export default function WhatsApp() {
     null;
   const readOnly = active?.isGroup || active?.phone?.endsWith("@lid");
   const syncing = importing || link?.sync?.status === "syncing";
+
+  const loadContactTone = useCallback(async (phone) => {
+    if (!phone || phone.includes("@")) {
+      setToneData(null);
+      setToneNote("");
+      return;
+    }
+    try {
+      const res = await get(`/api/whatsapp/styles/${encodeURIComponent(phone)}`);
+      setToneData(res);
+      setToneNote(res?.profile?.manual_override || "");
+    } catch (err) {
+      setToneData(null);
+      setToneNotice({ type: "error", text: formatToneError(err, "Could not load contact tone") });
+    }
+  }, []);
+
+  useEffect(() => {
+    setShowTonePanel(false);
+    setToneNotice(null);
+    setPreviewInput("");
+    setPreviewOut(null);
+    if (active?.phone && !readOnly) {
+      loadContactTone(active.phone);
+    } else {
+      setToneData(null);
+      setToneNote("");
+    }
+  }, [active?.phone, readOnly, loadContactTone]);
 
   async function send() {
     if (!draft.trim() || !active || readOnly) return;
@@ -401,6 +483,29 @@ export default function WhatsApp() {
                 </option>
               ))}
             </select>
+          </div>
+
+          {/* Global Adapt to my tone toggle (default OFF) */}
+          <div className="mt-2 rounded-lg border border-line bg-panel/60 px-2.5 py-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-white">Adapt to my tone</span>
+              <Toggle
+                on={Boolean(toneSettings?.enabled)}
+                onChange={async (v) => {
+                  try {
+                    await put("/api/whatsapp/tone-settings", { enabled: v });
+                    await reloadToneSettings();
+                    if (active?.phone && !readOnly) await loadContactTone(active.phone);
+                  } catch (err) {
+                    setToneNotice({ type: "error", text: formatToneError(err, "Could not update tone setting") });
+                  }
+                }}
+                title="Adapt WhatsApp replies to how you personally chat with each approved contact"
+              />
+            </div>
+            <p className="mt-1 text-[10px] leading-tight text-dim">
+              Learns your greeting, formality, and Hinglish/English style per contact from your own texts (after your approval).
+            </p>
           </div>
 
           {/* Search bar */}
@@ -680,6 +785,24 @@ export default function WhatsApp() {
 
                 return (
                   <div className="flex shrink-0 items-center gap-3">
+                    {/* Per-contact Tone Chip */}
+                    {!readOnly && (
+                      <button
+                        type="button"
+                        onClick={() => setShowTonePanel((v) => !v)}
+                        className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium border transition ${
+                          toneData?.profile?.status === "approved"
+                            ? "border-violet/40 bg-violet/15 text-violet-200 hover:bg-violet/25"
+                            : toneData?.profile?.status === "pending"
+                              ? "border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                              : "border-line bg-panel text-dim hover:text-white"
+                        }`}
+                        title="View, customize, preview, or approve how the agent adapts to your tone for this contact"
+                      >
+                        {toneChipLabel(toneData)}
+                      </button>
+                    )}
+
                     {/* Separate Allowed state badge */}
                     {isAllowlisted ? (
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30" title="This number is present in the auto-reply allowlist">
@@ -739,6 +862,264 @@ export default function WhatsApp() {
                 );
               })()}
             </div>
+
+            {showTonePanel && !readOnly && (
+              <div className="max-h-80 overflow-y-auto border-b border-line bg-panel/70 px-5 py-3 text-xs space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-white">Adaptive Tone · {active.name}</span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                        toneData?.profile?.status === "approved"
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : toneData?.profile?.status === "pending"
+                            ? "bg-amber-500/20 text-amber-300"
+                            : "bg-white/10 text-dim"
+                      }`}
+                    >
+                      {toneData?.profile?.status || "unlearned"}
+                    </span>
+                    <span className="text-[11px] text-dim">
+                      {toneData?.owner_message_count ?? 0}/{toneData?.min_owner_messages ?? 5} owner texts
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="flex items-center gap-1.5 text-[11px] text-dim cursor-pointer">
+                      <span>Enable</span>
+                      <Toggle
+                        on={toneData?.profile ? toneData.profile.enabled !== false : true}
+                        disabled={Boolean(toneBusy)}
+                        onChange={async (v) => {
+                          setToneBusy("enable");
+                          setToneNotice(null);
+                          try {
+                            await put(`/api/whatsapp/styles/${encodeURIComponent(active.phone)}`, { enabled: v });
+                            await loadContactTone(active.phone);
+                          } catch (err) {
+                            setToneNotice({ type: "error", text: formatToneError(err) });
+                          } finally {
+                            setToneBusy("");
+                          }
+                        }}
+                      />
+                    </label>
+                    <label className="flex items-center gap-1.5 text-[11px] text-dim cursor-pointer" title="Lock profile so automatic refreshes keep your edits">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(toneData?.profile?.locked)}
+                        disabled={Boolean(toneBusy)}
+                        onChange={async (e) => {
+                          setToneBusy("lock");
+                          setToneNotice(null);
+                          try {
+                            await put(`/api/whatsapp/styles/${encodeURIComponent(active.phone)}`, { locked: e.target.checked });
+                            await loadContactTone(active.phone);
+                          } catch (err) {
+                            setToneNotice({ type: "error", text: formatToneError(err) });
+                          } finally {
+                            setToneBusy("");
+                          }
+                        }}
+                        className="rounded border-line bg-panel-2 accent-violet"
+                      />
+                      <span>Lock</span>
+                    </label>
+                    <button
+                      type="button"
+                      disabled={Boolean(toneBusy)}
+                      onClick={async () => {
+                        setToneBusy("refresh");
+                        setToneNotice(null);
+                        try {
+                          const res = await post(`/api/whatsapp/styles/${encodeURIComponent(active.phone)}/refresh`, {});
+                          await loadContactTone(active.phone);
+                          if (!res?.ok && res?.detail) {
+                            setToneNotice({ type: "info", text: res.detail });
+                          } else {
+                            setToneNotice({ type: "ok", text: "Tone re-analyzed (pending approval)." });
+                          }
+                        } catch (err) {
+                          setToneNotice({ type: "error", text: formatToneError(err, "Re-analyze failed") });
+                        } finally {
+                          setToneBusy("");
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-aqua/40 bg-aqua/10 px-2 py-1 text-[11px] font-medium text-aqua hover:bg-aqua/20 disabled:opacity-40"
+                    >
+                      <RefreshCw className={`size-3 ${toneBusy === "refresh" ? "animate-spin" : ""}`} />
+                      Re-analyze
+                    </button>
+                    {toneData?.profile && toneData.profile.status !== "approved" && (
+                      <button
+                        type="button"
+                        disabled={Boolean(toneBusy)}
+                        onClick={async () => {
+                          setToneBusy("approve");
+                          setToneNotice(null);
+                          try {
+                            await post(`/api/whatsapp/styles/${encodeURIComponent(active.phone)}/approve`, {});
+                            await loadContactTone(active.phone);
+                            setToneNotice({ type: "ok", text: "Approved for live replies." });
+                          } catch (err) {
+                            setToneNotice({ type: "error", text: formatToneError(err, "Approve failed") });
+                          } finally {
+                            setToneBusy("");
+                          }
+                        }}
+                        className="rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-40"
+                      >
+                        Approve
+                      </button>
+                    )}
+                    {toneData?.profile && (
+                      <button
+                        type="button"
+                        disabled={Boolean(toneBusy)}
+                        onClick={async () => {
+                          setToneBusy("reset");
+                          setToneNotice(null);
+                          try {
+                            await del(`/api/whatsapp/styles/${encodeURIComponent(active.phone)}`);
+                            setPreviewOut(null);
+                            await loadContactTone(active.phone);
+                            setToneNotice({ type: "ok", text: "Contact tone profile reset." });
+                          } catch (err) {
+                            setToneNotice({ type: "error", text: formatToneError(err, "Reset failed") });
+                          } finally {
+                            setToneBusy("");
+                          }
+                        }}
+                        className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {toneNotice && (
+                  <p
+                    role="status"
+                    className={`rounded px-2.5 py-1.5 text-[11px] ${
+                      toneNotice.type === "error"
+                        ? "border border-rose-500/30 bg-rose-500/10 text-rose-300"
+                        : "border border-aqua/30 bg-aqua/10 text-aqua"
+                    }`}
+                  >
+                    {toneNotice.text}
+                  </p>
+                )}
+
+                {toneData?.profile && (
+                  <div className="rounded-lg border border-line bg-panel-2/60 p-2.5 space-y-1.5">
+                    {toneData.profile.style_summary && (
+                      <p className="text-[11px] text-slate-200 leading-relaxed">{toneData.profile.style_summary}</p>
+                    )}
+                    {toneData.profile.slang_phrases?.length > 0 && (
+                      <p className="text-[10px] text-dim">
+                        Expressions: {toneData.profile.slang_phrases.map((s) => `"${s}"`).join(" · ")}
+                      </p>
+                    )}
+                    {toneData.profile.example_phrases?.length > 0 && (
+                      <div className="space-y-0.5 text-[10px] text-dim">
+                        <p className="font-medium text-slate-300">Your sample phrases:</p>
+                        {toneData.profile.example_phrases.map((p, idx) => (
+                          <p key={idx} className="truncate font-mono text-[10px] text-slate-300">
+                            “{p}”
+                          </p>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px] text-dim">
+                    <span>Manual override (wording guidance only)</span>
+                    <span>{toneNote.length}/300</span>
+                  </div>
+                  <div className="flex items-start gap-2">
+                    <textarea
+                      rows={2}
+                      maxLength={300}
+                      value={toneNote}
+                      onChange={(e) => setToneNote(e.target.value)}
+                      placeholder="Optional tone note for this contact (max 300 chars)…"
+                      className="flex-1 resize-none rounded-lg border border-line bg-panel-2 px-2.5 py-1.5 text-[11px] text-white outline-none placeholder:text-dim focus:border-violet/50"
+                    />
+                    <button
+                      type="button"
+                      disabled={Boolean(toneBusy)}
+                      onClick={async () => {
+                        setToneBusy("save_note");
+                        setToneNotice(null);
+                        try {
+                          await put(`/api/whatsapp/styles/${encodeURIComponent(active.phone)}`, {
+                            manual_override: toneNote.trim(),
+                          });
+                          await loadContactTone(active.phone);
+                          setToneNotice({ type: "ok", text: "Manual override saved." });
+                        } catch (err) {
+                          setToneNotice({ type: "error", text: formatToneError(err, "Save failed") });
+                        } finally {
+                          setToneBusy("");
+                        }
+                      }}
+                      className="rounded-lg bg-violet px-3 py-1.5 text-[11px] font-medium text-white hover:bg-violet-soft disabled:opacity-40"
+                    >
+                      Save
+                    </button>
+                  </div>
+                </div>
+
+                {/* Preview Box: compare withoutTone vs withTone */}
+                <div className="space-y-1.5 border-t border-line/50 pt-2">
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={previewInput}
+                      onChange={(e) => setPreviewInput(e.target.value)}
+                      placeholder="Preview: type a sample customer message…"
+                      className="flex-1 rounded-lg border border-line bg-panel-2 px-2.5 py-1.5 text-[11px] text-white outline-none placeholder:text-dim focus:border-violet/50"
+                    />
+                    <button
+                      type="button"
+                      disabled={Boolean(toneBusy) || !previewInput.trim()}
+                      onClick={async () => {
+                        setToneBusy("preview");
+                        setToneNotice(null);
+                        try {
+                          const res = await post(`/api/whatsapp/styles/${encodeURIComponent(active.phone)}/preview`, {
+                            message: previewInput.trim(),
+                          });
+                          setPreviewOut(res);
+                        } catch (err) {
+                          setToneNotice({ type: "error", text: formatToneError(err, "Preview failed") });
+                        } finally {
+                          setToneBusy("");
+                        }
+                      }}
+                      className="rounded-lg border border-violet/40 bg-violet/15 px-3 py-1.5 text-[11px] font-medium text-violet-200 hover:bg-violet/25 disabled:opacity-40"
+                    >
+                      {toneBusy === "preview" ? "Testing…" : "Preview"}
+                    </button>
+                  </div>
+                  {previewOut && (
+                    <div className="grid gap-2 md:grid-cols-2">
+                      <div className="rounded border border-line bg-panel-2 p-2">
+                        <p className="text-[10px] font-semibold text-dim">Without tone</p>
+                        <p className="mt-1 text-[11px] text-slate-200">{previewOut.withoutTone}</p>
+                      </div>
+                      <div className="rounded border border-violet/40 bg-violet/10 p-2">
+                        <p className="text-[10px] font-semibold text-violet-200">With tone</p>
+                        <p className="mt-1 text-[11px] text-white">{previewOut.withTone}</p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
 
             <ThreadMessages key={active.id} id={active.id} />
 
