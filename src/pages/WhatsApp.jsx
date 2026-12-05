@@ -31,8 +31,11 @@ function formatLanguageMix(mix) {
 
 function formatToneError(err, fallback = "Action failed") {
   const msg = String(err?.message || "");
-  if (/401|unauth|not authenticated/i.test(msg)) {
+  if (/401|unauth|not authenticated|missing or invalid api token/i.test(msg)) {
     return "Session expired or unauthorized (401) — please sign in again.";
+  }
+  if (/404|not found/i.test(msg)) {
+    return "Backend tone API not loaded (404) — restart the backend server.";
   }
   if (/429|budget|limit/i.test(msg)) {
     return `Daily tone analysis budget reached (429) — ${msg}`;
@@ -298,6 +301,8 @@ export default function WhatsApp() {
   const [toneData, setToneData] = useState(null);
   const [toneNote, setToneNote] = useState("");
   const [toneBusy, setToneBusy] = useState("");
+  const [toneSettingBusy, setToneSettingBusy] = useState(false);
+  const [toneHeaderError, setToneHeaderError] = useState("");
   const [toneNotice, setToneNotice] = useState(null);
   const [previewInput, setPreviewInput] = useState("");
   const [previewOut, setPreviewOut] = useState(null);
@@ -491,13 +496,18 @@ export default function WhatsApp() {
               <span className="text-[11px] font-medium text-white">Adapt to my tone</span>
               <Toggle
                 on={Boolean(toneSettings?.enabled)}
+                disabled={toneSettingBusy}
                 onChange={async (v) => {
+                  setToneSettingBusy(true);
+                  setToneHeaderError("");
                   try {
                     await put("/api/whatsapp/tone-settings", { enabled: v });
                     await reloadToneSettings();
                     if (active?.phone && !readOnly) await loadContactTone(active.phone);
                   } catch (err) {
-                    setToneNotice({ type: "error", text: formatToneError(err, "Could not update tone setting") });
+                    setToneHeaderError(formatToneError(err, "Could not update tone setting"));
+                  } finally {
+                    setToneSettingBusy(false);
                   }
                 }}
                 title="Adapt WhatsApp replies to how you personally chat with each approved contact"
@@ -506,6 +516,11 @@ export default function WhatsApp() {
             <p className="mt-1 text-[10px] leading-tight text-dim">
               Learns your greeting, formality, and Hinglish/English style per contact from your own texts (after your approval).
             </p>
+            {toneHeaderError && (
+              <p role="alert" className="mt-1.5 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-300">
+                {toneHeaderError}
+              </p>
+            )}
           </div>
 
           {/* Search bar */}

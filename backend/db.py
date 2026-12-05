@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     phone      TEXT NOT NULL UNIQUE,
     language   TEXT NOT NULL DEFAULT 'Hindi',
     auto_reply INTEGER NOT NULL DEFAULT 1,
+    tenant_id  TEXT NOT NULL DEFAULT 'default',
     updated_at TEXT NOT NULL
 );
 
@@ -129,6 +130,7 @@ CREATE TABLE IF NOT EXISTS contacts (
     email        TEXT,
     status       TEXT NOT NULL DEFAULT 'New',
     notes        TEXT,
+    tenant_id    TEXT NOT NULL DEFAULT 'default',
     created_at   TEXT NOT NULL,
     last_seen_at TEXT NOT NULL
 );
@@ -657,6 +659,17 @@ def _migrate(conn) -> None:
             (now, "Add messages.origin provenance column and tenant-scoped contact_styles table")
         )
         current_version = 6
+
+    if current_version < 7:
+        for tbl in ("conversations", "contacts"):
+            cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})")}
+            if "tenant_id" not in cols:
+                conn.execute(f"ALTER TABLE {tbl} ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
+        conn.execute(
+            "INSERT INTO schema_version (version, applied_at, description) VALUES (7, ?, ?)",
+            (now, "Ensure conversations and contacts have tenant_id column")
+        )
+        current_version = 7
 
 
 def init() -> None:
