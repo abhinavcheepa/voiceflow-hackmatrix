@@ -174,3 +174,82 @@ def test_sarvam_stt_in_hub_and_test_route_no_key_leak(sarvam_db, monkeypatch):
     assert r_ok.status_code == 200
     assert r_ok.json()["ok"] is True
 
+
+def _make_pcm_wav(seconds: float, sr: int = 8000) -> bytes:
+    import io
+    import math
+    import struct
+    import wave
+
+    n = int(seconds * sr)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        samples = [int(4000 * math.sin(2 * math.pi * 220 * i / sr)) for i in range(n)]
+        w.writeframes(struct.pack(f"<{n}h", *samples))
+    return buf.getvalue()
+
+
+@pytest.mark.anyio
+async def test_sarvam_stt_rejects_audio_over_30s_and_falls_back(sarvam_db, monkeypatch):
+    monkeypatch.setenv("SARVAM_API_KEY", "sarvam_len_test_key")
+    monkeypatch.setenv("GROQ_API_KEY", "groq_len_test_key")
+    monkeypatch.setattr(brain, "ALLOW_EXTERNAL_STT", True)
+    monkeypatch.setattr(brain, "ALLOW_EXTERNAL_LLM", True)
+    monkeypatch.setattr(brain, "STT_PROVIDER", "sarvam-stt")
+    db.set_setting("routing_mode_stt", "manual")
+
+    sarvam_called = False
+    groq_called = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal sarvam_called, groq_called
+        if "sarvam.ai" in str(request.url):
+            sarvam_called = True
+            return httpx.Response(200, json={"transcript": "should not happen"})
+        groq_called = True
+        return httpx.Response(
+            200,
+            json={
+                "language": "hi",
+                "duration": 31.5,
+                "text": "Fallback transcript from Groq",
+                "segments": [{"text": "Fallback transcript from Groq", "no_speech_prob": 0.01}],
+            },
+        )
+
+    client = _mock_http_client(handler)
+    monkeypatch.setattr(brain, "http", lambda: client)
+
+    wav_31s = _make_pcm_wav(31.2)
+    with pytest.raises(RuntimeError, match="30s"):
+        await brain._transcribe_sarvam(wav_31s, "long.wav", language="Hindi")
+    assert sarvam_called is False
+
+    # Also test compressed OGG > 30s via ffmpeg probe
+    import subprocess
+    import recording
+
+    exe = recording.ffmpeg_exe()
+    if exe:
+        ogg_31s = subprocess.run(
+            [exe, "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=31.0", "-f", "ogg", "pipe:1"],
+            capture_output=True,
+            check=True,
+        ).stdout
+        with pytest.raises(RuntimeError, match="30s"):
+            await brain._transcribe_sarvam(ogg_31s, "long.ogg", language="Hindi")
+        assert sarvam_called is False
+
+    # Through router: Sarvam raises locally without HTTP call, router falls back to Groq
+    text, status, _ = await brain.transcribe_detailed(wav_31s, "long.wav", language="Hindi")
+    await client.aclose()
+
+    assert sarvam_called is False
+    assert groq_called is True
+    assert status == "valid"
+    assert text == "Fallback transcript from Groq"
+
+

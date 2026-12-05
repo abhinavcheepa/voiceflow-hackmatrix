@@ -50,6 +50,7 @@ def omni_live_env(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DB_PATH", test_db)
     db.init()
     voice.circuit_breaker.reset()
+    monkeypatch.setattr(whatsapp, "rate_limiter", whatsapp.WhatsAppRateLimiter())
     omnivoice_preview.last_result.update({"ok": None, "error": None, "elapsed_ms": None, "at": None})
 
     tenant = "tenant_a"
@@ -78,7 +79,7 @@ async def test_whatsapp_omni_bypasses_voice_core_and_returns_mp3(omni_live_env, 
     monkeypatch.setenv("TYPING_DELAY_MAX", "0")
 
     agent_row = db.save_agent(None, name="Priya", prompt="Helpful assistant", greeting="Namaste", language="Hindi", voice_id=omni_live_env["omni_id"], is_default=True)
-    sender = "+919876543210"
+    sender = "+919876500199"
     db.set_auto_reply_global(True)
     db.add_to_allowlist(sender)
 
