@@ -289,13 +289,15 @@ def facts_block(facts: str | None) -> str:
 
 
 def system_prompt(customer: str | None = None, agent: dict | None = None,
-                  goal: str | None = None) -> str:
+                  goal: str | None = None, tone_context: str = "") -> str:
     """The brief for WhatsApp replies.
 
     Carries the selected agent's own instructions — its timings, prices and
     rules — because without them the model has no facts and cheerfully invents
     slots and rates. `agent`/`goal` come from a thread the owner handed to a
-    specific agent; otherwise the default agent answers.
+    specific agent; otherwise the default agent answers. `tone_context`, when
+    supplied, adds per-contact phrasing/formality reference without altering
+    factual or identity guardrails.
     """
     style = db.get_setting(STYLE_KEY) or DEFAULT_STYLE
     agent = agent or db.get_agent() or {}
@@ -359,7 +361,12 @@ def system_prompt(customer: str | None = None, agent: dict | None = None,
             "- You represent the business professionally. Focus conversations on customer service.\n"
             f"{anti_fabrication}"
         )
-        emoji_rule = "- No emoji unless the customer used one first."
+        if tone_context and ("emoji_habit=rare" in tone_context or "emoji_habit=frequent" in tone_context):
+            emoji_rule = "- Match the contact-specific emoji_habit naturally without overusing emojis."
+        else:
+            emoji_rule = "- No emoji unless the customer used one first."
+
+    tone_block = f"\n\n{tone_context.strip()}" if (tone_context and tone_context.strip()) else ""
 
     return f"""You are replying to WhatsApp messages {identity_intro}
 
@@ -372,7 +379,7 @@ def system_prompt(customer: str | None = None, agent: dict | None = None,
 Language: reply in the SAME language and script the customer used. If they wrote
 Hinglish in Latin script, reply in Hinglish in Latin script. Never switch.
 
-Writing style to imitate: {style}
+Writing style to imitate: {style}{tone_block}
 
 {who}
 
