@@ -68,6 +68,10 @@ def test_migration_fresh_and_legacy_db_schema(tmp_path, monkeypatch):
         assert "origin" in cols
         assert conn.execute("SELECT origin FROM messages WHERE id = 1").fetchone()[0] is None
         assert conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='contact_styles'").fetchone()
+        conv_cols = {r[1] for r in conn.execute("PRAGMA table_info(conversations)")}
+        contact_cols = {r[1] for r in conn.execute("PRAGMA table_info(contacts)")}
+        assert "tenant_id" in conv_cols
+        assert "tenant_id" in contact_cols
 
 
 def test_bot_echo_with_and_without_wa_id_never_becomes_human_phone(prov_db):
