@@ -1572,6 +1572,10 @@ def purge_old_non_allowed_messages(days: int | None = None) -> int:
                     "DELETE FROM contact_styles WHERE tenant_id = ? AND phone = ?",
                     (r["tenant_id"], norm),
                 )
+        for r in affected:
+            norm = normalize_phone(r["phone"])
+            if norm:
+                _invalidate_tone_cache(norm, r["tenant_id"])
         return cur.rowcount
 
 
@@ -2107,6 +2111,10 @@ def delete_contact(contact_id: int) -> None:
                     "DELETE FROM contact_styles WHERE tenant_id = ? AND phone = ?",
                     (row["tenant_id"], norm),
                 )
+    if row:
+        norm = normalize_phone(row["phone"])
+        if norm:
+            _invalidate_tone_cache(norm, row["tenant_id"])
 
 
 def delete_campaign(campaign_id: int) -> None:
@@ -2132,6 +2140,10 @@ def delete_conversation(conversation_id: int) -> None:
                     "DELETE FROM contact_styles WHERE tenant_id = ? AND phone = ?",
                     (row["tenant_id"], norm),
                 )
+    if row:
+        norm = normalize_phone(row["phone"])
+        if norm:
+            _invalidate_tone_cache(norm, row["tenant_id"])
 
 
 # --- adaptive learning ---------------------------------------------------
@@ -2938,6 +2950,7 @@ def opt_out(phone: str, reason: str = "user_requested", tenant_id: str | None = 
             )
         else:
             conn.execute("DELETE FROM contact_styles WHERE phone = ?", (norm,))
+    _invalidate_tone_cache(norm, tenant_id)
 
 
 def opt_in(phone: str) -> None:
@@ -3033,6 +3046,13 @@ def revoke_auth_session(jti: str) -> None:
         )
 
 
+def _invalidate_tone_cache(phone: str | None = None, tenant_id: str | None = None) -> None:
+    import sys
+    mod = sys.modules.get("tone_adapter")
+    if mod is not None and hasattr(mod, "invalidate_style_cache"):
+        mod.invalidate_style_cache(phone, tenant_id)
+
+
 def delete_contact_style(phone: str, tenant_id: str | None = "default") -> bool:
     """Remove derived per-contact tone data for `phone` (scoped to `tenant_id`, or all tenants if None)."""
     norm = normalize_phone(phone)
@@ -3047,4 +3067,5 @@ def delete_contact_style(phone: str, tenant_id: str | None = "default") -> bool:
                 "DELETE FROM contact_styles WHERE tenant_id = ? AND phone = ?",
                 (clean_tenant, norm),
             )
-        return cur.rowcount > 0
+    _invalidate_tone_cache(norm, tenant_id)
+    return cur.rowcount > 0

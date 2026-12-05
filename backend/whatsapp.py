@@ -475,9 +475,25 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
     tools_ctx = {"phone": sender, "name": name, "channel": "whatsapp", "agent_id": agent.get("id")}
     if tier in ("T2_GENERAL_FALLBACK", "T3_BUSINESS_REFUSAL", "T3_BUSINESS_REFUSAL_OFFLINE"):
         tools_ctx = None
+    tone_context = ""
+    try:
+        import tone_adapter
+        conv_tenant = "default"
+        norm_sender = db.normalize_phone(sender)
+        if norm_sender:
+            with db.connect() as conn:
+                trow = conn.execute(
+                    "SELECT COALESCE(tenant_id, 'default') AS tenant_id FROM conversations WHERE phone = ?",
+                    (norm_sender,),
+                ).fetchone()
+                if trow and trow["tenant_id"]:
+                    conv_tenant = trow["tenant_id"]
+        tone_context = tone_adapter.style_prompt_block(sender, tenant_id=conv_tenant)
+    except Exception:
+        tone_context = ""
     answer = await brain.reply(
         sender, incoming, customer=name, kb_context=kb_context,
-        prompt=brain.system_prompt(name, agent, brief["goal"]),
+        prompt=brain.system_prompt(name, agent, brief["goal"], tone_context=tone_context),
         tools_ctx=tools_ctx,
         agent_id=agent.get("id"),
     )
