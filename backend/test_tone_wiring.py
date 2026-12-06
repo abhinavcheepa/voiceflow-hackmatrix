@@ -202,7 +202,8 @@ def test_routes_auth_tenant_isolation_budget_approve_and_preview(t3_env, monkeyp
 
     async def fake_llm(c, url, **kwargs):
         sys_p = kwargs["json"]["messages"][0]["content"]
-        if "tone extraction" in kwargs["json"]["messages"][1]["content"].lower():
+        user_p = kwargs["json"]["messages"][1]["content"]
+        if user_p.lstrip().startswith("[") or "owner" in sys_p.lower() and "style evidence" in sys_p.lower():
             return httpx.Response(200, json={"choices": [{"message": {"content": '{"relationship":"friend","formality":"casual","address_form":"bhai","slang_phrases":["haan bhai"],"example_phrases":["haan bhai done h"],"style_summary":"Casual Hinglish."}'}}]})
         # Reply generation (preview withTone vs withoutTone)
         seen_preview_prompts.append(sys_p)

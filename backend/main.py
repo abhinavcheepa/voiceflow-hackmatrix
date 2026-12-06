@@ -1063,9 +1063,12 @@ async def _store_chat_history(threads: list[dict], tasks: BackgroundTasks | None
     if count:
         events.broadcast("message_update", {"history": True, "messages": count})
     if touched_phones and tasks is not None:
-        import tone_adapter
-        if tone_adapter.is_globally_enabled():
-            tasks.add_task(tone_adapter.maybe_refresh_for_phones, touched_phones)
+        try:
+            import tone_adapter
+            if tone_adapter.is_globally_enabled():
+                tasks.add_task(tone_adapter.maybe_refresh_for_phones, touched_phones)
+        except Exception as exc:
+            log.warning("tone history refresh schedule error: %s", type(exc).__name__)
     return {"threads": len(threads), "messages": count}
 
 
@@ -1320,9 +1323,12 @@ async def whatsapp_send(
         raise HTTPException(503, str(e))
     db.add_message(to, "us", "text", text, wa_id=whatsapp.receipt_id(result), origin="human_dashboard")
     events.broadcast("message_update", {"phone": to, "direction": "us"})
-    import tone_adapter
-    if tone_adapter.is_globally_enabled():
-        tasks.add_task(tone_adapter.maybe_refresh_for_phones, [to], tenant_id)
+    try:
+        import tone_adapter
+        if tone_adapter.is_globally_enabled():
+            tasks.add_task(tone_adapter.maybe_refresh_for_phones, [to], tenant_id)
+    except Exception as exc:
+        log.warning("tone send refresh schedule error: %s", type(exc).__name__)
     return result
 
 
@@ -1437,7 +1443,11 @@ async def _maybe_deep_sync_contact(phone: str, limit: int = 40) -> dict:
     db.set_setting(key, str(now_ts))
     if not threads:
         return {"synced": True, "messages": 0}
-    count, _ = await asyncio.to_thread(db.import_whatsapp_history_detailed, threads)
+    try:
+        count, _ = await asyncio.to_thread(db.import_whatsapp_history_detailed, threads)
+    except Exception as exc:
+        log.warning("single-chat deep sync import failed for *%s: %s", norm[-4:], type(exc).__name__)
+        return {"synced": False, "reason": "import_failed"}
     if count:
         events.broadcast("message_update", {"history": True, "messages": count})
     return {"synced": True, "messages": count}
@@ -1453,17 +1463,22 @@ async def refresh_whatsapp_contact_style(
     if not norm or "@" in norm:
         raise HTTPException(422, "Tone learning applies to direct individual chats only")
     need = tone_adapter._min_owner_messages()
-    _, owner_cnt, _ = tone_adapter.fetch_owner_training_pairs(norm, tenant_id=tenant_id)
+    _, owner_cnt, _ = await asyncio.to_thread(
+        tone_adapter.fetch_owner_training_pairs, norm, tenant_id=tenant_id
+    )
     deep_sync = None
     if owner_cnt < need:
         deep_sync = await _maybe_deep_sync_contact(norm, limit=40)
         if deep_sync.get("synced"):
-            _, owner_cnt, _ = tone_adapter.fetch_owner_training_pairs(norm, tenant_id=tenant_id)
+            _, owner_cnt, _ = await asyncio.to_thread(
+                tone_adapter.fetch_owner_training_pairs, norm, tenant_id=tenant_id
+            )
     try:
         saved = await tone_adapter.refresh_contact_style(norm, tenant_id=tenant_id, force=True)
     except tone_adapter.ToneBudgetError as exc:
         raise HTTPException(429, str(exc))
     except Exception as exc:
+        log.warning("tone refresh failed for *%s: %s", norm[-4:], type(exc).__name__)
         raise HTTPException(503, f"Could not analyze contact tone: {type(exc).__name__}")
     if not saved:
         return {
