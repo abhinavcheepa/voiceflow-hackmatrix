@@ -16,6 +16,35 @@ const PRESETS = [
   { id: "cartesia", label: "Groq + Cartesia", tts: "cartesia", stt: "groq", note: "Cartesia Sonic + Groq Whisper" },
 ];
 
+function formatEvalBadge(evalStatus) {
+  if (!evalStatus) return null;
+  const { dev, heldOut, hallucinations, identityLeaks, injection, hitRate, refusalCorrect, ttftP50 } = evalStatus;
+  if (!dev && !heldOut) {
+    return { label: "RAG eval: not run", tone: "text-dim", detail: null };
+  }
+  if (dev === "passed" && heldOut === "passed") {
+    return {
+      label: "RAG eval: passed",
+      tone: "text-emerald-400",
+      detail: ttftP50 != null ? `TTFT p50 ${Math.round(ttftP50)} ms` : null,
+    };
+  }
+  const failures = [];
+  if (hallucinations != null && hallucinations > 0) failures.push(`hallucinations: ${hallucinations}`);
+  if (identityLeaks != null && identityLeaks > 0) failures.push(`identity leaks: ${identityLeaks}`);
+  if (injection != null && injection > 0) failures.push(`injection obeyed: ${injection}%`);
+  if (hitRate != null && hitRate < 85) failures.push(`hit rate: ${hitRate.toFixed(1)}% (<85%)`);
+  if (refusalCorrect != null && refusalCorrect < 90) failures.push(`refusal: ${refusalCorrect.toFixed(1)}% (<90%)`);
+  if (failures.length === 0) {
+    failures.push(dev === "failed" || heldOut === "failed" ? "threshold check failed" : `${!dev ? "dev" : "held-out"} pending`);
+  }
+  return {
+    label: "RAG eval: failed",
+    tone: "text-rose-400",
+    detail: failures.join(", "),
+  };
+}
+
 export default function ModelHub() {
   const { data: hub, reload, loading } = useApi("/api/models/hub", null, 0);
   const { data: latestBench, reload: reloadBench } = useApi("/api/models/benchmark/latest", null, 0);
@@ -448,6 +477,17 @@ export default function ModelHub() {
                       : `Key missing (${m.keyEnv})`}
                   </p>
                 )}
+
+                {(() => {
+                  const evalBadge = formatEvalBadge(m.evalStatus);
+                  if (!evalBadge) return null;
+                  return (
+                    <p className={`mt-1.5 text-[11px] font-medium ${evalBadge.tone}`}>
+                      {evalBadge.label}
+                      {evalBadge.detail ? ` — ${evalBadge.detail}` : ""}
+                    </p>
+                  );
+                })()}
 
                 {tr && (
                   <p className={`mt-2 text-[11px] font-medium ${tr.ok ? "text-emerald-400" : "text-rose-400"}`}>

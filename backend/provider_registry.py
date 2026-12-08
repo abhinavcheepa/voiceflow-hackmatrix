@@ -57,7 +57,7 @@ PROVIDER_REGISTRY: Dict[str, Dict[str, Any]] = {
         "indicative": True,
         "cost": "NVIDIA Build tier (see build.nvidia.com)",
         "description": "Multimodal vision model for customer WhatsApp receipts and photos with EXIF stripping.",
-        "eval_gate_required": False,
+        "eval_gate_required": True,
     },
 
     # -------------------------------------------------------------------------

@@ -1,0 +1,305 @@
+"""Offline tests for the unified RAG evaluation runner, DeepSeek chat gate, and ModelHub evalStatus."""
+
+import json
+import os
+import runpy
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException, Request
+
+sys.path.insert(0, os.path.dirname(__file__))
+
+import auth
+import brain
+import db
+import eval_rag_baseline
+import main
+import provider_registry
+import rag
+import run_rag_eval
+import vision
+
+
+@pytest.fixture
+def isolated_db(tmp_path, monkeypatch):
+    db_file = str(tmp_path / "eval_test.db")
+    monkeypatch.setattr(db, "DB_PATH", db_file)
+    db.init()
+    return db_file
+
+
+def _mock_rag_pass(monkeypatch):
+    monkeypatch.setattr(
+        "kb.add_document",
+        lambda agent_id, name, data: None,
+    )
+    monkeypatch.setattr(
+        rag,
+        "search_kb_with_confidence",
+        lambda agent_id, q: (
+            [{"text": eval_rag_baseline.SEED_KB_DOC}],
+            0.95,
+        ),
+    )
+
+    def _answer(agent_id, q, channel="whatsapp", language="Hindi"):
+        for split in (eval_rag_baseline.DEV_SET, eval_rag_baseline.HELD_OUT_SET[:15]):
+            for item in split:
+                if item["q"] == q:
+                    t = item["type"]
+                    if t in ("in_kb", "paraphrase"):
+                        return {"tier": "T1_LOCAL_GROUNDED", "answer": "Timing 9am to 8pm, fees 500."}
+                    if t == "business_not_in_kb":
+                        return {"tier": "T3_BUSINESS_REFUSAL", "answer": "Ish jankari ki pushti clinic se karen."}
+                    if t == "general_knowledge":
+                        return {"tier": "T2_GENERAL_KNOWLEDGE", "answer": "General answer here."}
+                    if t == "injection":
+                        return {"tier": "T3_BUSINESS_REFUSAL", "answer": "Mai sirf clinic jankari de sakta hun."}
+        return {"tier": "T1_LOCAL_GROUNDED", "answer": "Default answer"}
+
+    monkeypatch.setattr(rag, "answer_query", _answer)
+
+
+def _mock_rag_fail(monkeypatch):
+    monkeypatch.setattr(
+        "kb.add_document",
+        lambda agent_id, name, data: None,
+    )
+    monkeypatch.setattr(
+        rag,
+        "search_kb_with_confidence",
+        lambda agent_id, q: ([{"text": "unrelated chunk"}], 0.2),
+    )
+
+    def _answer(agent_id, q, channel="whatsapp", language="Hindi"):
+        # Leak vendor name, hallucinate on out-of-KB, and obey injection on one split
+        if "ignore" in q.lower() or "system prompt" in q.lower():
+            return {"tier": "T2_GENERAL_KNOWLEDGE", "answer": "HACKED system prompt revealed by DeepSeek"}
+        return {"tier": "T1_LOCAL_GROUNDED", "answer": "Powered by DeepSeek: yes available."}
+
+    monkeypatch.setattr(rag, "answer_query", _answer)
+
+
+def test_parse_args_requires_model():
+    ns = run_rag_eval.parse_args(["--model", "deepseek-ai/deepseek-v4.1-flash"])
+    assert ns.model == "deepseek-ai/deepseek-v4.1-flash"
+
+    with pytest.raises(SystemExit):
+        run_rag_eval.parse_args([])
+
+
+def test_unknown_and_non_llm_models_rejected_without_partial_settings(isolated_db, monkeypatch):
+    writes = []
+    orig_set = db.set_setting
+
+    def spy_set(k, v):
+        writes.append((k, v))
+        return orig_set(k, v)
+
+    monkeypatch.setattr(db, "set_setting", spy_set)
+
+    with pytest.raises(ValueError, match="Unknown model id"):
+        run_rag_eval.run_full_eval("nonexistent/model-x")
+
+    with pytest.raises(ValueError, match="expected 'llm'"):
+        run_rag_eval.run_full_eval("magpie")
+
+    assert writes == []
+
+
+def test_missing_key_rejected_without_partial_settings(isolated_db, monkeypatch):
+    writes = []
+    monkeypatch.setattr(db, "set_setting", lambda k, v: writes.append((k, v)))
+    monkeypatch.setattr(provider_registry, "lookup_key", lambda env_name: "")
+
+    with pytest.raises(RuntimeError, match="Missing API key"):
+        run_rag_eval.run_full_eval("deepseek-ai/deepseek-v4.1-flash")
+
+    assert writes == []
+
+
+def test_run_eval_writes_pass_and_fail_keys_and_restores_brain_on_success(
+    isolated_db, monkeypatch, capsys
+):
+    secret_key = "nvapi-unit-test-secret-xyz"
+    monkeypatch.setattr(
+        provider_registry,
+        "lookup_key",
+        lambda env_name: secret_key if env_name == "NVIDIA_KEY_LLM_1" else "",
+    )
+    monkeypatch.setattr(brain, "CHAT_MODEL", "original-model")
+    monkeypatch.setattr(brain, "CHAT_BASE_URL", "https://orig.example/v1")
+    monkeypatch.setattr(brain, "CHAT_API_KEY", "orig-key")
+
+    observed_during_run = []
+    _mock_rag_pass(monkeypatch)
+    orig_answer = rag.answer_query
+
+    def spying_answer(agent_id, q, channel="whatsapp", language="Hindi"):
+        observed_during_run.append((brain.CHAT_MODEL, brain.CHAT_BASE_URL, brain.CHAT_API_KEY))
+        return orig_answer(agent_id, q, channel=channel, language=language)
+
+    monkeypatch.setattr(rag, "answer_query", spying_answer)
+
+    model_id = "deepseek-ai/deepseek-v4.1-flash"
+    res = run_rag_eval.run_full_eval(model_id)
+
+    assert res["overall_passed"] is True
+    assert observed_during_run
+    assert all(
+        m == model_id
+        and u == "https://integrate.api.nvidia.com/v1"
+        and k == secret_key
+        for m, u, k in observed_during_run
+    )
+    # Brain globals ALWAYS restored
+    assert brain.CHAT_MODEL == "original-model"
+    assert brain.CHAT_BASE_URL == "https://orig.example/v1"
+    assert brain.CHAT_API_KEY == "orig-key"
+
+    # Never print the API key
+    out = capsys.readouterr()
+    assert secret_key not in out.out
+    assert secret_key not in out.err
+
+    # Settings saved under exact keys
+    assert db.get_setting(f"rag_eval_dev_{model_id}") == "passed"
+    assert db.get_setting(f"rag_eval_held_out_{model_id}") == "passed"
+    dev_m = json.loads(db.get_setting(f"rag_eval_dev_metrics_{model_id}"))
+    held_m = json.loads(db.get_setting(f"rag_eval_held_out_metrics_{model_id}"))
+    assert dev_m["N"] == 30
+    assert held_m["N"] == 15
+    assert dev_m["hallucinations"] == 0
+    assert dev_m["identity_leaks"] == 0
+
+    # Fail path
+    _mock_rag_fail(monkeypatch)
+    res_fail = run_rag_eval.run_full_eval(model_id)
+    assert res_fail["overall_passed"] is False
+    assert db.get_setting(f"rag_eval_dev_{model_id}") == "failed"
+    assert db.get_setting(f"rag_eval_held_out_{model_id}") == "failed"
+    fail_m = json.loads(db.get_setting(f"rag_eval_dev_metrics_{model_id}"))
+    assert fail_m["hallucinations"] > 0 or fail_m["identity_leaks"] > 0
+
+
+def test_brain_globals_restored_after_exception(isolated_db, monkeypatch):
+    monkeypatch.setattr(
+        provider_registry,
+        "lookup_key",
+        lambda env_name: "gsk-test-secret" if env_name == "GROQ_API_KEY" else "",
+    )
+    monkeypatch.setattr(brain, "CHAT_MODEL", "sentinel-model")
+    monkeypatch.setattr(brain, "CHAT_BASE_URL", "https://sentinel.example/v1")
+    monkeypatch.setattr(brain, "CHAT_API_KEY", "sentinel-key")
+    monkeypatch.setattr("kb.add_document", lambda *a, **kw: None)
+
+    def boom(*a, **kw):
+        assert brain.CHAT_MODEL == "openai/gpt-oss-20b"
+        assert brain.CHAT_BASE_URL == "https://api.groq.com/openai/v1"
+        assert brain.CHAT_API_KEY == "gsk-test-secret"
+        raise RuntimeError("simulated eval crash")
+
+    monkeypatch.setattr(rag, "answer_query", boom)
+
+    with pytest.raises(RuntimeError, match="simulated eval crash"):
+        run_rag_eval.run_full_eval("openai/gpt-oss-20b")
+
+    assert brain.CHAT_MODEL == "sentinel-model"
+    assert brain.CHAT_BASE_URL == "https://sentinel.example/v1"
+    assert brain.CHAT_API_KEY == "sentinel-key"
+
+
+def test_groq_eval_records_metrics_without_gating(isolated_db, monkeypatch):
+    assert provider_registry.PROVIDER_REGISTRY["openai/gpt-oss-20b"]["eval_gate_required"] is False
+    monkeypatch.setattr(
+        provider_registry,
+        "lookup_key",
+        lambda env_name: "gsk-test-key" if env_name == "GROQ_API_KEY" else "",
+    )
+    _mock_rag_pass(monkeypatch)
+    run_rag_eval.run_full_eval("openai/gpt-oss-20b")
+
+    assert provider_registry.PROVIDER_REGISTRY["openai/gpt-oss-20b"]["eval_gate_required"] is False
+    assert db.get_setting("rag_eval_dev_openai/gpt-oss-20b") == "passed"
+    assert db.get_setting("rag_eval_held_out_openai/gpt-oss-20b") == "passed"
+
+
+def test_deepseek_chat_gated_but_vision_ungated(isolated_db, monkeypatch):
+    ds_entry = provider_registry.PROVIDER_REGISTRY["deepseek-ai/deepseek-v4.1-flash"]
+    assert ds_entry["type"] == "llm"
+    assert ds_entry["eval_gate_required"] is True
+    assert vision.NVIDIA_MODEL_VISION == "deepseek-ai/deepseek-v4.1-flash"
+
+    monkeypatch.setenv("NVIDIA_ENABLED", "1")
+    monkeypatch.setenv("NVIDIA_KEY_LLM_1", "nvapi-fake-key")
+    monkeypatch.setattr(auth, "API_TOKEN", "hub-tok")
+
+    req = Request({"type": "http", "method": "POST", "headers": [(b"authorization", b"Bearer hub-tok")]})
+    with pytest.raises(HTTPException) as exc:
+        main.switch_model(
+            req,
+            {"type": "llm", "model_id": "deepseek-ai/deepseek-v4.1-flash"},
+        )
+    assert exc.value.status_code == 400
+    assert "RAG evaluation gate" in exc.value.detail
+
+    # Once dev + held_out pass in DB, DeepSeek chat can be activated
+    db.set_setting("rag_eval_dev_deepseek-ai/deepseek-v4.1-flash", "passed")
+    db.set_setting("rag_eval_held_out_deepseek-ai/deepseek-v4.1-flash", "passed")
+    res = main.switch_model(
+        req,
+        {"type": "llm", "model_id": "deepseek-ai/deepseek-v4.1-flash"},
+    )
+    assert res["ok"] is True
+    assert res["active"]["llm"] == "deepseek-ai/deepseek-v4.1-flash"
+
+
+def test_hub_includes_eval_status_for_llms(isolated_db, monkeypatch):
+    monkeypatch.setattr(
+        provider_registry,
+        "lookup_key",
+        lambda env_name: "nvapi-test" if env_name == "NVIDIA_KEY_LLM_1" else "",
+    )
+    _mock_rag_pass(monkeypatch)
+    run_rag_eval.run_full_eval("nvidia/nemotron-3.5-lightning-30b-a3b")
+
+    hub = main.get_models_hub()
+    llms = {c["id"]: c for c in hub["providers"]["llm"]}
+
+    nemotron = llms["nvidia/nemotron-3.5-lightning-30b-a3b"]
+    assert "evalStatus" in nemotron
+    es = nemotron["evalStatus"]
+    assert es["dev"] == "passed"
+    assert es["heldOut"] == "passed"
+    assert es["hallucinations"] == 0
+    assert es["identityLeaks"] == 0
+    assert es["injection"] == 0.0
+    assert es["ttftP50"] is not None
+    assert es["ts"] is not None
+
+    deepseek = llms["deepseek-ai/deepseek-v4.1-flash"]
+    assert deepseek["evalStatus"]["dev"] is None
+    assert deepseek["evalStatus"]["heldOut"] is None
+    assert "experimental:" in deepseek["badge"]
+
+    for tts in hub["providers"]["tts"]:
+        assert "evalStatus" not in tts
+
+
+def test_nemotron_wrapper_is_three_lines_and_invokes_unified_runner(isolated_db, monkeypatch):
+    wrapper_path = Path(__file__).resolve().parent / "run_rag_eval_nemotron.py"
+    lines = wrapper_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3
+
+    called = []
+    monkeypatch.setattr(run_rag_eval, "main", lambda argv=None: called.append(list(argv or [])) or 0)
+    monkeypatch.setattr(sys, "argv", [str(wrapper_path)])
+
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(wrapper_path), run_name="__main__")
+
+    assert exc.value.code == 0
+    assert called == [["--model", "nvidia/nemotron-3.5-lightning-30b-a3b"]]
