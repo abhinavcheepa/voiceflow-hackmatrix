@@ -328,6 +328,10 @@ When prompted for the **API Authentication Token**, paste your `API_TOKEN` from 
 
 Full guide: [docs/KAGGLE_OMNIVOICE_PIPELINE.md](docs/KAGGLE_OMNIVOICE_PIPELINE.md).
 
+### 5. Voice-Clone Quality Benchmark
+
+Run [`backend/scripts/clone_bench.py`](backend/scripts/clone_bench.py) with your own `--ref-wav` and exact `--ref-text` to benchmark cloning engines (`omnivoice,openvoice`) across OmniVoice step counts (`--steps 12,16,24,32`) and reference trim lengths (`--ref-seconds 3,6,10`) on fixed Hindi, Hinglish, English, and numeric test sentences. Each run measures synthesis latency, local Whisper `small` round-trip WER (no external STT calls unless `ALLOW_EXTERNAL_STT=true`), and SpeechBrain ECAPA speaker-embedding cosine similarity, saving all WAVs, `results.csv`, and `results.md` under gitignored `backend/recordings/benchmark/<timestamp>/` for manual listening review.
+
 ### 5. Run with Docker Compose (Production Stack)
 
 ```bash
