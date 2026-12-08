@@ -35,9 +35,23 @@ jobs:
         working-directory: wa-bridge
         run: node --test test_bridge_auth.mjs
 
-  backend-tests:
+   backend-tests:
     runs-on: ubuntu-latest
+
+    env:
+      WA_BRIDGE_TOKEN: "ci-only-wa-bridge-token-0123456789abcdef"
+
     steps:
       - uses: actions/checkout@v4
-      - run: docker compose build backend
-      - run: docker run --rm --network=none voiceflow-hackmatrix-backend:latest python -m pytest --cov=auth --cov=db --cov=main --cov-report=term-missing -v
+
+      - name: Build backend image
+        run: docker compose build backend
+
+      - name: Run backend tests
+        run: |
+          docker run --rm --network=none \
+            -e WA_BRIDGE_TOKEN \
+            voiceflow-hackmatrix-backend:latest \
+            python -m pytest \
+            --cov=auth --cov=db --cov=main \
+            --cov-report=term-missing -v
