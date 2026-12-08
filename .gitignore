@@ -37,6 +37,7 @@ docs/MITS_FE_Faculty_Database.md
 
 # call recordings, uploads and patches — customers' voices, files and diffs
 backend/recordings/
+backend/recordings/benchmark/
 recordings/
 voice-core/tests/data/*.mp3
 voice-core/tests/data/*.wav
