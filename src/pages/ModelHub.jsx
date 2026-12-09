@@ -18,15 +18,38 @@ const PRESETS = [
 
 function formatEvalBadge(evalStatus) {
   if (!evalStatus) return null;
-  const { dev, heldOut, hallucinations, identityLeaks, injection, hitRate, refusalCorrect, ttftP50 } = evalStatus;
+  const {
+    dev,
+    heldOut,
+    hallucinations,
+    identityLeaks,
+    injection,
+    hitRate,
+    refusalCorrect,
+    ttftP50,
+    errors,
+    date,
+    ts,
+  } = evalStatus;
   if (!dev && !heldOut) {
     return { label: "RAG eval: not run", tone: "text-dim", detail: null };
   }
+  const dateLabel = date || (ts ? new Date(ts * 1000).toISOString().slice(0, 10) : null);
+  if (dev === "error" || heldOut === "error") {
+    const errCount = errors ?? 0;
+    const parts = [dateLabel, `${errCount} errors`].filter(Boolean);
+    return {
+      label: "RAG eval: error",
+      tone: "text-amber-400",
+      detail: parts.join(" · "),
+    };
+  }
   if (dev === "passed" && heldOut === "passed") {
+    const parts = [dateLabel, ttftP50 != null ? `TTFT p50 ${Math.round(ttftP50)} ms` : null].filter(Boolean);
     return {
       label: "RAG eval: passed",
       tone: "text-emerald-400",
-      detail: ttftP50 != null ? `TTFT p50 ${Math.round(ttftP50)} ms` : null,
+      detail: parts.length ? parts.join(" · ") : null,
     };
   }
   const failures = [];
@@ -38,10 +61,11 @@ function formatEvalBadge(evalStatus) {
   if (failures.length === 0) {
     failures.push(dev === "failed" || heldOut === "failed" ? "threshold check failed" : `${!dev ? "dev" : "held-out"} pending`);
   }
+  const detailParts = [dateLabel, failures.join(", ")].filter(Boolean);
   return {
     label: "RAG eval: failed",
     tone: "text-rose-400",
-    detail: failures.join(", "),
+    detail: detailParts.join(" · "),
   };
 }
 
