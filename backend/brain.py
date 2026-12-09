@@ -75,6 +75,11 @@ FALLBACK_BASE_URL = os.getenv("FALLBACK_BASE_URL", "")
 FALLBACK_API_KEY = os.getenv("FALLBACK_API_KEY", "")
 FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "")
 
+# Strict single-provider override used only by offline/online evaluation scripts
+# (run_rag_eval.py). When set to {"base": ..., "key": ..., "model": ...},
+# chat_providers() returns exclusively [that dict] with no fallbacks or _secret().
+EVAL_PROVIDER_OVERRIDE: dict[str, Any] | None = None
+
 
 def _secret(name: str, fallback: str = "") -> str:
     try:
@@ -95,6 +100,8 @@ def _secret(name: str, fallback: str = "") -> str:
 def chat_providers() -> list[dict]:
     """Ordered chat endpoints to try. Each is tried in turn until one answers,
     so a provider outage degrades to the next instead of dropping the reply."""
+    if EVAL_PROVIDER_OVERRIDE is not None:
+        return [dict(EVAL_PROVIDER_OVERRIDE)]
     chat_key = _secret("CHAT_API_KEY", CHAT_API_KEY) or _secret("GROQ_API_KEY", GROQ_KEY)
     primary_base = (CHAT_BASE_URL or os.getenv("CHAT_BASE_URL", "")).rstrip("/")
     primary_model = CHAT_MODEL or os.getenv("CHAT_MODEL", "")

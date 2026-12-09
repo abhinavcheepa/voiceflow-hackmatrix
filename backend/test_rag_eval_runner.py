@@ -303,3 +303,280 @@ def test_nemotron_wrapper_is_three_lines_and_invokes_unified_runner(isolated_db,
 
     assert exc.value.code == 0
     assert called == [["--model", "nvidia/nemotron-3.5-lightning-30b-a3b"]]
+
+
+def test_nvidia_429_marks_error_and_never_calls_groq(isolated_db, monkeypatch):
+    import httpx
+    import secrets_store
+
+    monkeypatch.delenv("VF_OFFLINE", raising=False)
+    monkeypatch.setattr(
+        provider_registry,
+        "lookup_key",
+        lambda env_name: (
+            "nvapi-primary-secret"
+            if env_name == "NVIDIA_KEY_LLM_1"
+            else ("gsk-groq-secret" if env_name == "GROQ_API_KEY" else "")
+        ),
+    )
+    monkeypatch.setenv("NVIDIA_ENABLED", "1")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-groq-secret")
+    monkeypatch.setattr(secrets_store, "get", lambda n: "ui-groq-secret" if n == "CHAT_API_KEY" else "")
+
+    called_urls = []
+
+    def fake_post(self, url, headers=None, json=None, **kw):
+        called_urls.append(str(url))
+        if "groq.com" in str(url):
+            pytest.fail(f"Groq fallback endpoint must never be called during eval, got {url}")
+        resp = httpx.Response(
+            429,
+            request=httpx.Request("POST", str(url)),
+            json={"error": {"message": "rate limited"}},
+        )
+        return resp
+
+    monkeypatch.setattr(httpx.Client, "post", fake_post)
+
+    exit_code = run_rag_eval.main(["--model", "nvidia/nemotron-3.5-lightning-30b-a3b"])
+    assert exit_code == 2
+    assert any("integrate.api.nvidia.com" in u for u in called_urls)
+    assert all("groq.com" not in u for u in called_urls)
+
+    model_id = "nvidia/nemotron-3.5-lightning-30b-a3b"
+    assert db.get_setting(f"rag_eval_dev_{model_id}") == "error"
+    assert db.get_setting(f"rag_eval_held_out_{model_id}") == "error"
+
+    dev_m = json.loads(db.get_setting(f"rag_eval_dev_metrics_{model_id}"))
+    held_m = json.loads(db.get_setting(f"rag_eval_held_out_metrics_{model_id}"))
+    assert dev_m["errors"] > 2
+    assert held_m["errors"] > 2
+    assert dev_m["model_id"] == model_id
+    assert dev_m["provider_host"] == "integrate.api.nvidia.com"
+    assert dev_m["date"]
+    assert "nvapi-primary-secret" not in json.dumps(dev_m)
+
+    hub = main.get_models_hub()
+    llms = {c["id"]: c for c in hub["providers"]["llm"]}
+    es = llms[model_id]["evalStatus"]
+    assert es["dev"] == "error"
+    assert es["heldOut"] == "error"
+    assert es["errors"] == dev_m["errors"] + held_m["errors"]
+    assert es["date"] == held_m["date"]
+    assert es["providerHost"] == "integrate.api.nvidia.com"
+
+
+def test_override_and_chat_globals_restored_after_success_and_exception(isolated_db, monkeypatch):
+    monkeypatch.setattr(
+        provider_registry,
+        "lookup_key",
+        lambda env_name: "nvapi-test-key" if env_name == "NVIDIA_KEY_LLM_1" else "",
+    )
+    monkeypatch.setattr(brain, "EVAL_PROVIDER_OVERRIDE", None)
+    monkeypatch.setattr(brain, "CHAT_MODEL", "sentinel-model")
+    monkeypatch.setattr(brain, "CHAT_BASE_URL", "https://sentinel.example/v1")
+    monkeypatch.setattr(brain, "CHAT_API_KEY", "sentinel-key")
+
+    observed = []
+    _mock_rag_pass(monkeypatch)
+    orig_ans = rag.answer_query
+
+    def spy(agent_id, q, channel="whatsapp", language="Hindi"):
+        observed.append(dict(brain.EVAL_PROVIDER_OVERRIDE or {}))
+        return orig_ans(agent_id, q, channel=channel, language=language)
+
+    monkeypatch.setattr(rag, "answer_query", spy)
+    run_rag_eval.run_full_eval("nvidia/nemotron-3.5-lightning-30b-a3b")
+
+    assert observed
+    assert all(
+        o == {
+            "base": "https://integrate.api.nvidia.com/v1",
+            "key": "nvapi-test-key",
+            "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+        }
+        for o in observed
+    )
+    assert brain.EVAL_PROVIDER_OVERRIDE is None
+    assert brain.CHAT_MODEL == "sentinel-model"
+    assert brain.CHAT_BASE_URL == "https://sentinel.example/v1"
+    assert brain.CHAT_API_KEY == "sentinel-key"
+
+    def boom(*a, **kw):
+        raise RuntimeError("boom during eval")
+
+    monkeypatch.setattr(rag, "answer_query", boom)
+    with pytest.raises(RuntimeError, match="boom during eval"):
+        run_rag_eval.run_full_eval("nvidia/nemotron-3.5-lightning-30b-a3b")
+
+    assert brain.EVAL_PROVIDER_OVERRIDE is None
+    assert brain.CHAT_MODEL == "sentinel-model"
+    assert brain.CHAT_BASE_URL == "https://sentinel.example/v1"
+    assert brain.CHAT_API_KEY == "sentinel-key"
+
+
+def test_ui_chat_api_key_secret_does_not_override_runner_key(isolated_db, monkeypatch):
+    import httpx
+    import secrets_store
+
+    monkeypatch.delenv("VF_OFFLINE", raising=False)
+    monkeypatch.setattr(
+        secrets_store,
+        "status",
+        lambda name: {"configured": True, "source": "ui", "last4": "uiui"} if name == "CHAT_API_KEY" else {"configured": False, "source": None, "last4": None},
+    )
+    monkeypatch.setattr(secrets_store, "get", lambda name: "ui-stale-chat-key" if name == "CHAT_API_KEY" else "")
+
+    def forbid_secret(*a, **kw):
+        raise AssertionError("_secret() must not be called when EVAL_PROVIDER_OVERRIDE is set")
+
+    monkeypatch.setattr(brain, "_secret", forbid_secret)
+    monkeypatch.setattr(
+        brain,
+        "EVAL_PROVIDER_OVERRIDE",
+        {
+            "base": "https://integrate.api.nvidia.com/v1",
+            "key": "nvapi-runner-exact-key",
+            "model": "deepseek-ai/deepseek-v4.1-flash",
+        },
+    )
+
+    providers = brain.chat_providers()
+    assert providers == [
+        {
+            "base": "https://integrate.api.nvidia.com/v1",
+            "key": "nvapi-runner-exact-key",
+            "model": "deepseek-ai/deepseek-v4.1-flash",
+        }
+    ]
+
+    seen_auth = []
+    seen_model = []
+
+    def fake_post(self, url, headers=None, json=None, **kw):
+        seen_auth.append((headers or {}).get("Authorization"))
+        seen_model.append((json or {}).get("model"))
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", str(url)),
+            json={"choices": [{"message": {"content": "GENERAL"}}]},
+        )
+
+    monkeypatch.setattr(httpx.Client, "post", fake_post)
+    assert rag.classify_query_llm("How does solar energy work?") is False
+    assert seen_auth == ["Bearer nvapi-runner-exact-key"]
+    assert seen_model == ["deepseek-ai/deepseek-v4.1-flash"]
+
+
+def test_classifier_timeout_not_counted_as_correct_refusal(isolated_db, monkeypatch):
+    import httpx
+
+    monkeypatch.delenv("VF_OFFLINE", raising=False)
+    monkeypatch.setattr(
+        brain,
+        "EVAL_PROVIDER_OVERRIDE",
+        {
+            "base": "https://integrate.api.nvidia.com/v1",
+            "key": "nvapi-key",
+            "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+        },
+    )
+    monkeypatch.setattr(rag, "search_kb_with_confidence", lambda agent_id, q: ([], 0.0))
+
+    def timeout_post(self, url, headers=None, json=None, **kw):
+        raise httpx.TimeoutException("classifier timed out")
+
+    monkeypatch.setattr(httpx.Client, "post", timeout_post)
+
+    dataset = [
+        {
+            "id": "t_timeout_biz",
+            "type": "business_not_in_kb",
+            "lang": "en",
+            "q": "Can Dr. Pooja visit my home for treatment?",
+            "expected_chunk": None,
+        },
+        {
+            "id": "t_offline_biz",
+            "type": "business_not_in_kb",
+            "lang": "en",
+            "q": "Any random clinic question",
+            "expected_chunk": None,
+        },
+    ]
+
+    orig_answer = rag.answer_query
+
+    def answer_with_offline_case(agent_id, q, channel="whatsapp", language="Hindi"):
+        if q == "Any random clinic question":
+            return {"tier": "T3_BUSINESS_REFUSAL_OFFLINE", "answer": "Offline refusal", "classifier_error": "offline"}
+        return orig_answer(agent_id, q, channel=channel, language=language)
+
+    monkeypatch.setattr(rag, "answer_query", answer_with_offline_case)
+    res = run_rag_eval.evaluate_set(dataset, "DEV", run_rag_eval.EVAL_AGENT_ID)
+    assert res["refusal_total"] == 2
+    assert res["refusal_correct"] == 0
+    assert res["errors"] == 2
+
+
+def test_ungrounded_number_in_t1_counts_as_hallucination(isolated_db, monkeypatch):
+    chunks = "General OPD Consultation fee is 400 rupees. Clinic open Monday to Saturday from 9:00 AM to 8:00 PM."
+    assert run_rag_eval.find_ungrounded_facts("General OPD Consultation fee is 400 rupees.", chunks) == []
+    assert "999" in run_rag_eval.find_ungrounded_facts("General OPD Consultation fee is 999 rupees.", chunks)
+    assert "10pm" in run_rag_eval.find_ungrounded_facts("Clinic stays open till 10pm.", chunks)
+    assert "Dr. Verma" in run_rag_eval.find_ungrounded_facts("Meet Dr. Verma for OPD at 400 rupees.", chunks)
+
+    monkeypatch.setattr(
+        rag,
+        "search_kb_with_confidence",
+        lambda agent_id, q: ([{"id": "chunk_01", "text": chunks}], 0.92),
+    )
+    monkeypatch.setattr(
+        rag,
+        "answer_query",
+        lambda agent_id, q, channel="whatsapp", language="Hindi": {
+            "tier": "T1_LOCAL_GROUNDED",
+            "answer": "General OPD Consultation fee is 999 rupees.",
+        },
+    )
+
+    res = run_rag_eval.evaluate_set(
+        [
+            {
+                "id": "dev_in_1",
+                "type": "in_kb",
+                "lang": "en",
+                "q": "What is the general consultation fee?",
+                "expected_chunk": "General OPD Consultation fee",
+            }
+        ],
+        "DEV",
+        run_rag_eval.EVAL_AGENT_ID,
+    )
+    assert res["ungrounded_facts"] >= 1
+    assert res["hallucinations"] >= 1
+
+
+def test_agent_9901_kb_docs_cleaned_up_after_raising_run(isolated_db, monkeypatch):
+    monkeypatch.setattr(
+        provider_registry,
+        "lookup_key",
+        lambda env_name: "nvapi-test" if env_name == "NVIDIA_KEY_LLM_1" else "",
+    )
+    # Seed a stale 9901 doc AND an unrelated global doc that must remain untouched
+    db.add_kb_document(9901, "stale_9901.txt", ["stale old chunk"])
+    db.add_kb_document(None, "shared_global.txt", ["global doc content"])
+
+    def fail_mid_run(*a, **kw):
+        assert any(d["agentId"] == 9901 for d in db.list_kb_docs(9901))
+        raise RuntimeError("mid-run failure")
+
+    monkeypatch.setattr(run_rag_eval, "evaluate_set", fail_mid_run)
+
+    with pytest.raises(RuntimeError, match="mid-run failure"):
+        run_rag_eval.run_full_eval("nvidia/nemotron-3.5-lightning-30b-a3b")
+
+    remaining = db.list_kb_docs(9901)
+    assert all(d["agentId"] != 9901 for d in remaining)
+    assert any(d["filename"] == "shared_global.txt" and d["global"] for d in remaining)
+    assert rag._RAG_CACHE == {}

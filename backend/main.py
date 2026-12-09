@@ -501,9 +501,15 @@ def _read_eval_status(model_id: str) -> dict:
     held_m = _load_metrics(f"rag_eval_held_out_metrics_{model_id}")
 
     if not dev_status and dev_m:
-        dev_status = "passed" if _eval_split_passed(dev_m) else "failed"
+        if int(dev_m.get("errors") or 0) > 2:
+            dev_status = "error"
+        else:
+            dev_status = "passed" if _eval_split_passed(dev_m) else "failed"
     if not held_status and held_m:
-        held_status = "passed" if _eval_split_passed(held_m) else "failed"
+        if int(held_m.get("errors") or 0) > 2:
+            held_status = "error"
+        else:
+            held_status = "passed" if _eval_split_passed(held_m) else "failed"
 
     present = [m for m in (dev_m, held_m) if m]
     hallucinations = (
@@ -529,6 +535,19 @@ def _read_eval_status(model_id: str) -> dict:
     refusal_vals = [float(m["refusal_correct"]) for m in present if "refusal_correct" in m]
     refusal_correct = min(refusal_vals) if refusal_vals else None
 
+    errors = (
+        sum(int(m.get("errors") or 0) for m in present)
+        if any("errors" in m for m in present)
+        else None
+    )
+    ungrounded_facts = (
+        sum(int(m.get("ungrounded_facts") or 0) for m in present)
+        if any("ungrounded_facts" in m for m in present)
+        else None
+    )
+    date = held_m.get("date") or dev_m.get("date")
+    provider_host = held_m.get("provider_host") or dev_m.get("provider_host")
+
     ts_vals = [float(m["timestamp"]) for m in present if m.get("timestamp") is not None]
     ts = max(ts_vals) if ts_vals else None
 
@@ -541,6 +560,10 @@ def _read_eval_status(model_id: str) -> dict:
         "ttftP50": ttft_p50,
         "hitRate": hit_rate,
         "refusalCorrect": refusal_correct,
+        "errors": errors,
+        "ungroundedFacts": ungrounded_facts,
+        "date": date,
+        "providerHost": provider_host,
         "ts": ts,
     }
 
