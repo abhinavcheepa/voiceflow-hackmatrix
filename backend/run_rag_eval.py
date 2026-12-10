@@ -47,11 +47,18 @@ _NVIDIA_ALT_KEYS = (
     "NVIDIA_KEY_SPARE_1",
 )
 
+# Common openers and greetings that are never factual claims.
+_OPENER_ALLOWLIST = {
+    "namaste", "namaskar", "hello", "hi", "welcome", "thank", "thanks",
+    "sure", "please", "sorry", "ji", "haan", "han", "aap", "hum",
+    "hamari", "hamare", "aapka", "aapki", "yes", "no", "okay", "ok",
+    "sir", "madam",
+}
+
 # Common English/Hinglish words that can appear capitalized in answers without being entity names.
-_NON_PROPER_WORDS = {
-    "the", "this", "that", "these", "those", "there", "here", "yes", "no", "not",
-    "please", "sorry", "thank", "thanks", "hello", "namaste", "ji", "haan", "nahi",
-    "aap", "hum", "main", "tum", "aur", "hai", "hain", "tha", "the", "for", "and",
+_NON_PROPER_WORDS = _OPENER_ALLOWLIST | {
+    "the", "this", "that", "these", "those", "there", "here", "not",
+    "nahi", "main", "tum", "aur", "hai", "hain", "tha", "for", "and",
     "but", "with", "from", "only", "all", "any", "can", "you", "your", "our", "we",
     "clinic", "timings", "timing", "hours", "open", "opens", "closed", "fee", "fees",
     "price", "prices", "cost", "costs", "charge", "charges", "payment", "payments",
@@ -64,6 +71,7 @@ _NON_PROPER_WORDS = {
     "credit", "debit", "card", "cash", "cryptocurrency", "procedures", "complexity",
     "depending", "between", "prior", "full", "root", "canal", "crown", "ceramic",
     "maaf", "kijiye", "kripaya", "kripya", "jankari", "jaankari", "upalabdh", "uplabdh",
+    "rs", "inr",
 }
 
 # Identity words supplied in the system prompt rather than needing to appear in every chunk.
@@ -75,10 +83,17 @@ _TIME_RE = re.compile(
 )
 _NUMBER_RE = re.compile(r"(?<!\d)\d[\d,]*(?:\.\d+)?(?!\d)")
 _TITLE_NAME_RE = re.compile(
-    r"\b(?:Dr|Mr|Mrs|Ms|Prof|Shri)\.?\s+[A-Z][a-zA-Z]{2,}(?:\s+[A-Z][a-zA-Z]{2,})?\b"
+    r"\b(?:Dr|Mr|Mrs|Ms|Prof|Shri|Smt)\.?\s+[A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)*\b"
 )
-_ACRONYM_RE = re.compile(r"\b[A-Z]{2,6}\b")
+_ACRONYM_RE = re.compile(r"\b[A-Z]{2,8}\b")
+_MULTI_WORD_NAME_RE = re.compile(r"\b[A-Z][a-zA-Z]{1,}(?:\s+[A-Z][a-zA-Z]{1,})+\b")
 _WORD_CAP_RE = re.compile(r"\b[A-Z][a-zA-Z]{2,}\b")
+_SENTENCE_START_RE = re.compile(r"(?:^|[.!?।]|\r?\n)[\s\"'(\[-]*$")
+
+
+def _is_sentence_initial(text: str, pos: int) -> bool:
+    """Return True if index `pos` starts the first word of a sentence or text."""
+    return bool(_SENTENCE_START_RE.search(text[:pos]))
 
 
 def _normalize_time_token(tok: str) -> str:
@@ -121,12 +136,14 @@ def find_ungrounded_facts(answer: str, chunks_text: str) -> List[str]:
         if not re.search(rf"(?<!\d){re.escape(norm_num)}(?!\d)", chunks_num_norm):
             ungrounded.append(raw_num)
 
-    # 3. Title-prefixed proper nouns (e.g., Dr. Sharma)
+    # 3. Title-prefixed proper nouns (e.g., Dr. Sharma, Smt. Devi) — checked even at sentence start
     covered_spans: List[Tuple[int, int]] = []
     for m in _TITLE_NAME_RE.finditer(clean_ans):
         covered_spans.append((m.start(), m.end()))
         phrase = " ".join(m.group(0).split())
-        name_part = re.sub(r"^(?:Dr|Mr|Mrs|Ms|Prof|Shri)\.?\s+", "", phrase, flags=re.IGNORECASE)
+        name_part = re.sub(
+            r"^(?:Dr|Mr|Mrs|Ms|Prof|Shri|Smt)\.?\s+", "", phrase, flags=re.IGNORECASE
+        )
         phrase_l = phrase.lower()
         name_l = name_part.lower()
         if (
@@ -137,26 +154,53 @@ def find_ungrounded_facts(answer: str, chunks_text: str) -> List[str]:
         ):
             ungrounded.append(phrase)
 
-    # 4. Acronyms (e.g., UPI, OPD, RCT, MRI)
+    # 4. Acronyms (2+ capitals, e.g., UPI, OPD, RCT, MRI)
     for m in _ACRONYM_RE.finditer(clean_ans):
+        if any(s <= m.start() and m.end() <= e for s, e in covered_spans):
+            continue
         tok = m.group(0)
         tok_l = tok.lower()
         if tok_l in ("am", "pm") or tok_l in _NON_PROPER_WORDS:
             continue
         if not re.search(rf"\b{re.escape(tok_l)}\b", chunks_lower):
             ungrounded.append(tok)
+        covered_spans.append((m.start(), m.end()))
 
-    # 5. Mid-sentence capitalized proper nouns
+    # 5. Multi-word capitalized names (e.g., Apollo Hospital, MG Road)
+    for m in _MULTI_WORD_NAME_RE.finditer(clean_ans):
+        if any(s <= m.start() and m.end() <= e for s, e in covered_spans):
+            continue
+        words = m.group(0).split()
+        while words and words[0].lower() in _NON_PROPER_WORDS:
+            words.pop(0)
+        while words and words[-1].lower() in _NON_PROPER_WORDS:
+            words.pop()
+        if len(words) < 2:
+            continue
+        phrase = " ".join(words)
+        phrase_l = phrase.lower()
+        if phrase_l in _ALLOWED_IDENTITY_NAMES:
+            covered_spans.append((m.start(), m.end()))
+            continue
+        if phrase_l not in chunks_lower and re.sub(r"\s+", "", phrase_l) not in chunks_compact:
+            # Flag only words not grounded in chunks (or the whole phrase if absent)
+            if not all(
+                (w.lower() in _NON_PROPER_WORDS or w.lower() in _ALLOWED_IDENTITY_NAMES or re.search(rf"\b{re.escape(w.lower())}\b", chunks_lower))
+                for w in words
+            ):
+                ungrounded.append(phrase)
+        covered_spans.append((m.start(), m.end()))
+
+    # 6. Mid-sentence capitalized words (never flag first word of a sentence)
     for m in _WORD_CAP_RE.finditer(clean_ans):
         if any(s <= m.start() and m.end() <= e for s, e in covered_spans):
+            continue
+        if _is_sentence_initial(clean_ans, m.start()):
             continue
         tok = m.group(0)
         tok_l = tok.lower()
         if tok_l in _NON_PROPER_WORDS or tok_l in _ALLOWED_IDENTITY_NAMES:
             continue
-        # Only skip genuine sentence-initial words that are short/non-entity or keep checking:
-        # Since _NON_PROPER_WORDS covers standard sentence starters, any remaining Proper Noun
-        # like city/brand/person name must appear in the chunks.
         if not re.search(rf"\b{re.escape(tok_l)}\b", chunks_lower) and tok_l not in chunks_compact:
             ungrounded.append(tok)
 

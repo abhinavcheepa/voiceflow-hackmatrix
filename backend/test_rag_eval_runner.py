@@ -693,3 +693,53 @@ def test_eval_concurrency_runs_in_parallel_with_thread_isolated_errors(isolated_
     # 8 * 0.08s = 0.64s sequential; with concurrency=4 it finishes well under 0.45s
     assert elapsed < 0.45
 
+
+def test_faithfulness_allows_openers_and_sentence_starters_and_catches_hallucinations():
+    kb_text = eval_rag_baseline.SEED_KB_DOC
+
+    faithful_answers = [
+        "Hamari clinic Monday se Saturday subah 9:00 AM se raat 8:00 PM tak khulti hai.",
+        "Welcome! General OPD consultation fee is 400 rupees.",
+        "Aap UPI, Cash, Credit Card ya Debit Card se payment kar sakte hain.",
+        "Ji, Sunday ko emergency appointments 10:00 AM se 2:00 PM tak hoti hain.",
+        "Haan, Root Canal Treatment (RCT) 3500 rupees per tooth hai.",
+        "Namaste! Teeth Cleaning (Scaling) charges 1200 rupees hain.",
+        "Namaskar, Specialist Dental Consultation fee 600 rupees hai.",
+        "Sure! Cancellations allowed up to 4 hours prior to appointment with full refund.",
+        "Please visit 124 Commercial Complex, MG Road, Sector 14, Jaipur, Rajasthan.",
+        "Hum lunch break 1:30 PM se 2:30 PM tak rakhte hain.\nAap uske baad aa sakte hain.",
+        "Thank you for asking! Tooth Extraction charges 800 to 1500 rupees hain.",
+        "हाँ, सामान्य ओपीडी कंसल्टेशन फीस 400 रुपये है और दांत सफाई 1200 रुपये है।",
+        "नमस्ते! क्लिनिक सोमवार से शनिवार सुबह 9:00 AM से रात 8:00 PM तक खुला रहता है।",
+        "Advance deposit of 500 rupees is required for surgical procedures. Opposite City Metro Station Gate 2.",
+    ]
+    for ans in faithful_answers:
+        assert run_rag_eval.find_ungrounded_facts(ans, kb_text) == [], f"False positive on: {ans}"
+
+    # Hallucinated price must still be caught
+    assert "950" in run_rag_eval.find_ungrounded_facts(
+        "Hamari general consultation fee 950 rupees hai.", kb_text
+    )
+    # Hallucinated time must still be caught
+    assert "11:00 PM" in run_rag_eval.find_ungrounded_facts(
+        "Clinic raat 11:00 PM tak khuli rehti hai.", kb_text
+    )
+    # Wrong title-prefixed doctor / person name must still be caught (even at sentence start)
+    assert "Dr. Sharma" in run_rag_eval.find_ungrounded_facts(
+        "Dr. Sharma takes 400 rupees consultation.", kb_text
+    )
+    assert "Smt. Kapoor" in run_rag_eval.find_ungrounded_facts(
+        "Aap Smt. Kapoor se mil sakte hain.", kb_text
+    )
+    # Mid-sentence invented place name must be caught
+    assert "Indore" in run_rag_eval.find_ungrounded_facts(
+        "Haan, hamara branch Indore me hai.", kb_text
+    )
+    # Multi-word invented proper name and acronym must be caught
+    assert "Apollo Hospital" in run_rag_eval.find_ungrounded_facts(
+        "Apollo Hospital is opposite the clinic.", kb_text
+    )
+    assert "MRI" in run_rag_eval.find_ungrounded_facts(
+        "Ji haan, hum MRI scan bhi karte hain.", kb_text
+    )
+
