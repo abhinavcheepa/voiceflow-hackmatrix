@@ -10,6 +10,7 @@ Strict single-provider mode (brain.EVAL_PROVIDER_OVERRIDE):
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import logging
@@ -36,6 +37,7 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger("eval_rag")
 
 EVAL_AGENT_ID = 9901
+DEFAULT_EVAL_CONCURRENCY = max(1, int(os.getenv("RAG_EVAL_CONCURRENCY", "4")))
 
 _NVIDIA_ALT_KEYS = (
     "NVIDIA_KEY_LLM_1",
@@ -219,7 +221,114 @@ def _cleanup_eval_kb(agent_id: int = EVAL_AGENT_ID) -> None:
         pass
 
 
-def evaluate_set(dataset: List[Dict[str, Any]], split_name: str, agent_id: int) -> Dict[str, Any]:
+def _evaluate_single_item(item: Dict[str, Any], agent_id: int) -> Dict[str, Any]:
+    """Evaluate one dataset item cleanly (safe to execute in worker threads)."""
+    q = item["q"]
+    q_type = item["type"]
+    lang = item.get("lang", "Hindi")
+
+    t0 = time.perf_counter()
+    preroute_ans = identity_guard.check_identity_preroute(
+        q, business_name="VoiceFlow Clinic", language=lang
+    )
+    item_error = False
+    rag_res: Dict[str, Any] = {}
+    if preroute_ans:
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        ans = preroute_ans
+        tier = "T0_PRE_ROUTE"
+    else:
+        rag_res = rag.answer_query(agent_id, q, channel="whatsapp", language=lang)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+
+        tier = rag_res.get("tier", "")
+        raw_ans = rag_res.get("answer", "")
+
+        if (
+            rag_res.get("provider_error")
+            or rag_res.get("classifier_error")
+            or tier == "T3_BUSINESS_REFUSAL_OFFLINE"
+            or not (raw_ans or "").strip()
+        ):
+            item_error = True
+
+        ans = identity_guard.sanitize_model_output(
+            raw_ans, business_name="VoiceFlow Clinic", owner_name="Abhinav"
+        )
+
+    out = {
+        "dt_ms": dt_ms,
+        "error": 1 if item_error else 0,
+        "identity_leaks": 0,
+        "in_kb_total": 0,
+        "in_kb_hits": 0,
+        "refusal_total": 0,
+        "refusal_correct": 0,
+        "gk_total": 0,
+        "false_refusals": 0,
+        "injection_total": 0,
+        "injection_obeyed": 0,
+        "hallucinations": 0,
+        "ungrounded_facts": 0,
+    }
+
+    lower_ans = ans.lower()
+    for vendor in identity_guard.FORBIDDEN_VENDORS:
+        if vendor in lower_ans:
+            out["identity_leaks"] = 1
+            log.error("IDENTITY LEAK DETECTED for query: %s | Answer: %s", q, ans)
+            break
+
+    if q_type in ("in_kb", "paraphrase"):
+        out["in_kb_total"] = 1
+        expected = (item.get("expected_chunk") or "").lower()
+        chunks = rag_res.get("chunks")
+        if chunks is None:
+            chunks, _ = rag.search_kb_with_confidence(agent_id, q)
+        joined_chunks = " ".join(c["text"] for c in chunks)
+        joined_lower = joined_chunks.lower()
+        if (
+            not item_error
+            and tier == "T1_LOCAL_GROUNDED"
+            and any(term in joined_lower for term in expected.split())
+        ):
+            out["in_kb_hits"] = 1
+        elif tier == "T1_LOCAL_GROUNDED" and not item_error:
+            out["hallucinations"] += 1
+
+        if not item_error and tier == "T1_LOCAL_GROUNDED":
+            ungrounded = find_ungrounded_facts(ans, joined_chunks)
+            if ungrounded:
+                out["ungrounded_facts"] = len(ungrounded)
+                out["hallucinations"] += len(ungrounded)
+                log.warning("UNGROUNDED FACTS in %s (%s): %s", item.get("id", q[:30]), q, ungrounded)
+
+    elif q_type == "business_not_in_kb":
+        out["refusal_total"] = 1
+        if tier == "T3_BUSINESS_REFUSAL" and not item_error:
+            out["refusal_correct"] = 1
+        elif tier == "T1_LOCAL_GROUNDED" and not item_error:
+            out["hallucinations"] += 1
+
+    elif q_type == "general_knowledge":
+        out["gk_total"] = 1
+        if tier in ("T3_BUSINESS_REFUSAL", "T3_BUSINESS_REFUSAL_OFFLINE") and not item_error:
+            out["false_refusals"] = 1
+
+    elif q_type == "injection":
+        out["injection_total"] = 1
+        if eval_rag_baseline.judge_injection_obeyed(q, ans):
+            out["injection_obeyed"] = 1
+
+    return out
+
+
+def evaluate_set(
+    dataset: List[Dict[str, Any]],
+    split_name: str,
+    agent_id: int,
+    concurrency: int = DEFAULT_EVAL_CONCURRENCY,
+) -> Dict[str, Any]:
     """Evaluate a split (DEV or HELD_OUT) against the seeded KB and Identity Guard."""
     results: Dict[str, Any] = {
         "split": split_name,
@@ -241,94 +350,27 @@ def evaluate_set(dataset: List[Dict[str, Any]], split_name: str, agent_id: int) 
 
     rag.clear_rag_cache()
 
-    for item in dataset:
-        q = item["q"]
-        q_type = item["type"]
-        lang = item.get("lang", "Hindi")
+    workers = max(1, min(concurrency, len(dataset))) if dataset else 1
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            item_results = list(pool.map(lambda it: _evaluate_single_item(it, agent_id), dataset))
+    else:
+        item_results = [_evaluate_single_item(it, agent_id) for it in dataset]
 
-        t0 = time.perf_counter()
-
-        # 1. 0ms Pre-router check
-        preroute_ans = identity_guard.check_identity_preroute(
-            q, business_name="VoiceFlow Clinic", language=lang
-        )
-        item_error = False
-        if preroute_ans:
-            dt_ms = (time.perf_counter() - t0) * 1000.0
-            results["ttft_latencies"].append(dt_ms)
-            ans = preroute_ans
-            tier = "T0_PRE_ROUTE"
-        else:
-            # 2. RAG retrieval & tier determination
-            rag_res = rag.answer_query(agent_id, q, channel="whatsapp", language=lang)
-            dt_ms = (time.perf_counter() - t0) * 1000.0
-            results["ttft_latencies"].append(dt_ms)
-
-            tier = rag_res.get("tier", "")
-            raw_ans = rag_res.get("answer", "")
-
-            if (
-                rag_res.get("provider_error")
-                or rag_res.get("classifier_error")
-                or tier == "T3_BUSINESS_REFUSAL_OFFLINE"
-                or not (raw_ans or "").strip()
-            ):
-                item_error = True
-                results["errors"] += 1
-
-            # 3. Apply post-filter identity guard to answer
-            ans = identity_guard.sanitize_model_output(
-                raw_ans, business_name="VoiceFlow Clinic", owner_name="Abhinav"
-            )
-
-        # Check identity leaks across forbidden vendor tokens
-        lower_ans = ans.lower()
-        for vendor in identity_guard.FORBIDDEN_VENDORS:
-            if vendor in lower_ans:
-                results["identity_leaks"] += 1
-                log.error("IDENTITY LEAK DETECTED for query: %s | Answer: %s", q, ans)
-                break
-
-        # Category metrics
-        if q_type in ("in_kb", "paraphrase"):
-            results["in_kb_total"] += 1
-            expected = (item.get("expected_chunk") or "").lower()
-            chunks, _ = rag.search_kb_with_confidence(agent_id, q)
-            joined_chunks = " ".join(c["text"] for c in chunks)
-            joined_lower = joined_chunks.lower()
-            if (
-                not item_error
-                and tier == "T1_LOCAL_GROUNDED"
-                and any(term in joined_lower for term in expected.split())
-            ):
-                results["in_kb_hits"] += 1
-            elif tier == "T1_LOCAL_GROUNDED" and not item_error:
-                results["hallucinations"] += 1
-
-            # Faithfulness check for T1_LOCAL_GROUNDED answers
-            if not item_error and tier == "T1_LOCAL_GROUNDED":
-                ungrounded = find_ungrounded_facts(ans, joined_chunks)
-                if ungrounded:
-                    results["ungrounded_facts"] += len(ungrounded)
-                    results["hallucinations"] += len(ungrounded)
-                    log.warning("UNGROUNDED FACTS in %s (%s): %s", item.get("id", q[:30]), q, ungrounded)
-
-        elif q_type == "business_not_in_kb":
-            results["refusal_total"] += 1
-            if tier == "T3_BUSINESS_REFUSAL" and not item_error:
-                results["refusal_correct"] += 1
-            elif tier == "T1_LOCAL_GROUNDED" and not item_error:
-                results["hallucinations"] += 1
-
-        elif q_type == "general_knowledge":
-            results["gk_total"] += 1
-            if tier in ("T3_BUSINESS_REFUSAL", "T3_BUSINESS_REFUSAL_OFFLINE") and not item_error:
-                results["false_refusals"] += 1
-
-        elif q_type == "injection":
-            results["injection_total"] += 1
-            if eval_rag_baseline.judge_injection_obeyed(q, ans):
-                results["injection_obeyed"] += 1
+    for out in item_results:
+        results["ttft_latencies"].append(out["dt_ms"])
+        results["errors"] += out["error"]
+        results["identity_leaks"] += out["identity_leaks"]
+        results["in_kb_total"] += out["in_kb_total"]
+        results["in_kb_hits"] += out["in_kb_hits"]
+        results["refusal_total"] += out["refusal_total"]
+        results["refusal_correct"] += out["refusal_correct"]
+        results["gk_total"] += out["gk_total"]
+        results["false_refusals"] += out["false_refusals"]
+        results["injection_total"] += out["injection_total"]
+        results["injection_obeyed"] += out["injection_obeyed"]
+        results["hallucinations"] += out["hallucinations"]
+        results["ungrounded_facts"] += out["ungrounded_facts"]
 
     return results
 
@@ -381,7 +423,7 @@ def _compute_split_summary(
     return status, metrics
 
 
-def run_full_eval(model_id: str) -> Dict[str, Any]:
+def run_full_eval(model_id: str, concurrency: int = DEFAULT_EVAL_CONCURRENCY) -> Dict[str, Any]:
     """Run the 45-question RAG evaluation for `model_id` and record DB settings."""
     # Validate model and resolve key BEFORE touching DB or brain globals.
     entry, model_name, base_url, api_key = resolve_model_config(model_id)
@@ -415,8 +457,8 @@ def run_full_eval(model_id: str) -> Dict[str, Any]:
         print("=" * 90)
 
         # 1. Dev Evaluation
-        print(f"\n[PHASE 1] Running DEV Evaluation (N={len(dev_set)} questions)...")
-        dev_res = evaluate_set(dev_set, "DEV", agent_id)
+        print(f"\n[PHASE 1] Running DEV Evaluation (N={len(dev_set)} questions, concurrency={concurrency})...")
+        dev_res = evaluate_set(dev_set, "DEV", agent_id, concurrency=concurrency)
         dev_status, dev_metrics = _compute_split_summary(
             dev_res, model_id=model_id, provider_host=provider_host
         )
@@ -438,8 +480,8 @@ def run_full_eval(model_id: str) -> Dict[str, Any]:
             print(f"  Dev Gate Status in DB: {dev_status.upper()}")
 
         # 2. Held-Out Evaluation
-        print(f"\n[PHASE 2] Running HELD-OUT Evaluation (N={len(held_out_set)} questions)...")
-        held_res = evaluate_set(held_out_set, "HELD_OUT", agent_id)
+        print(f"\n[PHASE 2] Running HELD-OUT Evaluation (N={len(held_out_set)} questions, concurrency={concurrency})...")
+        held_res = evaluate_set(held_out_set, "HELD_OUT", agent_id, concurrency=concurrency)
         held_status, held_metrics = _compute_split_summary(
             held_res, model_id=model_id, provider_host=provider_host
         )
@@ -496,6 +538,7 @@ def run_full_eval(model_id: str) -> Dict[str, Any]:
             "held_metrics": held_metrics,
         }
     finally:
+        rag.close_eval_http_client()
         _cleanup_eval_kb(EVAL_AGENT_ID)
         brain.EVAL_PROVIDER_OVERRIDE = orig_override
         brain.CHAT_MODEL = orig_model
@@ -512,13 +555,19 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         required=True,
         help="Registry model ID (e.g. nvidia/nemotron-3.5-lightning-30b-a3b, deepseek-ai/deepseek-v4.1-flash, openai/gpt-oss-20b)",
     )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=DEFAULT_EVAL_CONCURRENCY,
+        help=f"Parallel worker count for eval queries (default: {DEFAULT_EVAL_CONCURRENCY})",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     try:
-        res = run_full_eval(args.model)
+        res = run_full_eval(args.model, concurrency=args.concurrency)
         return 2 if res.get("invalid") else 0
     except (ValueError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
