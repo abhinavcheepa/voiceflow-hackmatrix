@@ -580,3 +580,116 @@ def test_agent_9901_kb_docs_cleaned_up_after_raising_run(isolated_db, monkeypatc
     assert all(d["agentId"] != 9901 for d in remaining)
     assert any(d["filename"] == "shared_global.txt" and d["global"] for d in remaining)
     assert rag._RAG_CACHE == {}
+
+
+def test_eval_skips_duplicate_retrieval_and_uses_fast_payload_and_keepalive(isolated_db, monkeypatch):
+    import httpx
+
+    monkeypatch.delenv("VF_OFFLINE", raising=False)
+    monkeypatch.setattr(
+        brain,
+        "EVAL_PROVIDER_OVERRIDE",
+        {
+            "base": "https://integrate.api.nvidia.com/v1",
+            "key": "nvapi-key",
+            "model": "deepseek-ai/deepseek-v4.1-flash",
+        },
+    )
+
+    search_calls = 0
+    chunks = [{"id": "chunk_01", "text": "General OPD Consultation fee is 400 rupees."}]
+
+    def spy_search(agent_id, q):
+        nonlocal search_calls
+        search_calls += 1
+        return chunks, 0.95
+
+    monkeypatch.setattr(rag, "search_kb_with_confidence", spy_search)
+
+    seen_bodies = []
+
+    def fake_post(self, url, headers=None, json=None, **kw):
+        seen_bodies.append(json)
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", str(url)),
+            json={"choices": [{"message": {"content": "General OPD Consultation fee is 400 rupees."}}]},
+        )
+
+    monkeypatch.setattr(httpx.Client, "post", fake_post)
+
+    client_before = rag._get_eval_http_client()
+    client_again = rag._get_eval_http_client()
+    assert client_before is client_again
+
+    res = run_rag_eval.evaluate_set(
+        [
+            {
+                "id": "dev_in_1",
+                "type": "in_kb",
+                "lang": "en",
+                "q": "What is the general consultation fee?",
+                "expected_chunk": "General OPD Consultation fee",
+            }
+        ],
+        "DEV",
+        run_rag_eval.EVAL_AGENT_ID,
+        concurrency=1,
+    )
+    rag.close_eval_http_client()
+
+    # Only ONE retrieval inside answer_query (not duplicated in evaluate_set)
+    assert search_calls == 1
+    assert res["in_kb_hits"] == 1
+    assert res["errors"] == 0
+    assert seen_bodies[0]["max_tokens"] == 120
+    assert seen_bodies[0]["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+def test_eval_concurrency_runs_in_parallel_with_thread_isolated_errors(isolated_db, monkeypatch):
+    import threading
+    import time
+
+    monkeypatch.delenv("VF_OFFLINE", raising=False)
+    monkeypatch.setattr(
+        brain,
+        "EVAL_PROVIDER_OVERRIDE",
+        {
+            "base": "https://api.groq.com/openai/v1",
+            "key": "gsk-key",
+            "model": "openai/gpt-oss-20b",
+        },
+    )
+
+    def slow_answer(agent_id, q, channel="whatsapp", language="Hindi"):
+        time.sleep(0.08)
+        if "broken" in q:
+            return {"tier": "T1_LOCAL_GROUNDED", "answer": "", "provider_error": "http_429"}
+        return {
+            "tier": "T1_LOCAL_GROUNDED",
+            "answer": "Fee is 400 rupees.",
+            "chunks": [{"id": "c1", "text": "General OPD Consultation fee is 400 rupees."}],
+        }
+
+    monkeypatch.setattr(rag, "answer_query", slow_answer)
+    items = [
+        {
+            "id": f"item_{i}",
+            "type": "in_kb",
+            "lang": "en",
+            "q": f"What is the fee? ({'broken' if i % 2 == 0 else 'ok'} {i})",
+            "expected_chunk": "Consultation fee",
+        }
+        for i in range(8)
+    ]
+
+    t0 = time.perf_counter()
+    res = run_rag_eval.evaluate_set(items, "DEV", run_rag_eval.EVAL_AGENT_ID, concurrency=4)
+    elapsed = time.perf_counter() - t0
+
+    assert res["errors"] == 4
+    assert res["in_kb_hits"] == 4
+    assert len(res["ttft_latencies"]) == 8
+    # 8 * 0.08s = 0.64s sequential; with concurrency=4 it finishes well under 0.45s
+    assert elapsed < 0.45
+

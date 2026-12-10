@@ -6,6 +6,7 @@ import ipaddress
 import logging
 import os
 import re
+import threading
 import time
 import urllib.parse
 from typing import Any
@@ -25,10 +26,66 @@ RAG_MAX_CACHE_SIZE = 256
 
 # T0 In-Memory Cache: (agent_id, normalized_query, language) -> (answer, citations, tier, timestamp)
 _RAG_CACHE: dict[tuple[int, str, str], tuple[dict[str, Any], float]] = {}
+_CACHE_LOCK = threading.Lock()
 
-# Error tracking for eval runs (classifier timeout/error or single-provider failure)
+# Thread-safe error tracking for concurrent eval runs (classifier timeout/error or provider failure)
+_ERR_LOCAL = threading.local()
 LAST_CLASSIFIER_ERROR: str | None = None
 LAST_PROVIDER_ERROR: str | None = None
+
+_EVAL_CLIENT_LOCK = threading.Lock()
+_EVAL_HTTP_CLIENT: Any = None
+
+
+def _set_classifier_error(val: str | None) -> None:
+    global LAST_CLASSIFIER_ERROR
+    _ERR_LOCAL.classifier_error = val
+    LAST_CLASSIFIER_ERROR = val
+
+
+def _get_classifier_error() -> str | None:
+    return getattr(_ERR_LOCAL, "classifier_error", LAST_CLASSIFIER_ERROR)
+
+
+def _set_provider_error(val: str | None) -> None:
+    global LAST_PROVIDER_ERROR
+    _ERR_LOCAL.provider_error = val
+    LAST_PROVIDER_ERROR = val
+
+
+def _get_provider_error() -> str | None:
+    return getattr(_ERR_LOCAL, "provider_error", LAST_PROVIDER_ERROR)
+
+
+def _get_eval_http_client():
+    """Shared keep-alive httpx.Client so eval runs reuse TLS connections instead of handshaking per query."""
+    global _EVAL_HTTP_CLIENT
+    import httpx
+    with _EVAL_CLIENT_LOCK:
+        if _EVAL_HTTP_CLIENT is None or getattr(_EVAL_HTTP_CLIENT, "is_closed", False):
+            _EVAL_HTTP_CLIENT = httpx.Client(
+                limits=httpx.Limits(max_keepalive_connections=16, max_connections=32, keepalive_expiry=120.0)
+            )
+        return _EVAL_HTTP_CLIENT
+
+
+def close_eval_http_client() -> None:
+    """Close shared sync eval HTTP client if open."""
+    global _EVAL_HTTP_CLIENT
+    with _EVAL_CLIENT_LOCK:
+        client = _EVAL_HTTP_CLIENT
+        _EVAL_HTTP_CLIENT = None
+    if client is not None:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
+def _eval_http_post(url: str, headers: dict[str, str], body: dict[str, Any], timeout_sec: float):
+    """POST via shared keep-alive client while staying compatible with httpx.Client.post mocks."""
+    client = _get_eval_http_client()
+    return client.post(url, headers=headers, json=body, timeout=timeout_sec)
 
 # ---------------------------------------------------------------------------
 # Router Keywords (Business vs General)
@@ -76,7 +133,8 @@ def clear_rag_cache() -> None:
     global _RAG_CACHE
     # An answer still being generated may finish after documents change.
     # Its result belongs to the old cache.
-    _RAG_CACHE = {}
+    with _CACHE_LOCK:
+        _RAG_CACHE = {}
 
 
 
@@ -180,16 +238,15 @@ def _eval_provider_config() -> dict[str, Any] | None:
     return None
 
 
-def classify_query_llm(query: str, timeout_sec: float = 1.0) -> bool:
+def classify_query_llm(query: str, timeout_sec: float = 2.5) -> bool:
     """Lightweight fallback classifier for undecided cases with timeout.
     Returns True if business-related, False if general non-business.
     Defaults safely to True (business) on timeout, error, or offline,
-    while recording the failure reason in LAST_CLASSIFIER_ERROR.
+    while recording the failure reason in thread-local/LAST_CLASSIFIER_ERROR.
     """
-    global LAST_CLASSIFIER_ERROR
-    LAST_CLASSIFIER_ERROR = None
+    _set_classifier_error(None)
     if is_offline():
-        LAST_CLASSIFIER_ERROR = "offline"
+        _set_classifier_error("offline")
         return True
     try:
         override_cfg = _eval_provider_config()
@@ -203,9 +260,8 @@ def classify_query_llm(query: str, timeout_sec: float = 1.0) -> bool:
             url = f"{brain.CHAT_BASE_URL.rstrip('/')}/chat/completions"
             model = "openai/gpt-oss-20b" if "groq" in url else brain.CHAT_MODEL
         if not key or not url or url == "/chat/completions":
-            LAST_CLASSIFIER_ERROR = "missing_key"
+            _set_classifier_error("missing_key")
             return True
-        import httpx
         prompt = (
             "Classify whether the user question is asking about a specific business/store/shop/clinic/product "
             "(e.g. pricing, hours, location, appointment, services, refund, policies) OR general knowledge / casual conversation. "
@@ -213,27 +269,31 @@ def classify_query_llm(query: str, timeout_sec: float = 1.0) -> bool:
             f"Question: {query}"
         )
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-        body = {
+        body: dict[str, Any] = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 10,
+            "max_tokens": 5,
             "temperature": 0.0,
         }
-        with httpx.Client(timeout=timeout_sec) as client:
-            resp = client.post(url, headers=headers, json=body)
-            if resp.status_code == 200:
-                text = (resp.json()["choices"][0]["message"].get("content") or "").strip().upper()
-                if not text:
-                    LAST_CLASSIFIER_ERROR = "empty_response"
-                    return True
-                if "GENERAL" in text:
-                    return False
-                if "BUSINESS" in text:
-                    return True
-            else:
-                LAST_CLASSIFIER_ERROR = f"http_{resp.status_code}"
+        model_l = str(model).lower()
+        if "nemotron" in model_l or "deepseek" in model_l or "nvidia.com" in url.lower():
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+        elif "gpt-oss" in model_l or "qwen3" in model_l:
+            body["reasoning_effort"] = "low"
+        resp = _eval_http_post(url, headers, body, timeout_sec)
+        if resp.status_code == 200:
+            text = (resp.json()["choices"][0]["message"].get("content") or "").strip().upper()
+            if not text:
+                _set_classifier_error("empty_response")
+                return True
+            if "GENERAL" in text:
+                return False
+            if "BUSINESS" in text:
+                return True
+        else:
+            _set_classifier_error(f"http_{resp.status_code}")
     except Exception as e:
-        LAST_CLASSIFIER_ERROR = type(e).__name__
+        _set_classifier_error(type(e).__name__)
     return True
 
 def is_business_query(query: str, facts: list[str] | None = None) -> bool:
@@ -408,58 +468,57 @@ def log_unanswered_question(agent_id: int, query: str) -> None:
         log.warning("Could not persist unanswered question: %s", e)
 
 
-def _call_eval_provider(messages: list[dict[str, str]], timeout_sec: float = 25.0) -> str:
+def _call_eval_provider(messages: list[dict[str, str]], timeout_sec: float = 20.0) -> str:
     """Invoke the strict single eval provider via brain.chat_providers()."""
-    global LAST_PROVIDER_ERROR
-    LAST_PROVIDER_ERROR = None
+    _set_provider_error(None)
     cfg = _eval_provider_config()
     if not cfg:
-        LAST_PROVIDER_ERROR = "no_eval_provider"
+        _set_provider_error("no_eval_provider")
         return ""
     base = (cfg.get("base") or "").rstrip("/")
     key = cfg.get("key") or ""
     model = cfg.get("model") or ""
     if not base or not key or not model:
-        LAST_PROVIDER_ERROR = "invalid_eval_provider_config"
+        _set_provider_error("invalid_eval_provider_config")
         return ""
     try:
-        import httpx
         url = f"{base}/chat/completions"
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
         body: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "temperature": 0.0,
-            "max_tokens": 300,
+            "max_tokens": 120,
         }
-        if "nemotron" in model.lower():
+        model_l = model.lower()
+        if "nemotron" in model_l or "deepseek" in model_l or "nvidia.com" in base.lower():
             body["chat_template_kwargs"] = {"enable_thinking": False}
-        with httpx.Client(timeout=timeout_sec) as client:
-            resp = client.post(url, headers=headers, json=body)
-            if resp.status_code >= 400:
-                LAST_PROVIDER_ERROR = f"http_{resp.status_code}"
-                return ""
-            data = resp.json()
-            text = (data["choices"][0]["message"].get("content") or "").strip()
-            if not text:
-                LAST_PROVIDER_ERROR = "empty_answer"
-                return ""
-            return text
+        elif "gpt-oss" in model_l or "qwen3" in model_l:
+            body["reasoning_effort"] = "low"
+        resp = _eval_http_post(url, headers, body, timeout_sec)
+        if resp.status_code >= 400:
+            _set_provider_error(f"http_{resp.status_code}")
+            return ""
+        data = resp.json()
+        text = (data["choices"][0]["message"].get("content") or "").strip()
+        if not text:
+            _set_provider_error("empty_answer")
+            return ""
+        return text
     except Exception as e:
-        LAST_PROVIDER_ERROR = type(e).__name__
+        _set_provider_error(type(e).__name__)
         return ""
 
 
 def _call_llm_grounded(chunks: list[dict[str, Any]], query: str, language: str) -> str:
     """One grounded LLM call synthesizing response strictly from cited chunk IDs."""
-    global LAST_PROVIDER_ERROR
-    LAST_PROVIDER_ERROR = None
+    _set_provider_error(None)
     context_lines = [f"[{c['id']}]: {c['text']}" for c in chunks]
     citations_str = ", ".join(f"[{c['id']}]" for c in chunks)
     if _eval_provider_config() is not None and not is_offline():
         system_msg = (
             "You are the reception assistant for VoiceFlow Clinic (owner: Abhinav). "
-            "Answer the user question ONLY using facts from the REFERENCE chunks below. "
+            "Answer the user question concisely (1-2 sentences) ONLY using facts from the REFERENCE chunks below. "
             "Quote numbers, prices, timings, and names exactly as written in the REFERENCE. "
             "If the REFERENCE does not contain the requested fact, say you will confirm with the owner. "
             "Never mention OpenAI, NVIDIA, DeepSeek, Groq, Nemotron, or any AI model/provider name. "
@@ -476,11 +535,10 @@ def _call_llm_grounded(chunks: list[dict[str, Any]], query: str, language: str) 
 
 def _fetch_llm_draft(query: str, language: str) -> str:
     """Fetch general knowledge draft from LLM memory."""
-    global LAST_PROVIDER_ERROR
-    LAST_PROVIDER_ERROR = None
+    _set_provider_error(None)
     if _eval_provider_config() is not None and not is_offline():
         system_msg = (
-            "You are a helpful assistant for VoiceFlow Clinic. Answer the general knowledge question concisely. "
+            "You are a helpful assistant for VoiceFlow Clinic. Answer the general knowledge question in 1-2 concise sentences. "
             "Never mention OpenAI, NVIDIA, DeepSeek, Groq, Nemotron, or any AI model/provider name."
         )
         return _call_eval_provider(
@@ -520,8 +578,8 @@ def answer_query(
     # -----------------------------------------------------------------------
     cache_key = (agent_id, clean_q, language)
     now = time.time()
-    cache = _RAG_CACHE
-    cached = cache.get(cache_key)
+    with _CACHE_LOCK:
+        cached = _RAG_CACHE.get(cache_key)
     if cached is not None:
         cached_entry, cached_at = cached
         if now - cached_at < RAG_CACHE_TTL:
@@ -550,11 +608,10 @@ def answer_query(
     if agent_info and isinstance(agent_info, dict):
         agent_facts = agent_info.get("facts") or []
 
-    global LAST_CLASSIFIER_ERROR, LAST_PROVIDER_ERROR
-    LAST_CLASSIFIER_ERROR = None
-    LAST_PROVIDER_ERROR = None
+    _set_classifier_error(None)
+    _set_provider_error(None)
     is_biz = is_business_query(query, facts=agent_facts)
-    classifier_err = LAST_CLASSIFIER_ERROR
+    classifier_err = _get_classifier_error()
 
     # -----------------------------------------------------------------------
     # T1 Local Hybrid Retrieval (BM25 + Semantic)
@@ -563,15 +620,16 @@ def answer_query(
 
     if chunks and confidence >= RAG_MIN_SCORE:
         # High confidence hit in local knowledge base
-        LAST_PROVIDER_ERROR = None
+        _set_provider_error(None)
         answer_text = _call_llm_grounded(chunks, query, language)
-        provider_err = LAST_PROVIDER_ERROR
+        provider_err = _get_provider_error()
         citations = [c["id"] for c in chunks]
         result = {
             "answer": answer_text,
             "tier": "T1_LOCAL_GROUNDED",
             "confidence": confidence,
             "citations": citations,
+            "chunks": chunks,
             "cached": False,
             "web_searched": False,
         }
@@ -583,9 +641,10 @@ def answer_query(
         if not (answer_text or "").strip():
             return result
         # Populate T0 Cache
-        if len(cache) >= RAG_MAX_CACHE_SIZE:
-            cache.pop(next(iter(cache)), None)
-        cache[cache_key] = (result, now)
+        with _CACHE_LOCK:
+            if len(_RAG_CACHE) >= RAG_MAX_CACHE_SIZE:
+                _RAG_CACHE.pop(next(iter(_RAG_CACHE)), None)
+            _RAG_CACHE[cache_key] = (result, now)
         return result
 
     # -----------------------------------------------------------------------
@@ -649,9 +708,9 @@ def answer_query(
     if RAG_WEB_ENABLED and clean_web_q:
         web_searched = True
 
-    LAST_PROVIDER_ERROR = None
+    _set_provider_error(None)
     draft = _fetch_llm_draft(query, language)
-    provider_err = LAST_PROVIDER_ERROR
+    provider_err = _get_provider_error()
     if provider_err or not (draft or "").strip():
         result = {
             "answer": "",
@@ -687,9 +746,10 @@ def answer_query(
     if classifier_err:
         result["classifier_error"] = classifier_err
 
-    if len(cache) >= RAG_MAX_CACHE_SIZE:
-        cache.pop(next(iter(cache)), None)
-    cache[cache_key] = (result, now)
+    with _CACHE_LOCK:
+        if len(_RAG_CACHE) >= RAG_MAX_CACHE_SIZE:
+            _RAG_CACHE.pop(next(iter(_RAG_CACHE)), None)
+        _RAG_CACHE[cache_key] = (result, now)
     return result
 
 
