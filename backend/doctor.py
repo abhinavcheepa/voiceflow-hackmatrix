@@ -503,7 +503,7 @@ def check_webcall() -> Dict[str, Any]:
 
 def check_security() -> Dict[str, Any]:
     """10. Security sanity (read-only): ENV, API_TOKEN, ASSISTANT_PIN, BRIDGE_SECRET, etc."""
-    env_name = os.getenv("ENV", "development")
+    env_name = (os.getenv("ENV") or "production").strip().lower()
     api_token_set = bool(os.getenv("API_TOKEN"))
     pin = os.getenv("ASSISTANT_PIN", "")
     pin_len_ok = len(pin) >= 8

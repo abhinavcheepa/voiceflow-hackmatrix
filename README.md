@@ -262,6 +262,7 @@ Copy `backend/.env.example` to `backend/.env` and set your keys & policy switche
 
 ```env
 # --- Security ---
+# Keep ENV=development for local dev only; ENV defaults to production if unset, and production must NOT use ENV=development.
 ENV=development
 API_TOKEN=change-me-to-a-strong-random-token
 ASSISTANT_PIN=12345678

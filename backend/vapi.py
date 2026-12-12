@@ -5,7 +5,10 @@ our own dialer/PBX sends the leg to Vapi over SIP, and Vapi asks this backend
 which assistant to use via the `assistant-request` webhook.
 """
 
+import math
 import os
+import threading
+import time
 
 import httpx
 
@@ -165,6 +168,44 @@ def assistant(agent_id: int | None = None) -> dict:
 
 def configured() -> bool:
     return bool(PRIVATE_KEY)
+
+
+class OutboundCallRateLimiter:
+    """In-memory sliding-window hourly rate limiter for outbound calls (single worker)."""
+
+    def __init__(self, window_seconds: float = 3600.0) -> None:
+        self.window_seconds = window_seconds
+        self._timestamps: list[float] = []
+        self._lock = threading.Lock()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._timestamps.clear()
+
+    def check_and_record(self, max_per_hour: int | None = None, now: float | None = None) -> int | None:
+        """Record an outbound call attempt if under the hourly cap; otherwise return Retry-After seconds."""
+        if max_per_hour is None:
+            raw_limit = (os.getenv("OUTBOUND_CALLS_PER_HOUR") or "20").strip()
+            try:
+                limit = int(raw_limit)
+            except ValueError:
+                limit = 20
+        else:
+            limit = int(max_per_hour)
+
+        ts_now = time.time() if now is None else float(now)
+        cutoff = ts_now - self.window_seconds
+        with self._lock:
+            self._timestamps = [t for t in self._timestamps if t > cutoff]
+            if limit <= 0:
+                return int(self.window_seconds)
+            if len(self._timestamps) >= limit:
+                return max(1, int(math.ceil(self._timestamps[0] + self.window_seconds - ts_now)))
+            self._timestamps.append(ts_now)
+            return None
+
+
+outbound_rate_limiter = OutboundCallRateLimiter()
 
 
 async def _post(path: str, payload: dict) -> dict:
