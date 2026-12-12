@@ -58,3 +58,4 @@ screenshots/
 tests/data/own_voice/*
 !tests/data/own_voice/README.md
 eval_outputs/
+output/

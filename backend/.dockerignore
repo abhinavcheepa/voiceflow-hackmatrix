@@ -24,7 +24,9 @@ voiceflow.db*
 
 # Audio and dynamic uploads
 recordings/
+voices/
 clones/
 openvoice/
+uploads/
 tests/
 scratch/

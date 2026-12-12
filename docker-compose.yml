@@ -10,7 +10,7 @@ services:
       - .env
     environment:
       - ENV=${ENV:-production}
-      - API_TOKEN=${API_TOKEN:-vf_master_token_prod_secure}
+      - API_TOKEN=${API_TOKEN:?API_TOKEN must be set in .env}
       - WA_BRIDGE_TOKEN=${WA_BRIDGE_TOKEN:?WA_BRIDGE_TOKEN must be set in .env}
       - DB_PATH=/data/voiceflow.db
       - RECORDINGS_DIR=/data/recordings
@@ -46,7 +46,7 @@ services:
       - BRIDGE_PORT=8100
       - BACKEND_URL=http://backend:8000
       - WA_BRIDGE_TOKEN=${WA_BRIDGE_TOKEN:?WA_BRIDGE_TOKEN must be set in .env}
-      - BACKEND_API_TOKEN=${API_TOKEN:-vf_master_token_prod_secure}
+      - BACKEND_API_TOKEN=${API_TOKEN:?API_TOKEN must be set in .env}
     volumes:
       # Persistent WhatsApp Web session & credentials
       - wa_session:/app/.session
