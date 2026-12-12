@@ -96,7 +96,7 @@ if not auth.IS_PROD:
 
 
 def validate_production_omnivoice_guard() -> None:
-    env = (os.getenv("ENV") or os.getenv("APP_ENV") or "development").strip().lower()
+    env = (os.getenv("ENV") or os.getenv("APP_ENV") or "production").strip().lower()
     flag = os.getenv("ENABLE_OMNIVOICE_PREVIEW", "").strip().lower()
     if env in ("production", "prod") and flag in ("1", "true", "yes", "on"):
         raise RuntimeError("Refusing to start in production with ENABLE_OMNIVOICE_PREVIEW enabled (CC-BY-NC weights).")

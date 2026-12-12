@@ -20,6 +20,8 @@ def pytest_sessionstart(session):
     """Enforce test mode and block pytest from starting if DB_PATH points to production."""
     os.environ["VF_TEST_MODE"] = "1"
     os.environ["VF_OFFLINE"] = "1"  # Fast offline tests by default
+    # auth.py defaults ENV to "production" (fail closed); tests explicitly opt into development mode here.
+    os.environ.setdefault("ENV", "development")
 
     if sys.platform == "win32":
         import asyncio
