@@ -231,7 +231,8 @@ def unavailable_reason() -> str | None:
 _WORD_TO_DIGIT = {
     **{w: str(i) for i, w in enumerate(_DIGIT_WORDS_EN)},
     **{w: str(i) for i, w in enumerate(_DIGIT_WORDS_HI)},
-    "पाँच": "5", "shunya": "0", "ek": "1", "do": "2", "teen": "3", "char": "4",
+    "पाँच": "5", "पाच": "5", "छे": "6", "छः": "6", "छ": "6", "शुन्य": "0",
+    "shunya": "0", "ek": "1", "do": "2", "teen": "3", "char": "4",
     "paanch": "5", "panch": "5", "chhe": "6", "che": "6", "saat": "7", "sat": "7",
     "aath": "8", "ath": "8", "nau": "9", "no": "9",
     "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
@@ -239,6 +240,35 @@ _WORD_TO_DIGIT = {
     "०": "0", "१": "1", "२": "2", "३": "3", "४": "4",
     "५": "5", "६": "6", "७": "7", "८": "8", "९": "9",
 }
+
+_LOCAL_DIGIT_HINTS = {
+    "hi": "कोड शून्य एक दो तीन चार पांच पाँच छह सात आठ नौ।",
+    "en": "code zero one two three four five six seven eight nine.",
+}
+
+_COMPOUND_DIGIT_KEYS = sorted(
+    (k for k in _WORD_TO_DIGIT if not k.isdigit() and len(k) >= 2),
+    key=len,
+    reverse=True,
+)
+_COMPOUND_DIGIT_RE = re.compile(
+    r"^(?:" + "|".join(re.escape(k) for k in _COMPOUND_DIGIT_KEYS) + r")+$"
+)
+_COMPOUND_PART_RE = re.compile(
+    "|".join(re.escape(k) for k in _COMPOUND_DIGIT_KEYS)
+)
+
+
+def _split_digit_token(tok: str) -> list[str]:
+    """Split concatenated digit words like 'पांचतीन' only if the entire token consists of digit words."""
+    if tok in _WORD_TO_DIGIT:
+        mapped = _WORD_TO_DIGIT[tok]
+        return list(mapped) if mapped.isdigit() and len(mapped) > 1 else [mapped]
+    if _COMPOUND_DIGIT_RE.fullmatch(tok):
+        return [_WORD_TO_DIGIT[p] for p in _COMPOUND_PART_RE.findall(tok)]
+    if tok.isdigit() and len(tok) > 1:
+        return list(tok)
+    return [tok]
 
 
 def _words(text: str) -> str:
@@ -248,11 +278,7 @@ def _words(text: str) -> str:
     cleaned = "".join(" " if unicodedata.category(c).startswith(("P", "S")) else c for c in s)
     tokens: list[str] = []
     for tok in cleaned.split():
-        mapped = _WORD_TO_DIGIT.get(tok, tok)
-        if mapped.isdigit() and len(mapped) > 1:
-            tokens.extend(list(mapped))
-        else:
-            tokens.append(mapped)
+        tokens.extend(_split_digit_token(tok))
     return " ".join(tokens)
 
 
@@ -314,6 +340,12 @@ def _convert_to_wav_16k_mono(raw: bytes, max_seconds: float = 12.1, sample_rate:
     return wav, seconds
 
 
+def _consent_prompt_hint(language: str) -> str:
+    base = PHRASES.get(language, PHRASES["en"])
+    hint = _LOCAL_DIGIT_HINTS.get(language, "")
+    return f"{base} {hint}".strip()
+
+
 def _transcribe_consent_local(wav_16k: bytes, language: str) -> str:
     """Transcribe consent clip using local faster-whisper without strict call-turn logprob drops."""
     # If tests monkeypatched brain._transcribe_local, honor that directly
@@ -324,7 +356,7 @@ def _transcribe_consent_local(wav_16k: bytes, language: str) -> str:
             return brain._transcribe_local(wav_16k, language=language)
 
     model = brain._load_local()
-    prompt = PHRASES[language] if language == "hi" else PHRASES["en"]
+    prompt = _consent_prompt_hint(language)
     segments, _ = model.transcribe(
         io.BytesIO(wav_16k),
         beam_size=5,
@@ -334,6 +366,29 @@ def _transcribe_consent_local(wav_16k: bytes, language: str) -> str:
         initial_prompt=prompt,
     )
     return " ".join(s.text.strip() for s in segments if getattr(s, "text", "").strip()).strip()
+
+
+async def _transcribe_consent(wav_16k: bytes, language: str) -> str:
+    """Transcribe spoken consent using configured multilingual STT, falling back to local faster-whisper."""
+    if getattr(brain._transcribe_local, "__module__", "") != "brain":
+        return await asyncio.to_thread(_transcribe_consent_local, wav_16k, language)
+
+    if brain._allow_external_stt_runtime():
+        try:
+            vocab = _consent_prompt_hint(language)
+            text, status, _ = await brain.transcribe_detailed(
+                wav_16k,
+                filename="consent.wav",
+                vocab=vocab,
+                language=language,
+                fallback_language="en" if language == "en" else "hi",
+            )
+            if status == "valid" and (text or "").strip():
+                return text.strip()
+        except Exception as exc:
+            log.warning("External consent STT failed (%s); falling back to local whisper", type(exc).__name__)
+
+    return await asyncio.to_thread(_transcribe_consent_local, wav_16k, language)
 
 
 def _enroll_sync(wav_24k: bytes, ref_text: str, sample_path: Path, prompt_path: Path) -> None:
@@ -479,7 +534,7 @@ async def enroll(
         raise HTTPException(422, "Record between 3 and 12 seconds of clear speech.")
 
     try:
-        ref_text = await asyncio.to_thread(_transcribe_consent_local, wav_16k, language)
+        ref_text = await _transcribe_consent(wav_16k, language)
     except Exception as exc:
         log.exception("Local consent transcription failed")
         raise HTTPException(503, "The local consent transcription model is unavailable. Please retry.") from exc
@@ -665,6 +720,29 @@ async def revoke(
     import voice as _voice
     _voice.on_voice_removed(f"omni:{tenant}:{voice_id}")
     return {"status": "revoked", "revoked_at": meta["revoked_at"]}
+
+
+def list_usable_voices(tenant: str = "default") -> list[dict]:
+    """Return active, non-revoked OmniVoice profiles for a tenant without scanning metadata outside module."""
+    if not _SAFE_TENANT.match(tenant or "") or unavailable_reason() is not None:
+        return []
+    folder = _private_dir(tenant)
+    items: list[dict] = []
+    for meta_path in sorted(folder.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        vid = str(meta.get("id") or "")
+        if not vid or meta.get("revoked_at") or not (folder / f"{vid}.pt").is_file():
+            continue
+        items.append({
+            "id": f"omni:{tenant}:{vid}",
+            "name": f"{meta.get('name', 'Cloned Voice')} (OmniVoice)",
+            "language": "hi",
+            "description": "Cloned voice · OmniVoice (WebCall, WhatsApp & Agents)",
+        })
+    return items
 
 
 @router.delete("/{voice_id}")
