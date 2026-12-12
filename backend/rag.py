@@ -2,17 +2,16 @@
 Implements Tiers T0-T3 and enforces Hard Safety Rules R1-R6.
 Keeps kb.py as the underlying knowledge store.
 """
-import ipaddress
 import logging
 import os
 import re
 import time
-import urllib.parse
 from typing import Any
 
 import brain
 import db
 import kb
+import site_fetch
 
 log = logging.getLogger("rag")
 
@@ -293,30 +292,8 @@ def format_web_context(sanitized_text: str) -> str:
 # R5: SSRF and Abuse Prevention
 # ---------------------------------------------------------------------------
 def validate_external_url(url: str) -> bool:
-    """Validate external web fetch URL to prevent SSRF against loopback,
-    private (RFC 1918), and link-local (cloud metadata) IP addresses.
-    """
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        raise ValueError(f"SSRF: Invalid URL scheme '{parsed.scheme}'. Only HTTP/HTTPS allowed.")
-
-    hostname = (parsed.hostname or "").lower()
-    if not hostname:
-        raise ValueError("SSRF: Missing hostname in URL.")
-
-    if hostname in ("localhost", "127.0.0.1", "::1", "metadata.google.internal"):
-        raise ValueError(f"SSRF: Loopback or metadata host '{hostname}' is blocked.")
-
-    try:
-        ip = ipaddress.ip_address(hostname)
-        if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved:
-            raise ValueError(f"SSRF: Private/Loopback IP '{ip}' is blocked.")
-    except ValueError as e:
-        if "SSRF" in str(e):
-            raise
-        # Not a raw IP literal; domain names allowed if not localhost
-        pass
-
+    """Return True for a public web destination, or raise ValueError."""
+    site_fetch.resolve_public_target(url)
     return True
 
 
