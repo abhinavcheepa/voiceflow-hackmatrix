@@ -72,3 +72,12 @@ def is_resubscribe_keyword(text: str) -> bool:
     if not clean:
         return False
     return clean in RESUBSCRIBE_KEYWORDS
+
+
+def is_number_opted_out(number: str, channel: str = "voice") -> bool:
+    """Return True if the phone number is suppressed across channels (no schema change)."""
+    import db
+
+    if not number:
+        return False
+    return db.is_opted_out(number)
