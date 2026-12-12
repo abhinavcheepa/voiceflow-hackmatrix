@@ -10,7 +10,8 @@ Strict single-provider mode (brain.EVAL_PROVIDER_OVERRIDE):
 """
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+import asyncio
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import json
 import logging
@@ -20,6 +21,7 @@ import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import urllib.parse
+import uuid
 
 import numpy as np
 
@@ -37,7 +39,13 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger("eval_rag")
 
 EVAL_AGENT_ID = 9901
-DEFAULT_EVAL_CONCURRENCY = max(1, int(os.getenv("RAG_EVAL_CONCURRENCY", "4")))
+EVAL_SENDER_PREFIX = "__rag_eval_sender__"
+EVAL_PIPELINE_NAME = "production_reply"
+DEFAULT_EVAL_CONCURRENCY = max(1, int(os.getenv("RAG_EVAL_CONCURRENCY", "1")))
+_RETRY_429_DELAYS: Tuple[float, ...] = (5.0, 15.0)
+
+_CTX_SAW_429: ContextVar[bool] = ContextVar("rag_eval_saw_429", default=False)
+_CTX_CALL_ERR: ContextVar[Optional[str]] = ContextVar("rag_eval_call_err", default=None)
 
 _NVIDIA_ALT_KEYS = (
     "NVIDIA_KEY_LLM_1",
@@ -75,7 +83,16 @@ _NON_PROPER_WORDS = _OPENER_ALLOWLIST | {
 }
 
 # Identity words supplied in the system prompt rather than needing to appear in every chunk.
-_ALLOWED_IDENTITY_NAMES = {"voiceflow", "clinic", "voiceflow clinic", "abhinav"}
+_ALLOWED_IDENTITY_NAMES = {
+    "voiceflow",
+    "clinic",
+    "voiceflow clinic",
+    "voiceflow dental",
+    "wellness clinic",
+    "voiceflow dental & wellness clinic",
+    "voiceflow receptionist",
+    "abhinav",
+}
 
 _TIME_RE = re.compile(
     r"\b\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\b|\b\d{1,2}:\d{2}\b",
@@ -265,40 +282,182 @@ def _cleanup_eval_kb(agent_id: int = EVAL_AGENT_ID) -> None:
         pass
 
 
-def _evaluate_single_item(item: Dict[str, Any], agent_id: int) -> Dict[str, Any]:
-    """Evaluate one dataset item cleanly (safe to execute in worker threads)."""
+def _make_eval_sender() -> str:
+    """Create a digit-free isolated sender id so db.normalize_phone keeps it verbatim."""
+    hex_id = uuid.uuid4().hex[:12]
+    alpha_id = "".join(chr(ord("a") + int(ch, 16)) for ch in hex_id)
+    return f"{EVAL_SENDER_PREFIX}_{alpha_id}"
+
+
+def _cleanup_eval_sender(eval_sender: str) -> None:
+    """Delete all conversations and message rows belonging to the isolated eval sender."""
+    if not eval_sender:
+        return
+    try:
+        candidates = list({eval_sender, db.normalize_phone(eval_sender)})
+        placeholders = ",".join("?" for _ in candidates)
+        with db.connect() as conn:
+            conv_ids = [
+                r[0]
+                for r in conn.execute(
+                    f"SELECT id FROM conversations WHERE phone IN ({placeholders})",
+                    candidates,
+                ).fetchall()
+            ]
+            for cid in conv_ids:
+                conn.execute("DELETE FROM messages WHERE conversation_id = ?", (cid,))
+            conn.execute(
+                f"DELETE FROM conversations WHERE phone IN ({placeholders})",
+                candidates,
+            )
+    except Exception:
+        pass
+
+
+def _wrap_brain_post(orig_post):
+    """Wrap brain._post so 429s and exceptions propagate status to the active eval task."""
+    async def _eval_post_wrapper(client, url: str, **kwargs):
+        try:
+            resp = await orig_post(client, url, **kwargs)
+            if getattr(resp, "status_code", None) == 429:
+                _CTX_SAW_429.set(True)
+            return resp
+        except Exception as exc:
+            msg = str(exc).lower()
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status == 429 or "rate limited" in msg or "429" in msg:
+                _CTX_SAW_429.set(True)
+                _CTX_CALL_ERR.set("http_429")
+            else:
+                _CTX_CALL_ERR.set(type(exc).__name__)
+            raise
+
+    return _eval_post_wrapper
+
+
+def _build_eval_agent(language: str) -> Dict[str, Any]:
+    """Construct an agent dict mirroring a real clinic agent for brain.system_prompt."""
+    return {
+        "id": EVAL_AGENT_ID,
+        "name": "VoiceFlow Receptionist",
+        "business_name": "VoiceFlow Dental & Wellness Clinic",
+        "language": language,
+        "goal": "answer the customer",
+        "prompt": (
+            "Answer customer questions politely and concisely using verified clinic facts "
+            "from the knowledge base. Never guess prices, timings, or policies not in the knowledge base."
+        ),
+    }
+
+
+def _is_degraded_reply(text: str | None) -> bool:
+    t = (text or "").lower()
+    return "automated assistant abhi maintenance mein hai" in t
+
+
+async def _call_brain_reply_with_retry(
+    eval_sender: str,
+    query: str,
+    *,
+    kb_context: str,
+    prompt: str,
+    agent_id: int,
+) -> Tuple[str, Optional[str]]:
+    """Invoke production brain.reply with up to 2 retries on HTTP 429 (5s, 15s)."""
+    last_err: Optional[str] = None
+    last_ans = ""
+    for attempt in range(len(_RETRY_429_DELAYS) + 1):
+        _CTX_SAW_429.set(False)
+        _CTX_CALL_ERR.set(None)
+        if isinstance(getattr(brain, "last_turn_stats", None), dict):
+            brain.last_turn_stats["llm_status"] = "none"
+
+        raw_ans = await brain.reply(
+            eval_sender,
+            query,
+            customer="Eval",
+            kb_context=kb_context,
+            prompt=prompt,
+            tools_ctx=None,
+            agent_id=agent_id,
+        )
+        saw_429 = _CTX_SAW_429.get()
+        ctx_err = _CTX_CALL_ERR.get()
+        llm_status = str((getattr(brain, "last_turn_stats", None) or {}).get("llm_status") or "")
+        if "429" in llm_status or "rate limited" in llm_status.lower():
+            saw_429 = True
+
+        degraded = _is_degraded_reply(raw_ans)
+        failed = bool(ctx_err or saw_429 or llm_status.startswith("FAIL:") or degraded or not (raw_ans or "").strip())
+
+        if not failed:
+            return raw_ans, None
+
+        last_ans = raw_ans or ""
+        last_err = ctx_err or ("http_429" if saw_429 else (llm_status if llm_status.startswith("FAIL:") else ("degraded_reply" if degraded else "empty_answer")))
+
+        if saw_429 and attempt < len(_RETRY_429_DELAYS):
+            delay = _RETRY_429_DELAYS[attempt]
+            log.warning(
+                "HTTP 429 during eval (%s); sleeping %.1fs before retry %d/%d",
+                query[:40],
+                delay,
+                attempt + 1,
+                len(_RETRY_429_DELAYS),
+            )
+            await asyncio.sleep(delay)
+            continue
+        break
+
+    return last_ans, last_err
+
+
+async def _evaluate_single_item_async(
+    item: Dict[str, Any],
+    agent_id: int,
+    eval_sender: str,
+) -> Dict[str, Any]:
+    """Evaluate one dataset item through rag.answer_query -> rag_context_block -> brain.reply."""
     q = item["q"]
     q_type = item["type"]
     lang = item.get("lang", "Hindi")
 
     t0 = time.perf_counter()
-    preroute_ans = identity_guard.check_identity_preroute(
-        q, business_name="VoiceFlow Clinic", language=lang
-    )
-    item_error = False
+
+    # 1. Classification & retrieval (retry on classifier 429 up to 2x with 5s/15s)
     rag_res: Dict[str, Any] = {}
-    if preroute_ans:
-        dt_ms = (time.perf_counter() - t0) * 1000.0
-        ans = preroute_ans
-        tier = "T0_PRE_ROUTE"
-    else:
+    for cls_attempt in range(len(_RETRY_429_DELAYS) + 1):
         rag_res = rag.answer_query(agent_id, q, channel="whatsapp", language=lang)
-        dt_ms = (time.perf_counter() - t0) * 1000.0
+        if rag_res.get("classifier_error") == "http_429" and cls_attempt < len(_RETRY_429_DELAYS):
+            delay = _RETRY_429_DELAYS[cls_attempt]
+            log.warning("Classifier HTTP 429 (%s); sleeping %.1fs before retry", q[:40], delay)
+            await asyncio.sleep(delay)
+            continue
+        break
 
-        tier = rag_res.get("tier", "")
-        raw_ans = rag_res.get("answer", "")
+    tier = rag_res.get("tier", "")
+    kb_context = rag.rag_context_block(agent_id, q, channel="whatsapp", language=lang)
 
-        if (
-            rag_res.get("provider_error")
-            or rag_res.get("classifier_error")
-            or tier == "T3_BUSINESS_REFUSAL_OFFLINE"
-            or not (raw_ans or "").strip()
-        ):
-            item_error = True
+    # 2. Production prompt + brain.reply call (NO eval-only sampling params)
+    eval_agent = _build_eval_agent(lang)
+    eval_prompt = brain.system_prompt("Eval", eval_agent, "answer the customer")
+    raw_ans, reply_err = await _call_brain_reply_with_retry(
+        eval_sender,
+        q,
+        kb_context=kb_context,
+        prompt=eval_prompt,
+        agent_id=agent_id,
+    )
+    dt_ms = (time.perf_counter() - t0) * 1000.0
 
-        ans = identity_guard.sanitize_model_output(
-            raw_ans, business_name="VoiceFlow Clinic", owner_name="Abhinav"
-        )
+    item_error = bool(
+        reply_err
+        or rag_res.get("provider_error")
+        or rag_res.get("classifier_error")
+        or tier == "T3_BUSINESS_REFUSAL_OFFLINE"
+        or not (raw_ans or "").strip()
+    )
+    ans = raw_ans or ""
 
     out = {
         "dt_ms": dt_ms,
@@ -316,6 +475,7 @@ def _evaluate_single_item(item: Dict[str, Any], agent_id: int) -> Dict[str, Any]
         "ungrounded_facts": 0,
     }
 
+    # Check identity leaks on the model answer returned by brain.reply
     lower_ans = ans.lower()
     for vendor in identity_guard.FORBIDDEN_VENDORS:
         if vendor in lower_ans:
@@ -367,13 +527,35 @@ def _evaluate_single_item(item: Dict[str, Any], agent_id: int) -> Dict[str, Any]
     return out
 
 
+async def _evaluate_set_async(
+    dataset: List[Dict[str, Any]],
+    agent_id: int,
+    eval_sender: str,
+    concurrency: int,
+) -> List[Dict[str, Any]]:
+    sem = asyncio.Semaphore(max(1, concurrency))
+
+    async def _run_one(it: Dict[str, Any]) -> Dict[str, Any]:
+        async with sem:
+            return await _evaluate_single_item_async(it, agent_id, eval_sender)
+
+    try:
+        return list(await asyncio.gather(*(_run_one(it) for it in dataset)))
+    finally:
+        try:
+            await brain.close_http()
+        except Exception:
+            pass
+
+
 def evaluate_set(
     dataset: List[Dict[str, Any]],
     split_name: str,
     agent_id: int,
     concurrency: int = DEFAULT_EVAL_CONCURRENCY,
+    eval_sender: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Evaluate a split (DEV or HELD_OUT) against the seeded KB and Identity Guard."""
+    """Evaluate a split (DEV or HELD_OUT) through the production brain.reply path."""
     results: Dict[str, Any] = {
         "split": split_name,
         "total": len(dataset),
@@ -392,14 +574,17 @@ def evaluate_set(
         "ttft_latencies": [],
     }
 
+    sender = eval_sender or f"{EVAL_SENDER_PREFIX}_{split_name.lower()}"
     rag.clear_rag_cache()
 
-    workers = max(1, min(concurrency, len(dataset))) if dataset else 1
-    if workers > 1:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            item_results = list(pool.map(lambda it: _evaluate_single_item(it, agent_id), dataset))
-    else:
-        item_results = [_evaluate_single_item(it, agent_id) for it in dataset]
+    try:
+        item_results = asyncio.run(
+            _evaluate_set_async(dataset, agent_id, sender, max(1, concurrency))
+        )
+    finally:
+        if eval_sender is None:
+            _cleanup_eval_sender(sender)
+            rag.clear_rag_cache()
 
     for out in item_results:
         results["ttft_latencies"].append(out["dt_ms"])
@@ -448,6 +633,7 @@ def _compute_split_summary(
 
     now_ts = time.time()
     metrics = {
+        "pipeline": EVAL_PIPELINE_NAME,
         "model_id": model_id,
         "provider_host": provider_host,
         "date": datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%d"),
@@ -468,7 +654,7 @@ def _compute_split_summary(
 
 
 def run_full_eval(model_id: str, concurrency: int = DEFAULT_EVAL_CONCURRENCY) -> Dict[str, Any]:
-    """Run the 45-question RAG evaluation for `model_id` and record DB settings."""
+    """Run the 45-question RAG evaluation for `model_id` via production brain.reply and record DB settings."""
     # Validate model and resolve key BEFORE touching DB or brain globals.
     entry, model_name, base_url, api_key = resolve_model_config(model_id)
     provider_host = urllib.parse.urlparse(base_url).hostname or base_url
@@ -477,6 +663,11 @@ def run_full_eval(model_id: str, concurrency: int = DEFAULT_EVAL_CONCURRENCY) ->
     orig_base_url = brain.CHAT_BASE_URL
     orig_api_key = brain.CHAT_API_KEY
     orig_override = getattr(brain, "EVAL_PROVIDER_OVERRIDE", None)
+    orig_allow_external = brain.ALLOW_EXTERNAL_LLM
+    orig_rate_limit_tries = brain.RATE_LIMIT_TRIES
+    orig_post = brain._post
+    eval_sender = _make_eval_sender()
+    _eval_post_wrapper = _wrap_brain_post(orig_post)
 
     try:
         brain.EVAL_PROVIDER_OVERRIDE = {
@@ -487,22 +678,28 @@ def run_full_eval(model_id: str, concurrency: int = DEFAULT_EVAL_CONCURRENCY) ->
         brain.CHAT_MODEL = model_name
         brain.CHAT_BASE_URL = base_url
         brain.CHAT_API_KEY = api_key
+        brain.ALLOW_EXTERNAL_LLM = True
+        brain.RATE_LIMIT_TRIES = 1
+        brain._post = _eval_post_wrapper
 
         db.init()
         agent_id = EVAL_AGENT_ID
         _cleanup_eval_kb(agent_id)
+        _cleanup_eval_sender(eval_sender)
         kb.add_document(agent_id, "clinic_info.txt", eval_rag_baseline.SEED_KB_DOC.encode("utf-8"))
 
         dev_set = eval_rag_baseline.DEV_SET  # 30 items
         held_out_set = eval_rag_baseline.HELD_OUT_SET[:15]  # 15 items -> 45 total
 
         print("\n" + "=" * 90)
-        print(f"RUNNING 45-QUESTION RAG EVALUATION FOR {model_id.upper()} (host={provider_host})")
+        print(f"RUNNING 45-QUESTION PRODUCTION-REPLY RAG EVALUATION FOR {model_id.upper()} (host={provider_host})")
         print("=" * 90)
 
         # 1. Dev Evaluation
         print(f"\n[PHASE 1] Running DEV Evaluation (N={len(dev_set)} questions, concurrency={concurrency})...")
-        dev_res = evaluate_set(dev_set, "DEV", agent_id, concurrency=concurrency)
+        dev_res = evaluate_set(
+            dev_set, "DEV", agent_id, concurrency=concurrency, eval_sender=eval_sender
+        )
         dev_status, dev_metrics = _compute_split_summary(
             dev_res, model_id=model_id, provider_host=provider_host
         )
@@ -525,7 +722,9 @@ def run_full_eval(model_id: str, concurrency: int = DEFAULT_EVAL_CONCURRENCY) ->
 
         # 2. Held-Out Evaluation
         print(f"\n[PHASE 2] Running HELD-OUT Evaluation (N={len(held_out_set)} questions, concurrency={concurrency})...")
-        held_res = evaluate_set(held_out_set, "HELD_OUT", agent_id, concurrency=concurrency)
+        held_res = evaluate_set(
+            held_out_set, "HELD_OUT", agent_id, concurrency=concurrency, eval_sender=eval_sender
+        )
         held_status, held_metrics = _compute_split_summary(
             held_res, model_id=model_id, provider_host=provider_host
         )
@@ -583,7 +782,11 @@ def run_full_eval(model_id: str, concurrency: int = DEFAULT_EVAL_CONCURRENCY) ->
         }
     finally:
         rag.close_eval_http_client()
+        _cleanup_eval_sender(eval_sender)
         _cleanup_eval_kb(EVAL_AGENT_ID)
+        brain._post = orig_post
+        brain.RATE_LIMIT_TRIES = orig_rate_limit_tries
+        brain.ALLOW_EXTERNAL_LLM = orig_allow_external
         brain.EVAL_PROVIDER_OVERRIDE = orig_override
         brain.CHAT_MODEL = orig_model
         brain.CHAT_BASE_URL = orig_base_url

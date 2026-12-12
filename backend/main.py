@@ -547,6 +547,22 @@ def _read_eval_status(model_id: str) -> dict:
     )
     date = held_m.get("date") or dev_m.get("date")
     provider_host = held_m.get("provider_host") or dev_m.get("provider_host")
+    dev_pipeline = dev_m.get("pipeline") if dev_m else None
+    held_pipeline = held_m.get("pipeline") if held_m else None
+    is_legacy = bool(
+        (dev_status or held_status)
+        and dev_status != "error"
+        and held_status != "error"
+        and (
+            (dev_status == "passed" and dev_pipeline != "production_reply")
+            or (held_status == "passed" and held_pipeline != "production_reply")
+        )
+    )
+    pipeline = (
+        "production_reply"
+        if dev_pipeline == "production_reply" and held_pipeline == "production_reply"
+        else (held_pipeline or dev_pipeline)
+    )
 
     ts_vals = [float(m["timestamp"]) for m in present if m.get("timestamp") is not None]
     ts = max(ts_vals) if ts_vals else None
@@ -564,6 +580,8 @@ def _read_eval_status(model_id: str) -> dict:
         "ungroundedFacts": ungrounded_facts,
         "date": date,
         "providerHost": provider_host,
+        "pipeline": pipeline,
+        "legacy": is_legacy,
         "ts": ts,
     }
 

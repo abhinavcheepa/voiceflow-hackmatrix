@@ -249,13 +249,26 @@ def is_provider_configured(entry: Dict[str, Any]) -> bool:
     return True
 
 
+REQUIRED_EVAL_PIPELINE = "production_reply"
+
+
 def check_rag_eval_gate(model_id: str) -> bool:
-    """Check if the model has passed RAG evaluation (dev eval + held-out run in DB)."""
+    """Check if the model has passed the production_reply RAG evaluation (dev + held-out in DB)."""
     try:
+        import json
         import db
         dev_res = db.get_setting(f"rag_eval_dev_{model_id}")
         held_res = db.get_setting(f"rag_eval_held_out_{model_id}")
-        return dev_res == "passed" and held_res == "passed"
+        if dev_res != "passed" or held_res != "passed":
+            return False
+        for key in (f"rag_eval_dev_metrics_{model_id}", f"rag_eval_held_out_metrics_{model_id}"):
+            raw = db.get_setting(key)
+            if not raw:
+                return False
+            data = json.loads(raw)
+            if not isinstance(data, dict) or data.get("pipeline") != REQUIRED_EVAL_PIPELINE:
+                return False
+        return True
     except Exception:
         return False
 
