@@ -36,12 +36,13 @@ import dotenv
 env_path = BACKEND_DIR / ".env"
 root_env_path = BACKEND_DIR.parent / ".env"
 loaded_env_file = "none"
-if env_path.exists():
-    dotenv.load_dotenv(str(env_path))
-    loaded_env_file = "backend/.env"
-elif root_env_path.exists():
-    dotenv.load_dotenv(str(root_env_path))
-    loaded_env_file = ".env"
+if os.getenv("VF_TEST_MODE") != "1":
+    if env_path.exists():
+        dotenv.load_dotenv(str(env_path))
+        loaded_env_file = "backend/.env"
+    elif root_env_path.exists():
+        dotenv.load_dotenv(str(root_env_path))
+        loaded_env_file = ".env"
 
 import auth
 import brain

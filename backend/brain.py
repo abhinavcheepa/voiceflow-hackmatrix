@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import time
 from typing import Any
 
 import httpx
@@ -74,6 +75,11 @@ FALLBACK_BASE_URL = os.getenv("FALLBACK_BASE_URL", "")
 FALLBACK_API_KEY = os.getenv("FALLBACK_API_KEY", "")
 FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "")
 
+# Strict single-provider override used only by offline/online evaluation scripts
+# (run_rag_eval.py). When set to {"base": ..., "key": ..., "model": ...},
+# chat_providers() returns exclusively [that dict] with no fallbacks or _secret().
+EVAL_PROVIDER_OVERRIDE: dict[str, Any] | None = None
+
 
 def _secret(name: str, fallback: str = "") -> str:
     try:
@@ -94,6 +100,8 @@ def _secret(name: str, fallback: str = "") -> str:
 def chat_providers() -> list[dict]:
     """Ordered chat endpoints to try. Each is tried in turn until one answers,
     so a provider outage degrades to the next instead of dropping the reply."""
+    if EVAL_PROVIDER_OVERRIDE is not None:
+        return [dict(EVAL_PROVIDER_OVERRIDE)]
     chat_key = _secret("CHAT_API_KEY", CHAT_API_KEY) or _secret("GROQ_API_KEY", GROQ_KEY)
     primary_base = (CHAT_BASE_URL or os.getenv("CHAT_BASE_URL", "")).rstrip("/")
     primary_model = CHAT_MODEL or os.getenv("CHAT_MODEL", "")
@@ -468,7 +476,7 @@ def _clean(text: str) -> str:
 
 def stt_backend() -> str:
     """Which transcription backend will actually run."""
-    if STT_PROVIDER in ("groq", "local", studio.ASR):
+    if STT_PROVIDER in ("groq", "local", "sarvam-stt", studio.ASR):
         return STT_PROVIDER
     return "groq" if _secret("GROQ_API_KEY", GROQ_KEY) else "local"
 
@@ -710,6 +718,87 @@ def check_audio_loudness(audio: bytes, min_duration_sec: float = 0.25, min_rms: 
     return True, "ok"
 
 
+def _record_stt(provider_id: str, ok: bool, ms: int, language: str | None = "", err: Exception | None = None) -> None:
+    try:
+        err_name = type(err).__name__ if err is not None else ""
+        db.record_provider_call("stt", provider_id, ok, ms, language=language or "", error=err_name)
+    except Exception:
+        pass
+
+
+async def _timed_stt(provider_id: str, language: str | None, coro):
+    t0 = time.perf_counter()
+    try:
+        res = await coro
+    except (Exception, asyncio.CancelledError) as e:
+        ms = int((time.perf_counter() - t0) * 1000)
+        _record_stt(provider_id, False, ms, language, e)
+        raise
+    ms = int((time.perf_counter() - t0) * 1000)
+    _record_stt(provider_id, True, ms, language, None)
+    return res
+
+
+async def _run_stt(
+    backend: str,
+    audio: bytes,
+    filename: str = "note.ogg",
+    vocab: str = "",
+    language: str | None = None,
+    fallback_language: str | None = None,
+) -> tuple[str, str, str]:
+    """Execute one STT backend and return (text, status, reason)."""
+    if backend == studio.ASR:
+        raw_text = await _timed_stt(backend, language, studio.transcribe(audio, filename, language, vocab))
+        cleaned = _clean(raw_text)
+        if vocab and _echoes_vocab(raw_text, vocab):
+            cleaned = ""
+        status = "valid" if cleaned else "silence"
+        reason = "ok" if cleaned else "studio_empty_or_degenerate"
+        return cleaned, status, reason
+
+    if backend == "local":
+        raw_text = await _timed_stt(
+            backend, language, asyncio.to_thread(_transcribe_local, audio, vocab, language, fallback_language)
+        )
+        if not raw_text.strip():
+            return "", "silence", "local_empty"
+        cleaned = _clean(raw_text)
+        if not cleaned:
+            return "", "silence", "local_hallucination_or_degenerate"
+        return cleaned, "valid", "ok"
+
+    if backend == "voice-core":
+        from voice_core_client import voice_core_client
+        vc_res = await _timed_stt("voice-core", language, voice_core_client.transcribe(audio, language=language or "auto"))
+        raw_text = vc_res.get("text", "")
+        cleaned = _clean(raw_text)
+        status = "valid" if cleaned else "silence"
+        reason = "voice_core_ok" if cleaned else "voice_core_empty"
+        return cleaned, status, reason
+
+    if backend == "groq":
+        raw_text, status, reason = await _timed_stt(
+            backend, language, _transcribe_groq_detailed(audio, filename, vocab, language, fallback_language)
+        )
+        if vocab and _echoes_vocab(raw_text, vocab):
+            return "", "silence", "echoes_vocab"
+        return raw_text, status, reason
+
+    if backend == "sarvam-stt":
+        raw_text = await _timed_stt(
+            backend, language, _transcribe_sarvam(audio, filename, vocab, language, fallback_language)
+        )
+        if not raw_text.strip():
+            return "", "silence", "sarvam_empty"
+        cleaned = _clean(raw_text)
+        if not cleaned:
+            return "", "silence", "sarvam_hallucination_or_degenerate"
+        return cleaned, "valid", "ok"
+
+    raise RuntimeError(f"Unknown STT backend: {backend!r}")
+
+
 async def transcribe_detailed(
     audio: bytes,
     filename: str = "note.ogg",
@@ -741,76 +830,60 @@ async def transcribe_detailed(
         filename = "note.webm"
     vocab = vocab[:VOCAB_CHARS]
 
-    if stt_backend() == studio.ASR:
-        raw_text = await studio.transcribe(audio, filename, language, vocab)
-        cleaned = _clean(raw_text)
-        if vocab and _echoes_vocab(raw_text, vocab):
-            cleaned = ""
-        last_stt_status = "valid" if cleaned else "silence"
-        last_stt_reason = "ok" if cleaned else "studio_empty_or_degenerate"
-        return cleaned, last_stt_status, last_stt_reason
-
-    if stt_backend() == "local":
-        raw_text = await asyncio.to_thread(_transcribe_local, audio, vocab, language, fallback_language)
-        if not raw_text.strip():
-            last_stt_status = "silence"
-            last_stt_reason = "local_empty"
-            return "", "silence", "local_empty"
-        cleaned = _clean(raw_text)
-        if not cleaned:
-            last_stt_status = "silence"
-            last_stt_reason = "local_hallucination_or_degenerate"
-            return "", "silence", last_stt_reason
-        last_stt_status = "valid"
-        last_stt_reason = "ok"
-        return cleaned, "valid", "ok"
-
-    if not ALLOW_EXTERNAL_STT:
-        # Route inbound WhatsApp voice-note STT through voice-core local faster-whisper
-        try:
-            from voice_core_client import voice_core_client
-            vc_res = await voice_core_client.transcribe(audio, language=language or "auto")
-            raw_text = vc_res.get("text", "")
-            cleaned = _clean(raw_text)
-            last_stt_status = "valid" if cleaned else "silence"
-            last_stt_reason = "voice_core_ok" if cleaned else "voice_core_empty"
-            return cleaned, last_stt_status, last_stt_reason
-        except Exception as vc_err:
-            log.info("voice-core transcription attempted, falling back to local faster-whisper (%s)", vc_err)
-            if _local_stt_available():
-                raw_text = await asyncio.to_thread(_transcribe_local, audio, vocab, language, fallback_language)
-                cleaned = _clean(raw_text)
-                last_stt_status = "valid" if cleaned else "silence"
-                last_stt_reason = "local_ok" if cleaned else "local_empty"
-                return cleaned, last_stt_status, last_stt_reason
-            raise RuntimeError(f"Local voice-core STT unavailable and ALLOW_EXTERNAL_STT=false: {vc_err}")
-
-    try:
-        raw_text, status, reason = await _transcribe_groq_detailed(audio, filename, vocab, language, fallback_language)
-        if vocab and _echoes_vocab(raw_text, vocab):
-            last_stt_status = "silence"
-            last_stt_reason = "echoes_vocab"
-            return "", "silence", "echoes_vocab"
+    backend = stt_backend()
+    if backend == studio.ASR:
+        cleaned, status, stt_reason = await _run_stt(
+            studio.ASR, audio, filename, vocab, language, fallback_language
+        )
         last_stt_status = status
-        last_stt_reason = reason
-        return raw_text, status, reason
-    except Exception as e:  # noqa: BLE001 - any Groq failure is worth a local retry
-        if not _local_stt_available():
-            raise
-        log.warning("Groq STT failed (%s) — falling back to local whisper", type(e).__name__)
-        raw_text = await asyncio.to_thread(_transcribe_local, audio, vocab, language, fallback_language)
-        if not raw_text.strip():
-            last_stt_status = "silence"
-            last_stt_reason = "fallback_local_empty"
-            return "", "silence", "fallback_local_empty"
-        cleaned = _clean(raw_text)
-        if not cleaned:
-            last_stt_status = "silence"
-            last_stt_reason = "fallback_local_hallucination"
-            return "", "silence", last_stt_reason
-        last_stt_status = "valid"
-        last_stt_reason = "ok"
-        return cleaned, "valid", "ok"
+        last_stt_reason = stt_reason
+        return cleaned, status, stt_reason
+
+    import provider_router
+    candidates, _ = provider_router.order("stt", language)
+    if not candidates:
+        if not provider_router._stt_external_allowed():
+            try:
+                cleaned, status, stt_reason = await _run_stt(
+                    "voice-core", audio, filename, vocab, language, fallback_language
+                )
+                last_stt_status = status
+                last_stt_reason = stt_reason
+                return cleaned, status, stt_reason
+            except Exception as vc_err:
+                raise RuntimeError(
+                    f"Local voice-core STT unavailable and ALLOW_EXTERNAL_STT=false: {vc_err}"
+                ) from vc_err
+        candidates = [backend]
+
+    budget = float(os.getenv("STT_TOTAL_BUDGET_SECONDS") or 6)
+    deadline = time.monotonic() + max(0.05, budget)
+    last_err: Exception | None = None
+
+    for idx, cand in enumerate(candidates):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            text, status, stt_reason = await asyncio.wait_for(
+                _run_stt(cand, audio, filename, vocab, language, fallback_language),
+                timeout=remaining,
+            )
+            # Fall back only on exceptions or provider errors, never on valid silence/rejected/valid.
+            last_stt_status = status
+            last_stt_reason = stt_reason
+            return text, status, stt_reason
+        except asyncio.TimeoutError:
+            last_err = TimeoutError(f"STT provider {cand} exceeded total budget ({budget}s)")
+            log.warning("STT provider %s timed out within budget; aborting further fallbacks", cand)
+            break
+        except Exception as e:
+            last_err = e
+            log.warning("STT provider %s failed (%s); trying fallback if budget allows", cand, type(e).__name__)
+
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("No STT provider succeeded")
 
 
 async def transcribe(
@@ -946,6 +1019,195 @@ async def _transcribe_groq(
     return text
 
 
+SARVAM_STT_URL = "https://api.sarvam.ai/speech-to-text"
+SARVAM_STT_MODEL = "saaras:v4"
+SARVAM_STT_MAX_SECONDS = 30.0
+_INITIAL_ALLOW_EXTERNAL_STT = ALLOW_EXTERNAL_STT
+
+_SARVAM_LANG_MAP = {
+    "hi": "hi-IN", "hindi": "hi-IN", "hinglish": "hi-IN",
+    "en": "en-IN", "english": "en-IN",
+    "bn": "bn-IN", "bengali": "bn-IN",
+    "ta": "ta-IN", "tamil": "ta-IN",
+    "te": "te-IN", "telugu": "te-IN",
+    "gu": "gu-IN", "gujarati": "gu-IN",
+    "kn": "kn-IN", "kannada": "kn-IN",
+    "ml": "ml-IN", "malayalam": "ml-IN",
+    "mr": "mr-IN", "marathi": "mr-IN",
+    "pa": "pa-IN", "punjabi": "pa-IN",
+    "or": "od-IN", "od": "od-IN", "odia": "od-IN", "oriya": "od-IN",
+    "ur": "ur-IN", "urdu": "ur-IN",
+    "as": "as-IN", "assamese": "as-IN",
+    "ne": "ne-IN", "nepali": "ne-IN",
+    "kok": "kok-IN", "ks": "ks-IN", "sd": "sd-IN", "sa": "sa-IN",
+    "sat": "sat-IN", "mni": "mni-IN", "brx": "brx-IN", "mai": "mai-IN", "doi": "doi-IN",
+}
+
+_SARVAM_MIME_BY_EXT = {
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".webm": "audio/webm",
+    ".flac": "audio/flac",
+    ".aac": "audio/aac",
+    ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4",
+    ".amr": "audio/amr",
+}
+
+
+def _allow_external_stt_runtime() -> bool:
+    if bool(ALLOW_EXTERNAL_STT) != bool(_INITIAL_ALLOW_EXTERNAL_STT):
+        return bool(ALLOW_EXTERNAL_STT)
+    if "ALLOW_EXTERNAL_STT" in os.environ:
+        return os.getenv("ALLOW_EXTERNAL_STT", "false").strip().lower() in ("true", "1", "yes")
+    return bool(ALLOW_EXTERNAL_STT)
+
+
+def _sarvam_language_code(language: str | None, fallback_language: str | None = None) -> str:
+    """Map VoiceFlow language name/ISO code to Sarvam BCP-47 code or 'unknown'."""
+    raw = (language or "").strip()
+    if not raw:
+        fb = (fallback_language or "").strip()
+        if not fb:
+            return "unknown"
+        raw = fb
+    low = raw.lower()
+    if low in _SARVAM_LANG_MAP:
+        return _SARVAM_LANG_MAP[low]
+    if "-" in raw:
+        head, tail = raw.split("-", 1)
+        mapped = _SARVAM_LANG_MAP.get(head.lower())
+        if mapped:
+            return mapped
+        if head.isalpha() and len(head) in (2, 3) and tail:
+            return f"{head.lower()}-{tail.upper()}"
+    iso = to_iso_lang(raw)
+    if iso and iso in _SARVAM_LANG_MAP:
+        return _SARVAM_LANG_MAP[iso]
+    return "unknown"
+
+
+def _wav_duration_seconds(audio: bytes) -> float | None:
+    """Return WAV duration in seconds, or None if bytes are not valid RIFF/WAVE."""
+    if len(audio) < 44 or audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
+        return None
+    try:
+        import wave
+
+        with wave.open(io.BytesIO(audio), "rb") as w:
+            fr = w.getframerate()
+            nf = w.getnframes()
+            if fr > 0 and nf >= 0:
+                return nf / float(fr)
+    except Exception:
+        return None
+    return None
+
+
+def _probe_duration_ffmpeg(audio: bytes, filename: str) -> float | None:
+    """Probe compressed audio duration via bundled ffmpeg; returns None if unknown."""
+    if len(audio) < 512:
+        return None
+    try:
+        import subprocess
+        import tempfile
+        import recording
+
+        exe = recording.ffmpeg_exe()
+        if not exe:
+            return None
+        ext = os.path.splitext((filename or "note.ogg").lower())[1] or ".bin"
+        if not re.fullmatch(r"\.[a-z0-9]{1,8}", ext):
+            ext = ".bin"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            clip_path = os.path.join(tmpdir, f"probe{ext}")
+            with open(clip_path, "wb") as f:
+                f.write(audio)
+            proc = subprocess.run(
+                [exe, "-hide_banner", "-i", clip_path, "-f", "null", "-"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        stderr = proc.stderr or ""
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
+        if not m:
+            times = re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
+            if times:
+                h, mn, s = times[-1]
+                return int(h) * 3600 + int(mn) * 60 + float(s)
+            return None
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    except Exception:
+        return None
+
+
+async def _audio_duration_seconds(audio: bytes, filename: str = "note.ogg") -> float | None:
+    """Measure audio duration in seconds for length-capped STT providers."""
+    wav_dur = _wav_duration_seconds(audio)
+    if wav_dur is not None:
+        return wav_dur
+    return await asyncio.to_thread(_probe_duration_ffmpeg, audio, filename)
+
+
+async def _transcribe_sarvam(
+    audio: bytes,
+    filename: str = "note.ogg",
+    vocab: str = "",
+    language: str | None = None,
+    fallback_language: str | None = None,
+) -> str:
+    """Speech-to-text via Sarvam AI Saaras REST API (/speech-to-text)."""
+    _ = vocab  # Sarvam STT mode='transcribe' runs cleanly without Whisper prompt vocab
+    if not _allow_external_stt_runtime():
+        raise RuntimeError("External STT disabled by policy (ALLOW_EXTERNAL_STT=false).")
+    key = _secret("SARVAM_API_KEY")
+    if not key:
+        raise RuntimeError("SARVAM_API_KEY is not configured (set it in Model Engine or backend/.env).")
+
+    dur = await _audio_duration_seconds(audio, filename)
+    if dur is not None and dur > SARVAM_STT_MAX_SECONDS:
+        raise RuntimeError(
+            f"Audio duration {dur:.1f}s exceeds Sarvam STT max of {int(SARVAM_STT_MAX_SECONDS)}s."
+        )
+
+    ext = os.path.splitext((filename or "note.ogg").lower())[1]
+    mime = _SARVAM_MIME_BY_EXT.get(ext, "application/octet-stream")
+    lang_code = _sarvam_language_code(language, fallback_language)
+    data = {
+        "model": SARVAM_STT_MODEL,
+        "language_code": lang_code,
+        "mode": "transcribe",
+    }
+
+    try:
+        r = await http().post(
+            SARVAM_STT_URL,
+            headers={"api-subscription-key": key},
+            files={"file": (filename or "note.ogg", audio, mime)},
+            data=data,
+            timeout=30.0,
+        )
+    except httpx.TimeoutException as e:
+        raise RuntimeError("Sarvam STT timed out before responding.") from e
+    except httpx.HTTPError as e:
+        raise RuntimeError(f"Sarvam STT network error: {type(e).__name__}") from e
+
+    if r.status_code in (401, 403):
+        raise RuntimeError(f"Sarvam STT authentication failed (HTTP {r.status_code}) — check SARVAM_API_KEY.")
+    if r.status_code == 402:
+        raise RuntimeError("Sarvam STT quota or credits exhausted (HTTP 402).")
+    if r.status_code == 429:
+        raise RuntimeError("Sarvam STT rate limit exceeded (HTTP 429).")
+    if r.status_code >= 400:
+        raise RuntimeError(f"Sarvam STT request failed (HTTP {r.status_code}).")
+
+    body = r.json()
+    return (body.get("transcript") or "").strip()
+
+
 _local_model = None
 
 
@@ -982,6 +1244,11 @@ def stt_status() -> dict:
                 "detail": "VoiceStudio transcription. Connection status is available in Voice Studio."}
     model_name = os.getenv("WHISPER_MODEL") or os.getenv("LOCAL_STT_MODEL") or "base"
     compute = os.getenv("WHISPER_COMPUTE") or "int8"
+    if backend == "sarvam-stt":
+        has_key = bool(_secret("SARVAM_API_KEY"))
+        if not has_key:
+            return {"backend": "sarvam-stt", "status": "fail", "model": SARVAM_STT_MODEL, "reason": "SARVAM_API_KEY missing"}
+        return {"backend": "sarvam-stt", "status": "ok", "model": SARVAM_STT_MODEL, "detail": f"Sarvam AI STT ({SARVAM_STT_MODEL})"}
     if backend == "groq":
         return {"backend": "groq", "status": "ok", "model": STT_MODEL, "detail": f"hosted Groq Whisper API ({STT_MODEL})"}
     if not _local_stt_available():

@@ -81,10 +81,10 @@ flowchart TB
     end
 
     subgraph Engines["4. Speech, AI & Cloning Engines"]
-        STT["🗣️ Speech-to-Text<br/>Groq whisper-large-v3-turbo / local faster-whisper"]
+        STT["🗣️ Speech-to-Text<br/>Groq Whisper / Sarvam Saaras / faster-whisper / VoiceStudio"]
         LLM["🤖 LLM & Failover<br/>Groq / NVIDIA NIM / Local Ollama"]
-        TTS["🔊 Text-to-Speech<br/>Sarvam Bulbul v3 / Edge TTS / Cartesia / Magpie"]
-        GPU["🚀 Kaggle T4 GPU / Local CPU<br/>OmniVoice Zero-Shot & OpenVoice v2"]
+        TTS["🔊 Text-to-Speech<br/>Edge / Sarvam Bulbul v3 / Cartesia / Magpie / VoiceStudio"]
+        GPU["🚀 Voice Cloning<br/>OpenVoice v2 (local) & OmniVoice (Kaggle GPU / local CPU)"]
     end
 
     BRW <-->|REST + SSE + WebSocket| CAD
@@ -204,9 +204,9 @@ flowchart LR
 | **My Assistant (Owner Copilot)** | ✅ Live | PIN-authenticated owner mode (`POST /api/assistant/auth`) with full tool access (stock, bills, bookings, WhatsApp messaging, allowlist control), confirmation gate, and sentence-streamed replies. |
 | **Sarvam AI Bulbul v3 TTS** | ✅ Live | Natural Indian voices (`ritu`, `priya`, `neha`, `shreya`, `kavya`, `shubh`, `aditya`, `rohan`, `kabir`) across `hi-IN`, `en-IN`, `mr-IN`, `ta-IN`, `te-IN` with phrase caching and retry logic. |
 | **Multi-Provider TTS + Circuit Breaker** | ✅ Live | Supports **Sarvam AI**, **Microsoft Edge TTS**, **Cartesia Sonic**, **NVIDIA Magpie**, and **VoiceStudio (`voice-core`)**, behind a `TTSCircuitBreaker` (5 failures / 30s → 60s text-only mode). |
-| **Speech-to-Text (STT)** | ✅ Live | **Groq Whisper (`whisper-large-v3-turbo`)** for fast Hindi/Hinglish/English recognition + automatic fallback to local **`faster-whisper`** with hallucination & language-outlier filtering. |
-| **OmniVoice Zero-Shot Voice Cloning** | ✅ Live (Dev) | Clone your voice from a 3–12s server-issued consent recording (Hindi or English). Supports **Kaggle T4 GPU** or **Local CPU**, previewable in 600+ languages with instant **Revoke** & **Purge**. |
-| **OpenVoice v2 Local Cloning** | ✅ Live | Free local tone-color conversion (`backend/clones/`) on top of Edge TTS base voices. |
+| **Speech-to-Text (STT)** | ✅ Live | **Groq Whisper**, **Sarvam STT (`saaras:v4`)**, **local `faster-whisper`**, and **VoiceStudio ASR**, routed via `provider_router` within `STT_TOTAL_BUDGET_SECONDS`. |
+| **OmniVoice Zero-Shot Voice Cloning** | ✅ Live (Dev) | Consent-verified cloning from a 3–12s recording (**Kaggle T4 GPU** or **local CPU**). Used directly in **WhatsApp voice replies** (bypasses `voice-core`, MP3-encoded) and **gated on live calls** (`omni_live_calls`, disabled above 3s/sentence median latency). |
+| **OpenVoice v2 Local Cloning** | ✅ Live | Local tone-color conversion (`backend/clones/`, `clone:<id>`) layered onto Edge base audio for WebCall and WhatsApp voice replies (`ALLOW_EXTERNAL_TTS` required). |
 | **WhatsApp Web Bridge (`wa-bridge`)** | ✅ Live | QR-paired `whatsapp-web.js` Puppeteer bridge (no Meta KYC required) with text + voice-note replies, allowlist protection, `STOP` opt-out suppression, and owner notifications. |
 | **Event Automation & Job Worker** | ✅ Live | Idempotent `events` + `automation_rules` + Dead-Letter Queue (`automation_dlq`), plus atomic 15s background worker (`retry_reply`, `follow_up`, `reminder`) with dashboard pause toggle. |
 | **Business Operations Suite** | ✅ Live | Manage **Agents** (multi-persona + live handoff), **Adaptive Learning**, **Knowledge Base**, **Bookings**, **Stock/Inventory**, **Bills/Invoices**, **Contacts CRM**, **Campaigns**, and **Analytics**. |
@@ -345,23 +345,80 @@ Access the production dashboard at **http://localhost** (or your configured HTTP
 
 ---
 
-## Run & Access Every Service 100% Free (₹0 Stack)
+## Speech, Cloning & Routing Matrix
 
-You can run **every single feature** of VoiceFlow AI without paying a rupee or entering a credit card. Pick either the **Zero-API Local Mode** or the **Free Cloud Tier Mode**:
+### Supported Providers
 
-### Service-by-Service Free Breakdown
+| Category | Provider | Where It Is Used & Key Requirements |
+| :--- | :--- | :--- |
+| **TTS** | **Edge** (`edge`) | Multilingual Indian & English synthesis; no API key required (`ALLOW_EXTERNAL_TTS=true`). |
+| **TTS** | **Sarvam TTS** (`sarvam`) | Bulbul v3 Indic & English voices; requires `SARVAM_API_KEY`. |
+| **TTS** | **Cartesia** (`cartesia`) | Cartesia Sonic streaming TTS; requires `CARTESIA_API_KEY`. |
+| **TTS** | **Magpie** (`magpie`) | NVIDIA NVCF Multilingual TTS; requires `NVIDIA_ENABLED=1` and `NVIDIA_KEY_TTS`. |
+| **TTS** | **VoiceStudio** (`voicestudio`) | Local/companion studio speech service (`VOICESTUDIO_URL`); skips automatic fallback router. |
+| **STT** | **Groq** (`groq`) | Hosted `whisper-large-v3-turbo`; requires `GROQ_API_KEY` + `ALLOW_EXTERNAL_STT=true`. |
+| **STT** | **local faster-whisper** (`local`) | On-device CPU transcription (`faster-whisper-base-int8`, ~3.5s/turn on CPU); no API key. |
+| **STT** | **Sarvam STT** (`sarvam-stt`) | Sarvam AI `saaras:v4` REST API (`/speech-to-text`); requires `SARVAM_API_KEY` + `ALLOW_EXTERNAL_STT=true`. |
+| **STT** | **VoiceStudio** (`voicestudio-asr`) | Local/companion studio transcription service (`VOICESTUDIO_URL`); single-attempt primary mode. |
+| **Clone** | **OpenVoice** (`clone:<id>`) | Tone-color conversion on top of Edge TTS; used across **WebCall** and **WhatsApp voice replies** (respects `CLONE_TIMEOUT_SECONDS` & `ALLOW_EXTERNAL_TTS`). |
+| **Clone** | **OmniVoice** (`omni:<tenant>:<uuid>`) | Consented dev-only cloning (`CC-BY-NC`, blocked in production). Used in **WhatsApp voice replies** (MP3) and **gated in live calls** (`omni_live_calls == "1"` and `<= 3000 ms` benchmark median; `OMNIVOICE_TIMEOUT_SECONDS`). |
 
-| Service | 100% Free Provider | Cost & Limits | How to Enable in `backend/.env` |
+### Routing Modes & Live Call Stats
+
+- **Real Stats Recording**: Every actual TTS synthesis and STT transcription call records outcome (`ok`), latency (`ms`), language, and short exception class to `provider_stats` (7-day retention; spoken text and audio are never stored). Model Hub cards show live `median` / `p95` / success rate / sample count `n` alongside `indicative` reference baselines.
+- **Routing Modes** (`GET`/`PUT /api/models/routing` or `ROUTING_MODE`):
+  - **`manual`**: Selected primary provider first, then configured fallbacks matching the turn's language and external policy.
+  - **`fastest`**: Orders configured language-capable providers by ascending 7-day `median_ms` (requires `n >= 5`).
+  - **`accurate`**: Orders by ascending round-trip intelligibility WER from the latest `/api/models/benchmark` run (`benchmark:latest`).
+  - **`balanced`**: Combined score `0.5 * normalized(median_ms) + 0.5 * normalized(WER)` across providers with both `n >= 5` and benchmark WER.
+  - If no provider qualifies in automatic modes, the router uses `manual` ordering (`note: "no data yet"`).
+- **Safe Fallback Rules**: Fallbacks run within `TTS_TOTAL_BUDGET_SECONDS` (default `10s`) / `STT_TOTAL_BUDGET_SECONDS` (default `6s`), swap to the target provider's own default voice ID (`_default_voice_for`), and STT never falls back on a valid `'silence'` detection.
+
+---
+
+## Licensing and cost notes
+
+- **Edge TTS** (`edge`) calls Microsoft's unofficial public speech endpoint. It needs no key for development testing, but has **no SLA and no commercial licence guarantee** — do not represent it as commercially licensed.
+- **Sarvam AI** (`sarvam` & `sarvam-stt`) uses paid pay-as-you-go APIs (`SARVAM_API_KEY`). Before selling or redistributing Sarvam-generated or cloned customer audio commercially, perform a **commercial-licensing check** against Sarvam's terms.
+- **Provider Pricing Changes**: VoiceFlow never hardcodes live vendor tariffs in code or UI. Check each vendor's official pricing page before production budgeting:
+  - Sarvam AI: [sarvam.ai/api-pricing](https://www.sarvam.ai/api-pricing)
+  - Cartesia AI: [cartesia.ai/pricing](https://cartesia.ai/pricing)
+  - Groq Cloud: [console.groq.com](https://console.groq.com)
+  - NVIDIA NIM / NVCF: [build.nvidia.com](https://build.nvidia.com)
+- **OmniVoice (`CC-BY-NC`)**: Non-commercial weights (`ENABLE_OMNIVOICE_PREVIEW=true` is blocked in `ENV=production` at startup).
+
+---
+
+## Optional services
+
+Configure optional features in `backend/.env` and verify readiness via `GET /health`:
+
+| Service | Exact Enable Steps | Verification Field |
+| :--- | :--- | :--- |
+| **Vapi (Hosted Telephony)** | Set `VAPI_PRIVATE_KEY`, `VAPI_WEBHOOK_SECRET`, `PUBLIC_URL` (public HTTPS URL), and `ALLOW_EXTERNAL_TELEPHONY=true` in `backend/.env`. Point your Vapi assistant webhook URL to `<PUBLIC_URL>/api/vapi/webhook`. | `GET /health` → `"vapi": true` |
+| **Web Push (VAPID)** | Run `cd backend && python -m push generate-keys`, then set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_CONTACT=mailto:...` in `backend/.env`. | `GET /health` → `"push": true` |
+| **Owner Assistant (`ASSISTANT_PIN`)** | Set `ASSISTANT_PIN` (8+ characters, non-default) in `backend/.env` for remote Wi-Fi access to **My Assistant**. Frontend exchanges the PIN at `POST /api/assistant/auth`. | `POST /api/assistant/auth` (returns session token; intentionally omitted from unauthenticated `/health`) |
+| **Asterisk PBX (Self-Hosted)** | Configure Asterisk on Linux (`asterisk/`) and set `ASTERISK_ARI_URL`, `ASTERISK_ARI_USERNAME`, `ASTERISK_ARI_PASSWORD`, and `ASTERISK_ARI_APP` in `backend/.env`. | `GET /health` → `"asterisk": true` |
+| **WhatsApp Web Bridge (`wa-bridge`)** | Use a **dedicated SIM** (WhatsApp Web automation is outside Meta's official Cloud API Terms and carries ban risk). Set `WHATSAPP_PROVIDER=web`, `WA_BRIDGE_URL=http://127.0.0.1:8100`, and matching `WA_BRIDGE_TOKEN` (`BRIDGE_TOKEN` in `wa-bridge`), then run `cd wa-bridge && npm install && npm start` and scan the QR code. | `GET /health` → `"whatsapp": true` |
+
+---
+
+## Local & Zero-Card Setup Modes
+
+You can develop and run VoiceFlow AI using **local open-source compute** (Ollama, `faster-whisper`, OpenVoice v2, SQLite WAL) alongside **third-party developer/trial tiers** or **paid pay-as-you-go APIs** depending on your requirements:
+
+### Service-by-Service Breakdown
+
+| Service | Local / Open-Source Option | Hosted Cloud Option | How to Configure in `backend/.env` |
 | :--- | :--- | :--- | :--- |
-| **LLM (Brain & Tools)** | **Ollama** (local) *or* **Groq Free Tier** / **NVIDIA NIM** | ₹0 (Ollama unlimited offline; Groq free tier requires no card) | Local: `ALLOW_EXTERNAL_LLM=false` + `ollama serve`<br/>Free Cloud: `ALLOW_EXTERNAL_LLM=true` + `GROQ_API_KEY=...` |
-| **Speech-to-Text (STT)** | **`faster-whisper`** (local CPU) *or* **Groq Whisper** | ₹0 (local CPU unlimited; Groq `whisper-large-v3-turbo` free tier) | Local: `STT_PROVIDER=local`, `WHISPER_MODEL=base`<br/>Free Cloud: `STT_PROVIDER=auto`, `ALLOW_EXTERNAL_STT=true` |
-| **Text-to-Speech (TTS)** | **Microsoft Edge TTS** *or* **Sarvam AI** (free credits) | ₹0 (Edge TTS has **no key & unlimited quota**; Sarvam gives free credits on signup) | Unlimited Free: `VOICE_PROVIDER=edge`, `ALLOW_EXTERNAL_TTS=true`<br/>Fluent Hindi: `VOICE_PROVIDER=sarvam`, `SARVAM_API_KEY=...` |
-| **Voice Cloning** | **OmniVoice on Kaggle T4 GPU** *or* **Local CPU** / **OpenVoice v2** | ₹0 (Kaggle gives **30 hrs/week free GPU**; Local CPU & OpenVoice are completely free) | `ENABLE_OMNIVOICE_PREVIEW=true` + optional `OMNIVOICE_KAGGLE_URL=...` |
-| **WhatsApp Automation** | **`wa-bridge`** (WhatsApp Web Puppeteer) | ₹0 (no Meta Business API fee or KYC; use a spare SIM) | `WHATSAPP_PROVIDER=web`, `WA_BRIDGE_URL=http://127.0.0.1:8100` |
-| **Database & Dashboard** | **SQLite WAL** + **React PWA** | ₹0 (self-hosted, zero SaaS database fees) | Built-in (`DATABASE_PATH=voiceflow.db`) |
-| **Public Hosting & HTTPS** | **DuckDNS** + **Caddy** + Free Pilot VPS / **ngrok** | ₹0 (Caddy auto-HTTPS + DuckDNS free subdomain; see [FREE_HOSTING_PLAN.md](docs/FREE_HOSTING_PLAN.md)) | Use `compose.pilot.yml` + `Caddyfile` |
+| **LLM (Brain & Tools)** | **Ollama** (local compute) | **Groq** / **NVIDIA NIM** (subject to vendor tier limits) | Local: `ALLOW_EXTERNAL_LLM=false` + `ollama serve`<br/>Cloud: `ALLOW_EXTERNAL_LLM=true` + `GROQ_API_KEY=...` |
+| **Speech-to-Text (STT)** | **`faster-whisper`** (local CPU, ~3.5s/turn) | **Groq Whisper** / **Sarvam STT** (`saaras:v4`) | Local: `STT_PROVIDER=local`, `WHISPER_MODEL=base`<br/>Cloud: `STT_PROVIDER=auto`, `ALLOW_EXTERNAL_STT=true` |
+| **Text-to-Speech (TTS)** | **VoiceStudio** (local companion) | **Edge TTS** (unofficial endpoint, no key) / **Sarvam** / **Cartesia** / **Magpie** | Dev Edge: `VOICE_PROVIDER=edge`, `ALLOW_EXTERNAL_TTS=true`<br/>Sarvam: `VOICE_PROVIDER=sarvam`, `SARVAM_API_KEY=...` |
+| **Voice Cloning** | **OpenVoice v2** (local) / **OmniVoice CPU** (~61s/sentence) | **OmniVoice on Kaggle GPU** (subject to Kaggle GPU quota) | `ENABLE_OMNIVOICE_PREVIEW=true` + optional `OMNIVOICE_KAGGLE_URL=...` |
+| **WhatsApp Automation** | **`wa-bridge`** (dedicated SIM; ToS ban risk) | **Meta Cloud API** (official KYC required) | `WHATSAPP_PROVIDER=web`, `WA_BRIDGE_URL=http://127.0.0.1:8100` |
+| **Database & Dashboard** | **SQLite WAL** + **React PWA** | Docker Compose + Caddy HTTPS (`docs/FREE_HOSTING_PLAN.md`) | Built-in (`DATABASE_PATH=voiceflow.db`) |
 
-### Zero-Key Offline/Local `.env` Example (No API Keys Needed at All)
+### Local-First Development `.env` Example (No Cloud Paid Keys Required)
 
 ```env
 ENV=development
@@ -377,15 +434,15 @@ ALLOW_EXTERNAL_STT=false
 STT_PROVIDER=local
 WHISPER_MODEL=base
 
-# Unlimited Free Indian Neural Voices (Edge TTS — no API key required)
+# Unofficial Edge Neural Voices (dev testing only — no commercial licence guarantee)
 ALLOW_EXTERNAL_TTS=true
 VOICE_PROVIDER=edge
 VOICE_ID=hi-IN-SwaraNeural
 
-# Free Consented Voice Cloning
+# Dev-Only Consented OmniVoice Cloning
 ENABLE_OMNIVOICE_PREVIEW=true
 
-# Free WhatsApp Web Automation
+# WhatsApp Web Automation (dedicated SIM only)
 WHATSAPP_PROVIDER=web
 WA_BRIDGE_URL=http://127.0.0.1:8100
 ```

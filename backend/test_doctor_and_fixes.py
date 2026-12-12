@@ -60,6 +60,7 @@ def test_generic_error_text_in_webcall_and_no_exception_leak():
 @pytest.mark.anyio
 async def test_voice_clone_failure_fallback_and_voice_logging(monkeypatch, caplog):
     """When cloning conversion fails, app falls back to base Edge voice and logs the voice used."""
+    monkeypatch.setenv("ALLOW_EXTERNAL_TTS", "true")
     monkeypatch.setattr(voice, "_edge_speak", AsyncMock(return_value=b"BASE_AUDIO"))
     monkeypatch.setattr(voice, "voice_id", lambda: "clone:test_speaker_123")
 

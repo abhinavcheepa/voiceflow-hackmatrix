@@ -33,8 +33,8 @@ flowchart LR
         STORE["db.py"]
     end
 
-    G["Groq<br/>Whisper + LLM"]
-    CA["Sarvam / Edge / Cartesia<br/>+ OmniVoice"]
+    G["Groq / Sarvam STT / local Whisper<br/>+ LLM"]
+    CA["Edge / Sarvam TTS / Cartesia / Magpie / Studio<br/>+ OpenVoice / OmniVoice"]
     DB[("SQLite")]
 
     BR <--> RT
@@ -60,8 +60,10 @@ or `db.py` changing at all.
 backend/
 ├── main.py            every HTTP route and the two webhooks
 ├── db.py              SQLite: schema, queries, migrations
-├── brain.py           LLM + STT (Groq Whisper, faster-whisper, NVIDIA NIM, Ollama)
-├── voice.py           TTS router (Sarvam Bulbul v3, Edge, Cartesia, Magpie, Studio, Clones)
+├── brain.py           LLM + STT (Groq Whisper, Sarvam STT saaras:v4, faster-whisper, Studio ASR, NVIDIA NIM, Ollama)
+├── voice.py           TTS router (Edge, Sarvam TTS, Cartesia, Magpie, VoiceStudio, OpenVoice, OmniVoice)
+├── provider_registry.py Explicit provider catalog, language support lists & credential checks
+├── provider_router.py Routing modes (manual, fastest, balanced, accurate) & budget-bounded failover
 ├── omnivoice_preview.py Consented zero-shot OmniVoice cloning (dev-only)
 ├── cloning.py         Local OpenVoice v2 tone conversion
 ├── whatsapp.py        WhatsApp logic, provider-agnostic
@@ -74,8 +76,9 @@ backend/
 
 | File | Owns | Swap it if… |
 | ---- | ---- | ----------- |
-| `brain.py` | api.groq.com | moving to OpenAI, Together, a local model |
-| `voice.py` | Sarvam / Edge / Cartesia / Magpie | add or switch any TTS provider |
+| `brain.py` | api.groq.com & api.sarvam.ai | moving to OpenAI, Together, or another STT/LLM backend |
+| `voice.py` | Edge / Sarvam TTS / Cartesia / Magpie / Studio / Clones | add or switch any TTS provider |
+| `provider_router.py` | `manual`, `fastest`, `balanced`, `accurate` ordering | customize multi-provider routing logic |
 | `whatsapp_web.py` | the local bridge | moving to Twilio or 360dialog |
 | `vapi.py` | api.vapi.ai | moving to Bland, Retell |
 | `asterisk_ari.py` | your Asterisk | moving to FreeSWITCH |
@@ -467,11 +470,21 @@ it completely.
 
 ---
 
-## 10. Security, WebCall Gate & Known Limits
+## 10. Security, WebCall Gate, Providers & Licensing Notes
 
+- **Providers after Stages 1–5**:
+  - **TTS**: `Edge` (`edge`), `Sarvam TTS` (`sarvam`), `Cartesia` (`cartesia`), `Magpie` (`magpie`), `VoiceStudio` (`voicestudio`).
+  - **STT**: `Groq` (`groq`), `local faster-whisper` (`local`), `Sarvam STT` (`sarvam-stt`, `saaras:v4`), `VoiceStudio` (`voicestudio-asr`).
+  - **Cloning**: `OpenVoice` (`cloning.py`, `clone:<id>`, used on WebCall + WhatsApp over Edge base voices) and `OmniVoice` (`omnivoice_preview.py`, `omni:<tenant>:<uuid>`, dev-only `CC-BY-NC`, used on WhatsApp voice notes as MP3 and gated on live calls by `omni_live_calls` + <=3000ms latency).
+- **Routing & Live Stats**: `provider_router.py` reads `provider_stats` (7-day rolling median, p95, success rate, sample count `n` logged automatically on every real TTS/STT attempt without storing text/audio) and `benchmark:latest` WER. Modes `fastest`, `balanced`, and `accurate` require `n >= 5` and/or benchmark WER (`"no data yet"` falls back to `manual`). Total fallback deadlines are bounded by `TTS_TOTAL_BUDGET_SECONDS` and `STT_TOTAL_BUDGET_SECONDS`.
+- **Licensing and cost notes**:
+  - Edge TTS connects to an unofficial public endpoint and carries no commercial licence guarantee.
+  - Sarvam TTS/STT (`SARVAM_API_KEY`) requires a commercial-licensing check for generated/cloned commercial audio; vendor pricing changes — check [sarvam.ai/api-pricing](https://www.sarvam.ai/api-pricing), [cartesia.ai/pricing](https://cartesia.ai/pricing), [console.groq.com](https://console.groq.com), and [build.nvidia.com](https://build.nvidia.com).
+  - OmniVoice (`CC-BY-NC`) is blocked when `ENV=production`.
+- **Optional Services & `/health` Flags**: Vapi (`VAPI_PRIVATE_KEY`, `PUBLIC_URL`, webhook `/api/vapi/webhook` → `/health` `vapi: true`), Web Push (`python -m push generate-keys` → `push: true`), Asterisk (`ASTERISK_ARI_PASSWORD` → `asterisk: true`), WhatsApp Web Bridge (`cd wa-bridge && npm start`, dedicated SIM → `whatsapp: true`), and `ASSISTANT_PIN` (verified via `POST /api/assistant/auth`).
 - **Dashboard Authentication (`backend/auth.py`)**: Every `/api/*` route is guarded by `TokenAuthMiddleware` (`API_TOKEN` Bearer, Argon2id passphrase -> HMAC-signed `HttpOnly` `vf_session` cookie, and `X-CSRF-Token` `vf_csrf` validation).
 - **WebCall Security Gate (`backend/webcall_gate.py`)**: Single-use 30s WebSocket tickets (`vf-ticket.<token>` subprotocol only, never URL query params), independent ticket & WS rate limits, concurrency caps (10 active), 5-min duration cap, global/per-IP daily minute budgets, and strict customer vs owner (`My Assistant`) tool isolation.
 - **Phone-call audio isn't wired.** Asterisk answers and logs; Vapi handles hosted calls.
 - **Background tasks are single-worker (`--workers 1`)**: SSE broadcaster and background worker (`worker.py`) run in-process alongside SQLite WAL mode.
 - **WhatsApp chat import is broken** by whatsapp-web.js drift. Live messages work.
-- **Consented Voice Cloning**: Free local OpenVoice v2 (`cloning.py`) and consented dev-only OmniVoice (`omnivoice_preview.py`, Kaggle T4 GPU or Local CPU) run without any paid Cartesia cloning plan.
+- **Consented Voice Cloning**: Local OpenVoice v2 (`cloning.py`) and consented dev-only OmniVoice (`omnivoice_preview.py`, Kaggle T4 GPU or Local CPU) run without a paid Cartesia plan.

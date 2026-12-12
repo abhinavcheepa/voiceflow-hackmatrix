@@ -511,7 +511,7 @@ async def speak(ws, session: Session, text: str, stt_ms: int = 0) -> None:
             if getattr(session, "_interrupted_turn", False):
                 log.info("Session %s interrupted during speak(); aborting remaining chunks.", session.id)
                 break
-            audio = await voice.synthesize(chunk, session.voice_language)
+            audio = await voice.synthesize(chunk, session.voice_language, channel="call")
             if not audio:
                 continue
             session.recorder.add("agent", audio, voice.OUTPUT_EXT)
@@ -555,7 +555,7 @@ async def speak_stream(ws, session: Session, sentence_gen, stt_ms: int = 0) -> s
         chunk_idx += 1
 
         try:
-            audio_bytes = await voice.synthesize(sentence, session.voice_language)
+            audio_bytes = await voice.synthesize(sentence, session.voice_language, channel="call")
             if not audio_bytes:
                 continue
             session.recorder.add("agent", audio_bytes, voice.OUTPUT_EXT)

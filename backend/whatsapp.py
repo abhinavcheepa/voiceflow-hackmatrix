@@ -484,20 +484,25 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
 
     if is_voice:
         try:
-            # First try voice-core microservice if active
-            from voice_core_client import voice_core_client
-            audio_out = None
-            try:
-                vc_res = await voice_core_client.synthesize(answer, voice_id=agent.get("voice_id") or "sarvam_default", language=language, audio_format="ogg_opus")
-                # If voice-core returns audio, fetch or read it
-                import httpx
-                async with httpx.AsyncClient(timeout=10) as http_c:
-                    r_aud = await http_c.get(f"{voice_core_client.base_url}{vc_res['audio_url']}", headers=voice_core_client.headers)
-                    if r_aud.status_code == 200:
-                        audio_out = r_aud.content
-            except Exception as vc_err:
-                log.info("voice-core synthesize unavailable (%s), falling back to voice module", vc_err)
-                audio_out = await voice.synthesize(answer, language)
+            agent_vid = (agent.get("voice_id") or agent.get("voiceId") or "").strip()
+            effective_vid = agent_vid or voice.voice_id()
+            if effective_vid.startswith(voice.OMNI_PREFIX):
+                audio_out = await voice.synthesize(answer, language, as_voice=effective_vid, channel="whatsapp")
+            else:
+                # First try voice-core microservice if active
+                from voice_core_client import voice_core_client
+                audio_out = None
+                try:
+                    vc_res = await voice_core_client.synthesize(answer, voice_id=agent_vid or "sarvam_default", language=language, audio_format="ogg_opus")
+                    # If voice-core returns audio, fetch or read it
+                    import httpx
+                    async with httpx.AsyncClient(timeout=10) as http_c:
+                        r_aud = await http_c.get(f"{voice_core_client.base_url}{vc_res['audio_url']}", headers=voice_core_client.headers)
+                        if r_aud.status_code == 200:
+                            audio_out = r_aud.content
+                except Exception as vc_err:
+                    log.info("voice-core synthesize unavailable (%s), falling back to voice module", vc_err)
+                    audio_out = await voice.synthesize(answer, language, channel="whatsapp")
 
             receipt = await send_voice(sender, audio_out)
             # Store the words, not the bytes — the dashboard shows the text

@@ -15,6 +15,7 @@ import asyncio
 import logging
 import os
 import re
+import time
 
 import httpx
 
@@ -90,7 +91,12 @@ def _allow_external_tts() -> bool:
 
 
 def _current_provider() -> str:
-    return os.getenv("VOICE_PROVIDER", "").strip().lower()
+    env_val = os.getenv("VOICE_PROVIDER", "").strip().lower()
+    if "VOICE_PROVIDER" in globals() and env_val != VOICE_PROVIDER:
+        return env_val
+    if "PROVIDER" in globals():
+        return (PROVIDER or "").strip().lower()
+    return env_val
 
 
 ALLOW_EXTERNAL_TTS = _allow_external_tts()
@@ -114,6 +120,8 @@ VOICE_SOURCE_KEY = "voice_source"  # "library" | "cloned"
 # A locally cloned voice (cloning.py) is stored as "clone:<id>" — Edge speaks the
 # words, the converter turns them into the owner's timbre.
 CLONE_PREFIX = "clone:"
+OMNI_PREFIX = "omni:"
+_OMNI_TENANT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 VOICE_GENDER_KEY = "voice_gender"  # "female" | "male"
 RATE_KEY = "voice_rate"
 PITCH_KEY = "voice_pitch"
@@ -282,21 +290,51 @@ def voice_id() -> str:
         return db.get_setting("studio_voice_id") or "default"
     chosen = db.get_setting(VOICE_ID_KEY) or os.getenv("VOICE_ID", "")
     if provider == SARVAM_MODEL:
-        if chosen and (chosen.lower() in SARVAM_SPEAKERS or chosen.startswith(CLONE_PREFIX)):
-            return chosen.lower() if not chosen.startswith(CLONE_PREFIX) else chosen
+        if chosen and (chosen.lower() in SARVAM_SPEAKERS or chosen.startswith((CLONE_PREFIX, OMNI_PREFIX))):
+            return chosen if chosen.startswith((CLONE_PREFIX, OMNI_PREFIX)) else chosen.lower()
         return SARVAM_DEFAULT_VOICE
     if chosen:
         return chosen
     return EDGE_BY_LANGUAGE[DEFAULT_LANGUAGE] if provider == EDGE_MODEL else ""
 
 
+def _parse_omni_id(vid: str) -> tuple[str, str]:
+    """Parse 'omni:<tenant>:<uuid>' into (tenant, uuid). Raises ValueError on bad format."""
+    if not vid or not vid.startswith(OMNI_PREFIX):
+        raise ValueError("Not an OmniVoice id")
+    rest = vid[len(OMNI_PREFIX):]
+    parts = rest.split(":")
+    if len(parts) != 2:
+        raise ValueError("OmniVoice id must match omni:<tenant>:<uuid>")
+    tenant, raw_uuid = parts
+    if not _OMNI_TENANT_RE.match(tenant) or not raw_uuid:
+        raise ValueError("Invalid OmniVoice tenant or id")
+    return tenant, raw_uuid
+
+
+def _omni_status(vid: str) -> tuple[bool, str | None]:
+    try:
+        import omnivoice_preview
+        unavail = omnivoice_preview.unavailable_reason()
+        last_err = omnivoice_preview.last_result.get("error")
+        if vid and vid.startswith(OMNI_PREFIX):
+            tenant, raw_uuid = _parse_omni_id(vid)
+            usable, _ = omnivoice_preview.is_voice_usable(tenant, raw_uuid)
+            return (unavail is None and usable), last_err if isinstance(last_err, str) else None
+        return (unavail is None), last_err if isinstance(last_err, str) else None
+    except Exception:
+        return False, None
+
+
 def profile() -> dict:
-    if PROVIDER == studio.TTS:
-        return {"voiceId": voice_id(), "name": db.get_setting("studio_voice_name") or "Engine default",
-                "source": "studio", "ready": True, "cloned": False, "configured": True,
-                "provider": PROVIDER, "canClone": True, "cloneMissing": None, "gender": gender(), **tuning()}
-    source = db.get_setting(VOICE_SOURCE_KEY)
     vid = voice_id()
+    omni_ready, omni_last_err = _omni_status(vid)
+    if PROVIDER == studio.TTS:
+        return {"voiceId": vid, "name": db.get_setting("studio_voice_name") or "Engine default",
+                "source": "studio", "ready": True, "cloned": False, "configured": True,
+                "provider": PROVIDER, "canClone": True, "cloneMissing": None, "gender": gender(),
+                "omniReady": omni_ready, "omniLastError": omni_last_err, **tuning()}
+    source = db.get_setting(VOICE_SOURCE_KEY)
     return {
         "voiceId": vid,
         "name": db.get_setting(VOICE_NAME_KEY) or vid,
@@ -309,6 +347,8 @@ def profile() -> dict:
         # Why local cloning can't run yet (what to install), or None.
         "cloneMissing": None if PROVIDER == "cartesia" else _clone_missing(),
         "cloneLastError": _clone_last_error(),
+        "omniReady": omni_ready,
+        "omniLastError": omni_last_err,
         "gender": gender(vid) if vid else None,
         **tuning(),
     }
@@ -356,11 +396,31 @@ def select(voice_id: str, name: str) -> None:
         db.set_setting("studio_voice_id", voice_id)
         db.set_setting("studio_voice_name", name)
         return
+    if voice_id.startswith(OMNI_PREFIX):
+        tenant, raw_uuid = _parse_omni_id(voice_id)
+        import omnivoice_preview
+        usable, reason = omnivoice_preview.is_voice_usable(tenant, raw_uuid)
+        if not usable:
+            raise ValueError(reason or "OmniVoice voice does not exist or has been revoked.")
     db.set_setting(VOICE_ID_KEY, voice_id)
     db.set_setting(VOICE_NAME_KEY, name)
-    db.set_setting(VOICE_SOURCE_KEY, "library")
+    db.set_setting(VOICE_SOURCE_KEY, "cloned" if voice_id.startswith((CLONE_PREFIX, OMNI_PREFIX)) else "library")
     db.set_setting(VOICE_GENDER_KEY, "")  # re-derive for the new voice
     db.set_setting(VOICE_GENDER_KEY, gender(voice_id))
+
+
+def on_voice_removed(vid: str) -> None:
+    """Clear saved voice and agent references when a voice clone is revoked or deleted."""
+    if not vid:
+        return
+    try:
+        if db.get_setting(VOICE_ID_KEY) == vid:
+            for key in (VOICE_ID_KEY, VOICE_NAME_KEY, VOICE_SOURCE_KEY, VOICE_GENDER_KEY):
+                db.set_setting(key, "")
+        with db.connect() as conn:
+            conn.execute("UPDATE agents SET voice_id = '' WHERE voice_id = ?", (vid,))
+    except Exception as exc:
+        log.warning("on_voice_removed cleanup error for %s: %s", vid, exc)
 
 
 def _headers() -> dict:
@@ -666,12 +726,151 @@ def speakable(text: str) -> str:
     return re.sub(r"\s{2,}", " ", clean).strip()
 
 
+def _record_tts(provider_id: str, ok: bool, ms: int, locale: str, err: Exception | None = None) -> None:
+    try:
+        err_name = type(err).__name__ if err is not None else ""
+        db.record_provider_call("tts", provider_id, ok, ms, language=locale or "", error=err_name)
+    except Exception:
+        pass
+
+
+async def _timed_tts(provider_id: str, locale: str, coro):
+    t0 = time.perf_counter()
+    try:
+        audio = await coro
+    except (Exception, asyncio.CancelledError) as e:
+        ms = int((time.perf_counter() - t0) * 1000)
+        _record_tts(provider_id, False, ms, locale, e)
+        raise
+    ms = int((time.perf_counter() - t0) * 1000)
+    _record_tts(provider_id, True, ms, locale, None)
+    return audio
+
+
+def _default_voice_for(provider: str, locale: str, vid: str = "") -> str:
+    """Default voice belonging to `provider` (never another provider's voice id)."""
+    if provider == SARVAM_MODEL:
+        return SARVAM_DEFAULT_VOICE
+    if provider == EDGE_MODEL:
+        by_language = EDGE_MALE_BY_LANGUAGE if gender(vid) == "male" else EDGE_BY_LANGUAGE
+        return by_language.get(locale) or EDGE_BY_LANGUAGE.get(DEFAULT_LANGUAGE, "hi-IN-SwaraNeural")
+    if provider == "cartesia":
+        return (os.getenv("CARTESIA_DEFAULT_VOICE") or os.getenv("VOICE_ID") or "default").strip()
+    if provider == "magpie":
+        return (os.getenv("NVIDIA_MAGPIE_VOICE") or "Magpie-Multilingual.EN-US.Mia").strip()
+    if provider == studio.TTS:
+        return db.get_setting("studio_voice_id") or "default"
+    return "default"
+
+
+async def _speak_with(
+    provider: str,
+    text: str,
+    vid: str,
+    locale: str,
+    prosody: dict | None = None,
+    allow_fallback: bool = True,
+) -> bytes:
+    if provider == studio.TTS:
+        return await _timed_tts(studio.TTS, locale, studio.speak(text, vid, locale))
+    if vid.startswith(CLONE_PREFIX):
+        log.info("Reply voice requested: clone %s (locale: %s)", vid, locale)
+        return await _timed_tts("openvoice", locale, _clone_speak(text, vid, locale, prosody=prosody))
+    if provider == "magpie" or vid.startswith("Magpie"):
+        if not _allow_external_tts():
+            raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). NVIDIA Magpie TTS connects to external cloud endpoints.")
+        log.info("Reply synthesized using Magpie voice: %s (locale: %s)", vid, locale)
+        return await _timed_tts("magpie", locale, _magpie_speak(text, vid, locale))
+    if provider == EDGE_MODEL:
+        if not _allow_external_tts():
+            raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Edge TTS connects to external cloud endpoints.")
+        by_language = EDGE_MALE_BY_LANGUAGE if gender(vid) == "male" else EDGE_BY_LANGUAGE
+        effective_voice = vid if vid.startswith(f"{locale}-") else by_language.get(locale, vid)
+        log.info("Reply synthesized using Edge voice: %s (locale: %s)", effective_voice, locale)
+        try:
+            return await _timed_tts(EDGE_MODEL, locale, _edge_speak(text, vid, locale, prosody=prosody))
+        except Exception as edge_err:
+            nv_enabled = os.getenv("NVIDIA_ENABLED", "0").lower() in ("1", "true", "yes")
+            if allow_fallback and nv_enabled and os.getenv("NVIDIA_KEY_TTS"):
+                if not _allow_external_tts():
+                    raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false).") from edge_err
+                log.warning("Edge TTS failed (%s), attempting Magpie TTS fallback", edge_err)
+                return await _timed_tts("magpie", locale, _magpie_speak(text, vid, locale))
+            raise
+    if provider == SARVAM_MODEL:
+        if not _allow_external_tts():
+            raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Sarvam TTS connects to external cloud endpoints.")
+        log.info("Reply synthesized using Sarvam Bulbul v3 voice: %s (locale: %s)", vid, locale)
+        return await _timed_tts(SARVAM_MODEL, locale, _sarvam_speak(text, vid, locale, prosody=prosody))
+    if provider == "cartesia":
+        if not _allow_external_tts():
+            raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Cartesia TTS connects to external cloud endpoints.")
+        log.info("Reply synthesized using Cartesia voice: %s (locale: %s)", vid, locale)
+        return await _timed_tts("cartesia", locale, _cartesia_speak(text, vid, locale))
+    raise RuntimeError(f"Unreachable TTS provider: {provider!r}")
+
+
+async def _omni_speak(
+    provider: str,
+    text: str,
+    vid: str,
+    locale: str,
+    prosody: dict | None,
+    channel: str,
+) -> bytes:
+    import cloning
+    import omnivoice_preview
+
+    async def _fallback_base() -> bytes:
+        base_vid = _default_voice_for(provider, locale, vid)
+        return await _speak_with(provider, text, base_vid, locale, prosody)
+
+    if channel == "call" and db.get_setting("omni_live_calls") != "1":
+        omnivoice_preview._record_result(False, "omni disabled for live calls", 0)
+        log.info("OmniVoice skipped on live call (omni_live_calls disabled); using base default voice")
+        return await _fallback_base()
+
+    try:
+        tenant, raw_uuid = _parse_omni_id(vid)
+    except ValueError as err:
+        omnivoice_preview._record_result(False, str(err), 0)
+        log.warning("Invalid OmniVoice id %r (%s); using base default voice", vid, err)
+        return await _fallback_base()
+
+    timeout = float(os.getenv("OMNIVOICE_TIMEOUT_SECONDS") or 20)
+    try:
+        wav = await _timed_tts(
+            "omnivoice",
+            locale,
+            asyncio.wait_for(
+                omnivoice_preview.synthesize_voice(tenant, raw_uuid, text, locale),
+                timeout=timeout,
+            ),
+        )
+    except omnivoice_preview.OmniVoiceError as err:
+        if err.kind == "revoked":
+            on_voice_removed(vid)
+        omnivoice_preview._record_result(False, err.reason, 0)
+        log.warning("OmniVoice synthesis unavailable (%s: %s); falling back to %s default", err.kind, err.reason, provider)
+        return await _fallback_base()
+    except asyncio.TimeoutError:
+        msg = f"OmniVoice timed out after {timeout}s"
+        omnivoice_preview._record_result(False, msg, int(timeout * 1000))
+        log.warning("%s; falling back to %s default", msg, provider)
+        return await _fallback_base()
+
+    return cloning._wav_to_mp3(wav, strict=True)
+
+
 async def synthesize(text: str, language: str | None = None,
                      as_voice: str | None = None,
-                     prosody: dict | None = None) -> bytes:
+                     prosody: dict | None = None,
+                     channel: str = "call",
+                     provider: str | None = None) -> bytes:
     """Speak `text`. Returns mp3 bytes.
 
     `as_voice` auditions a specific voice without changing the saved one.
+    `provider` auditions a single TTS provider once (no router, no fallback).
     """
     if not circuit_breaker.can_attempt():
         raise RuntimeError("TTS circuit breaker is OPEN (text-only mode active)")
@@ -685,66 +884,106 @@ async def synthesize(text: str, language: str | None = None,
         log.debug("synthesize: skipped empty/emoji-only text: %r", clean_raw)
         return b""
 
+    locale = LANGUAGE_CODES.get(language or "", DEFAULT_LANGUAGE)
+
+    if provider is not None:
+        explicit_provider = provider.strip().lower()
+        if (
+            not explicit_provider
+            or explicit_provider in ("none", "disabled", "text-only")
+            or explicit_provider not in VALID_PROVIDERS
+        ):
+            raise RuntimeError(f"Unsupported TTS provider override: {provider!r}")
+        saved_vid = voice_id()
+        if as_voice:
+            explicit_vid = as_voice
+        elif explicit_provider == _current_provider() and saved_vid and not saved_vid.startswith((CLONE_PREFIX, OMNI_PREFIX)):
+            explicit_vid = saved_vid
+        else:
+            explicit_vid = _default_voice_for(explicit_provider, locale, saved_vid)
+        log.info("TTS AUDITION: provider=%s vid=%s locale=%s", explicit_provider, explicit_vid, locale)
+        try:
+            audio = await _speak_with(
+                explicit_provider, text, explicit_vid, locale, effective_prosody, allow_fallback=False
+            )
+            circuit_breaker.record_success()
+            return audio
+        except Exception:
+            circuit_breaker.record_failure()
+            raise
+
     vid = as_voice or voice_id()
     if not vid:
         raise RuntimeError("No voice selected — pick one in Voice Studio first")
-    locale = LANGUAGE_CODES.get(language or "", DEFAULT_LANGUAGE)
 
     log.info("TTS SPEECH: text=%r vid=%s prosody=%s (emotion=%s)", text[:60], vid, effective_prosody, emotion)
 
-    provider = _current_provider()
-    if provider not in VALID_PROVIDERS:
+    active_provider = _current_provider()
+    if active_provider not in VALID_PROVIDERS:
         raise RuntimeError(
-            f"VOICE_PROVIDER={provider!r} is not supported. Use one of: {sorted(p for p in VALID_PROVIDERS if p)}"
+            f"VOICE_PROVIDER={active_provider!r} is not supported. Use one of: {sorted(p for p in VALID_PROVIDERS if p)}"
         )
-    if not provider or provider in ("none", "disabled", "text-only"):
+    if not active_provider or active_provider in ("none", "disabled", "text-only"):
         raise RuntimeError("TTS is disabled by configuration (VOICE_PROVIDER is unset or set to none/text-only). Operating in text-only mode.")
 
-    try:
-        if provider == studio.TTS:
-            audio = await studio.speak(text, vid, locale)
-        elif vid.startswith(CLONE_PREFIX):
-            log.info("Reply voice requested: clone %s (locale: %s)", vid, locale)
-            audio = await _clone_speak(text, vid, locale, prosody=effective_prosody)
-        elif provider == "magpie" or vid.startswith("Magpie"):
-            if not _allow_external_tts():
-                raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). NVIDIA Magpie TTS connects to external cloud endpoints.")
-            log.info("Reply synthesized using Magpie voice: %s (locale: %s)", vid, locale)
-            audio = await _magpie_speak(text, vid, locale)
-        elif provider == EDGE_MODEL:
-            if not _allow_external_tts():
-                raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Edge TTS connects to external cloud endpoints.")
-            by_language = EDGE_MALE_BY_LANGUAGE if gender(vid) == "male" else EDGE_BY_LANGUAGE
-            effective_voice = vid if vid.startswith(f"{locale}-") else by_language.get(locale, vid)
-            log.info("Reply synthesized using Edge voice: %s (locale: %s)", effective_voice, locale)
-            try:
-                audio = await _edge_speak(text, vid, locale, prosody=effective_prosody)
-            except Exception as edge_err:
-                nv_enabled = os.getenv("NVIDIA_ENABLED", "0").lower() in ("1", "true", "yes")
-                if nv_enabled and os.getenv("NVIDIA_KEY_TTS"):
-                    if not _allow_external_tts():
-                        raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false).") from edge_err
-                    log.warning("Edge TTS failed (%s), attempting Magpie TTS fallback", edge_err)
-                    audio = await _magpie_speak(text, vid, locale)
-                else:
-                    raise
-        elif provider == SARVAM_MODEL:
-            if not _allow_external_tts():
-                raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Sarvam TTS connects to external cloud endpoints.")
-            log.info("Reply synthesized using Sarvam Bulbul v3 voice: %s (locale: %s)", vid, locale)
-            audio = await _sarvam_speak(text, vid, locale, prosody=effective_prosody)
-        elif provider == "cartesia":
-            if not _allow_external_tts():
-                raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Cartesia TTS connects to external cloud endpoints.")
-            log.info("Reply synthesized using Cartesia voice: %s (locale: %s)", vid, locale)
-            audio = await _cartesia_speak(text, vid, locale)
-        else:
-            raise RuntimeError(f"Unreachable TTS provider: {provider!r}")
-        circuit_breaker.record_success()
-        return audio
-    except Exception:
-        circuit_breaker.record_failure()
-        raise
+    # OmniVoice, clone voices, and VoiceStudio skip the router (single path).
+    if active_provider != studio.TTS and vid.startswith(OMNI_PREFIX):
+        try:
+            audio = await _omni_speak(active_provider, text, vid, locale, effective_prosody, channel)
+            circuit_breaker.record_success()
+            return audio
+        except Exception:
+            circuit_breaker.record_failure()
+            raise
+
+    if active_provider == studio.TTS or vid.startswith(CLONE_PREFIX):
+        try:
+            audio = await _speak_with(active_provider, text, vid, locale, effective_prosody)
+            circuit_breaker.record_success()
+            return audio
+        except Exception:
+            circuit_breaker.record_failure()
+            raise
+
+    import provider_router
+    candidates, _ = provider_router.order("tts", locale)
+    if not candidates:
+        try:
+            audio = await _speak_with(active_provider, text, vid, locale, effective_prosody)
+            circuit_breaker.record_success()
+            return audio
+        except Exception:
+            circuit_breaker.record_failure()
+            raise
+
+    budget = float(os.getenv("TTS_TOTAL_BUDGET_SECONDS") or 10)
+    deadline = time.monotonic() + max(0.05, budget)
+    last_err: Exception | None = None
+
+    for idx, cand in enumerate(candidates):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        use_vid = vid if cand == active_provider else _default_voice_for(cand, locale, vid)
+        try:
+            audio = await asyncio.wait_for(
+                _speak_with(cand, text, use_vid, locale, effective_prosody),
+                timeout=remaining,
+            )
+            circuit_breaker.record_success()
+            return audio
+        except asyncio.TimeoutError:
+            last_err = TimeoutError(f"TTS provider {cand} exceeded total budget ({budget}s)")
+            log.warning("TTS provider %s timed out within budget; aborting further fallbacks", cand)
+            break
+        except Exception as e:
+            last_err = e
+            log.warning("TTS provider %s failed (%s); trying fallback if budget allows", cand, type(e).__name__)
+
+    circuit_breaker.record_failure()
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("No TTS provider succeeded")
 
 
 async def warm_up() -> None:
@@ -784,6 +1023,12 @@ async def _clone_speak(text: str, vid: str, locale: str, prosody: dict | None = 
     them as the owner. The base voice matches the owner's gender — converting
     across genders is where tone-colour conversion sounds worst."""
     import cloning
+
+    if not _allow_external_tts():
+        reason = "External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Edge base TTS connects to external cloud endpoints."
+        if hasattr(cloning, "_record_result"):
+            cloning._record_result(False, reason)
+        raise RuntimeError(reason)
 
     by_language = EDGE_MALE_BY_LANGUAGE if gender(vid) == "male" else EDGE_BY_LANGUAGE
     base_voice = by_language.get(locale) or by_language[DEFAULT_LANGUAGE]
