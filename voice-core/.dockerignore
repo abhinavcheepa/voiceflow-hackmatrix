@@ -1,0 +1,9 @@
+.env
+.env.*
+*.env
+storage_data/
+cov_annotated/
+__pycache__/
+*.pyc
+.git
+.pytest_cache
