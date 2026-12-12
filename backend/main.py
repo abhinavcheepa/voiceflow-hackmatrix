@@ -1388,10 +1388,13 @@ def voice_profile() -> dict:
 
 
 @app.get("/api/voice/library")
-async def voice_library(refresh: bool = False) -> list[dict]:
-    """Ready-made voices. Free on every Cartesia plan, unlike cloning."""
+async def voice_library(
+    refresh: bool = False,
+    tenant_id: str = Depends(auth.require_principal),
+) -> list[dict]:
+    """Ready-made and cloned voices selectable across WebCall, WhatsApp, and Agents."""
     try:
-        return await voice.library(refresh)
+        return await voice.library(refresh, tenant_id=tenant_id)
     except RuntimeError as e:
         raise HTTPException(503, str(e))
 

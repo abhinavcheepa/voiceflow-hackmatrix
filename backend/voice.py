@@ -435,18 +435,51 @@ def _headers() -> dict:
 _library_cache: list[dict] = []
 
 
-async def library(refresh: bool = False) -> list[dict]:
-    """Voices to choose from, Indian languages only."""
+def _local_clone_voices(tenant_id: str = "default") -> list[dict]:
+    """List ready local OpenVoice and OmniVoice clones so VoicePicker can select them."""
+    clones: list[dict] = []
+    saved_vid = db.get_setting(VOICE_ID_KEY) or ""
+    saved_name = db.get_setting(VOICE_NAME_KEY) or ""
+
+    try:
+        import cloning
+
+        if cloning.missing() is None and cloning._CLONES_DIR.is_dir():
+            for pt in sorted(cloning._CLONES_DIR.glob("*.pt"), key=lambda p: p.stat().st_mtime, reverse=True):
+                vid = f"{CLONE_PREFIX}{pt.stem}"
+                friendly = saved_name if saved_vid == vid and saved_name else f"Cloned Voice ({pt.stem[:8]})"
+                clones.append({
+                    "id": vid,
+                    "name": friendly,
+                    "language": "hi",
+                    "description": "Cloned voice · OpenVoice v2 (WebCall, WhatsApp & Agents)",
+                })
+    except Exception:
+        pass
+
+    try:
+        import omnivoice_preview
+
+        clones.extend(omnivoice_preview.list_usable_voices(tenant_id))
+    except Exception:
+        pass
+
+    return clones
+
+
+async def library(refresh: bool = False, tenant_id: str = "default") -> list[dict]:
+    """Voices to choose from, Indian languages plus any saved cloned voices."""
     global _library_cache
     p = _current_provider()
     if p == studio.TTS:
         return await studio.voices()
+    local_clones = _local_clone_voices(tenant_id)
     if p == SARVAM_MODEL:
-        return _sarvam_library()
+        return local_clones + _sarvam_library()
     if _library_cache and not refresh:
-        return _library_cache
+        return local_clones + _library_cache
     _library_cache = await (_edge_library() if p == EDGE_MODEL else _cartesia_library())
-    return _library_cache
+    return local_clones + _library_cache
 
 
 def _sarvam_library() -> list[dict]:
