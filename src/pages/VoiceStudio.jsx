@@ -20,7 +20,7 @@ const STUDIO_SAMPLES = {
   te: "నమస్కారం! మీకు ఎలా సహాయం చేయగలను?",
 };
 
-/** Pick a ready-made voice. Free on every plan — this is the default path. */
+/** Pick a ready-made voice. This is the default path without cloning setup. */
 function VoicePicker({ profile, onPicked }) {
   const { data: voices, error } = useApi("/api/voice/library", [], 0);
   const [lang, setLang] = useState("hi");
@@ -228,7 +228,7 @@ function useRecorder() {
   };
 }
 
-/** Cloning runs locally (OpenVoice) on top of Edge — free, but an optional install. */
+/** Cloning runs locally (OpenVoice v2) on top of Edge base voices — optional install. */
 function CloneYourVoice({ profile, onCloned }) {
   const [open, setOpen] = useState(false);
   const { recording, seconds, clips, start, stop, remove, total } = useRecorder();
@@ -286,7 +286,7 @@ function CloneYourVoice({ profile, onCloned }) {
             <Lock className="size-3.5 text-dim" /> Clone your own voice
           </h2>
           <p className="mt-1 text-xs text-dim">
-            Record yourself and the agent speaks in your voice — runs on this machine, free.
+            Record yourself and tone-convert locally on this machine using OpenVoice v2 (on top of Edge base TTS).
           </p>
           {profile?.cloned ? (
             <p className="mt-1 text-xs text-aqua font-medium">

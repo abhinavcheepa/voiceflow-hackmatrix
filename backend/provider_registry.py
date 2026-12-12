@@ -21,9 +21,10 @@ PROVIDER_REGISTRY: Dict[str, Dict[str, Any]] = {
         "key_env": "GROQ_API_KEY",
         "requires_nvidia": False,
         "badge": "Measured p50: 422.5ms",
-        "latency": "p50: 422.5ms | p95: 548.8ms TTFT (N=32 live turns, 2026-11-06)",
-        "cost": "$0.00 (Groq Developer Free Tier)",
-        "description": "Ultra low-latency conversational agent for phone and web calls.",
+        "latency": "indicative: p50: 422.5ms | p95: 548.8ms TTFT (N=32 live turns, 2026-11-06)",
+        "indicative": True,
+        "cost": "Groq developer tier (see console.groq.com)",
+        "description": "Low-latency conversational model for phone and web calls.",
         "eval_gate_required": False,
     },
     "nvidia/nemotron-3.5-lightning-30b-a3b": {
@@ -36,8 +37,9 @@ PROVIDER_REGISTRY: Dict[str, Dict[str, Any]] = {
         "key_env": "NVIDIA_KEY_LLM_1",
         "requires_nvidia": True,
         "badge": "Measured p50: 1012.4ms",
-        "latency": "p50: 1012.4ms | p95: 1184.2ms TTFT (indicative, N=5 turns, 2026-11-06)",
-        "cost": "$0.00 (NVIDIA Build Tier)",
+        "latency": "indicative: p50: 1012.4ms | p95: 1184.2ms TTFT (indicative, N=5 turns, 2026-11-06)",
+        "indicative": True,
+        "cost": "NVIDIA Build tier (see build.nvidia.com)",
         "description": "30B parameter model with thinking suppression for voice and strict refusal obedience.",
         "eval_gate_required": True,
     },
@@ -51,8 +53,9 @@ PROVIDER_REGISTRY: Dict[str, Dict[str, Any]] = {
         "key_env": "NVIDIA_KEY_LLM_1",
         "requires_nvidia": True,
         "badge": "WhatsApp Image Vision",
-        "latency": "not measured (voice disabled, multimodal WhatsApp vision only)",
-        "cost": "$0.00 (NVIDIA Build Tier)",
+        "latency": "indicative: not measured (voice disabled, multimodal WhatsApp vision only)",
+        "indicative": True,
+        "cost": "NVIDIA Build tier (see build.nvidia.com)",
         "description": "Multimodal vision model for customer WhatsApp receipts and photos with EXIF stripping.",
         "eval_gate_required": False,
     },
@@ -63,14 +66,17 @@ PROVIDER_REGISTRY: Dict[str, Dict[str, Any]] = {
     "voicestudio": {
         "id": "voicestudio", "type": "tts", "provider": "voicestudio",
         "name": "VoiceStudio speech", "provider_display": "VoiceStudio",
-        "badge": "Local studio", "latency": "Depends on the selected engine and device",
+        "badge": "Local studio", "latency": "indicative: Depends on the selected engine and device",
+        "indicative": True,
         "cost": "Local compute", "description": "Use the active studio engine and a saved voice profile for agent speech.",
     },
     "voicestudio-asr": {
         "id": "voicestudio-asr", "type": "stt", "provider": "voicestudio",
         "name": "VoiceStudio transcription", "provider_display": "VoiceStudio",
         "model_name": "Active studio ASR engine", "badge": "Local studio",
-        "latency": "Depends on the selected engine and device", "cost": "Local compute",
+        "latency": "indicative: Depends on the selected engine and device",
+        "indicative": True,
+        "cost": "Local compute",
         "description": "Transcribe web calls and WhatsApp voice notes with the studio's selected speech recognizer.",
     },
     "sarvam": {
@@ -82,9 +88,11 @@ PROVIDER_REGISTRY: Dict[str, Dict[str, Any]] = {
         "base_url": "https://api.sarvam.ai",
         "key_env": "SARVAM_API_KEY",
         "requires_nvidia": False,
+        "languages": ["hi", "en", "mr", "ta", "te"],
         "badge": "Fluent Hindi & Indic",
-        "latency": "measured per call",
-        "cost": "Free signup credits",
+        "latency": "indicative: measured per call",
+        "indicative": True,
+        "cost": "Pay-as-you-go (see sarvam.ai/api-pricing)",
         "description": "Natural Indian voices (Ritu, Priya, Shubh, etc.) across Hindi, Hinglish, Marathi, Tamil & Telugu.",
         "eval_gate_required": False,
     },
@@ -97,9 +105,11 @@ PROVIDER_REGISTRY: Dict[str, Dict[str, Any]] = {
         "base_url": "https://speech.platform.bing.com",
         "key_env": None,
         "requires_nvidia": False,
+        "languages": ["hi", "en", "mr", "ta", "te", "bn", "gu", "kn", "ml"],
         "badge": "Zero Setup Required",
-        "latency": "p50: 1948.2ms | p95: 4972.1ms (indicative, N=10 phrases, 2026-11-06) | Failures: 2/10 (20%)",
-        "cost": "$0.00 (Free Public Endpoint)",
+        "latency": "indicative: p50: 1948.2ms | p95: 4972.1ms (indicative, N=10 phrases, 2026-11-06) | Failures: 2/10 (20%)",
+        "indicative": True,
+        "cost": "Unofficial free endpoint (no commercial licence guarantee)",
         "description": "Natural sounding multilingual voices with zero API key requirement.",
         "eval_gate_required": False,
     },
@@ -112,9 +122,11 @@ PROVIDER_REGISTRY: Dict[str, Dict[str, Any]] = {
         "base_url": "https://877104f7-e885-42b9-8de8-f6e4c6303969.invocation.api.nvcf.nvidia.com/v1/audio/synthesize",
         "key_env": "NVIDIA_KEY_TTS",
         "requires_nvidia": True,
+        "languages": ["hi", "en"],
         "badge": "Lower p95 & 0% Drops (N=10)",
-        "latency": "p50: 2108.5ms | p95: 2696.3ms (indicative, N=10 phrases, 2026-11-06) | Failures: 0/10 (0%)",
-        "cost": "$0.00 (NVIDIA NVCF Free Tier)",
+        "latency": "indicative: p50: 2108.5ms | p95: 2696.3ms (indicative, N=10 phrases, 2026-11-06) | Failures: 0/10 (0%)",
+        "indicative": True,
+        "cost": "NVIDIA NVCF tier (see build.nvidia.com)",
         "description": "Cloud NVCF multilingual speech synthesis. Zero connection drops on Hindi & Hinglish.",
         "eval_gate_required": False,
     },
@@ -127,10 +139,12 @@ PROVIDER_REGISTRY: Dict[str, Dict[str, Any]] = {
         "base_url": "https://api.cartesia.ai",
         "key_env": "CARTESIA_API_KEY",
         "requires_nvidia": False,
-        "badge": "Sub-400ms Realtime",
-        "latency": "not measured (API key unconfigured)",
-        "cost": "Paid ($0.04/min)",
-        "description": "Ultra low-latency enterprise voice streaming with voice cloning support.",
+        "languages": ["hi", "en", "ta", "te"],
+        "badge": "Voice streaming API",
+        "latency": "indicative: not measured (API key unconfigured)",
+        "indicative": True,
+        "cost": "Paid (see cartesia.ai/pricing)",
+        "description": "Streaming multilingual speech synthesis via Cartesia API.",
         "eval_gate_required": False,
     },
 
@@ -147,10 +161,12 @@ PROVIDER_REGISTRY: Dict[str, Dict[str, Any]] = {
         "key_env": "GROQ_API_KEY",
         "model_name": "whisper-large-v3-turbo",
         "requires_nvidia": False,
+        "languages": ["hi", "en", "ur", "mr", "ta", "te", "bn", "gu", "kn", "ml"],
         "badge": "Cloud Turbo STT",
-        "latency": "p50: ~320ms (N=32 live turns, 2026-11-06)",
-        "cost": "$0.00 (Groq Free Tier)",
-        "description": "Ultra fast Hindi/Hinglish speech-to-text recognition with punctuation.",
+        "latency": "indicative: p50: ~320ms (N=32 live turns, 2026-11-06)",
+        "indicative": True,
+        "cost": "Groq developer tier (see console.groq.com)",
+        "description": "Hosted Hindi/English/Hinglish Whisper speech-to-text recognition with punctuation.",
         "eval_gate_required": False,
     },
     "local": {
@@ -163,10 +179,33 @@ PROVIDER_REGISTRY: Dict[str, Dict[str, Any]] = {
         "key_env": None,
         "model_name": "faster-whisper-base-int8",
         "requires_nvidia": False,
+        "languages": ["hi", "en", "ur", "mr", "ta", "te", "bn", "gu", "kn", "ml"],
         "badge": "100% Offline",
-        "latency": "p50: ~3.5s (measured on local CPU, 2026-11-06)",
-        "cost": "$0.00 (Local Compute)",
+        "latency": "indicative: p50: ~3.5s (measured on local CPU, 2026-11-06)",
+        "indicative": True,
+        "cost": "Local compute",
         "description": "On-device CPU inference without sending audio outside your server.",
+        "eval_gate_required": False,
+    },
+    "sarvam-stt": {
+        "id": "sarvam-stt",
+        "type": "stt",
+        "provider": "sarvam",
+        "name": "Sarvam AI Saaras STT",
+        "provider_display": "Sarvam AI",
+        "base_url": "https://api.sarvam.ai",
+        "key_env": "SARVAM_API_KEY",
+        "model_name": "saaras:v4",
+        "requires_nvidia": False,
+        "languages": [
+            "hi", "en", "bn", "ta", "te", "gu", "kn", "ml", "mr", "pa", "or",
+            "as", "ur", "ne", "kok", "ks", "sd", "sa", "sat", "mni", "brx", "mai", "doi",
+        ],
+        "badge": "Indic + English STT",
+        "latency": "indicative: not measured",
+        "indicative": True,
+        "cost": "Pay-as-you-go (see sarvam.ai/api-pricing)",
+        "description": "Speech-to-text transcription for 22 Indian languages and English via Sarvam AI.",
         "eval_gate_required": False,
     },
 }
@@ -177,7 +216,7 @@ def is_nvidia_enabled() -> bool:
     return os.getenv("NVIDIA_ENABLED", "0").strip().lower() in ("1", "true", "yes")
 
 
-def _lookup_key(env_name: str) -> str:
+def lookup_key(env_name: str) -> str:
     try:
         import secrets_store
         val = secrets_store.get(env_name)
@@ -188,20 +227,23 @@ def _lookup_key(env_name: str) -> str:
     return os.getenv(env_name, "").strip()
 
 
+_lookup_key = lookup_key
+
+
 def is_provider_configured(entry: Dict[str, Any]) -> bool:
     """Check if the provider entry has all mandatory credentials and feature flags."""
     if entry.get("requires_nvidia") and not is_nvidia_enabled():
         return False
     key_env = entry.get("key_env")
     if key_env:
-        val = _lookup_key(key_env)
+        val = lookup_key(key_env)
         if not val:
             # Fallback check for CHAT_API_KEY when key_env is GROQ_API_KEY / NVIDIA_KEY
-            if key_env in ("GROQ_API_KEY", "NVIDIA_KEY_LLM_1") and _lookup_key("CHAT_API_KEY"):
+            if key_env in ("GROQ_API_KEY", "NVIDIA_KEY_LLM_1") and lookup_key("CHAT_API_KEY"):
                 return True
             if entry.get("requires_nvidia"):
                 for alt in ("NVIDIA_KEY_LLM_1", "NVIDIA_KEY_TTS", "NVIDIA_KEY_VISION", "NVIDIA_API_KEY", "NVIDIA_KEY_SPARE_1"):
-                    if _lookup_key(alt):
+                    if lookup_key(alt):
                         return True
             return False
     return True
