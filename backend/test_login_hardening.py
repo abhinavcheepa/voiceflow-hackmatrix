@@ -30,7 +30,7 @@ def test_no_default_credential_and_first_owner_bootstrap(hardened_client):
     assert st.json()["bootstrapped"] is False
 
     # No hardcoded default credential allowed
-    for guess in ("admin", "password", "voiceflow", "123456", "default", "vf_master_token_prod_secure"):
+    for guess in ("admin", "password", "voiceflow", "123456", "default", "test-token-not-secret"):
         r = c.post("/api/auth/login", json={"passphrase": guess})
         assert r.status_code in (401, 429)
     auth.reset_login_rate_limits()
