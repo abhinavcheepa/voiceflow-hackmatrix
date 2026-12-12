@@ -148,18 +148,44 @@ def test_switch_nvidia_llm_allowed_with_both_flag_and_eval_pass(monkeypatch):
 
 
 def test_cartesia_never_active_when_key_unconfigured(monkeypatch):
-    """Verify Cartesia TTS is never reported as active when CARTESIA_API_KEY is not configured."""
+    """Verify B5: unconfigured Cartesia stays selected in hub with ttsMisconfigured=True and card is_active=False."""
     monkeypatch.delenv("CARTESIA_API_KEY", raising=False)
     orig = getattr(voice, "PROVIDER", "edge")
     try:
         voice.PROVIDER = "cartesia"
         data = main.get_models_hub()
-        assert data["active"]["tts"] == "edge"  # Falls back to edge because Cartesia is unconfigured
+        assert data["active"]["tts"] == "cartesia"
+        assert data["active"]["tts_name"] == "Cartesia Sonic Ultra-Fast"
+        assert data["active"]["ttsMisconfigured"] is True
+        assert "CARTESIA_API_KEY" in (data["active"]["ttsMisconfiguredReason"] or "")
 
         cartesia_card = next(m for m in data["providers"]["tts"] if m["id"] == "cartesia")
         assert cartesia_card["is_active"] is False
         assert cartesia_card["configured"] is False
         assert "not measured" in cartesia_card["latency"]
+    finally:
+        voice.PROVIDER = orig
+
+
+def test_configured_tts_reports_active_and_not_misconfigured(monkeypatch):
+    """B5: configured sarvam and keyless edge report ttsMisconfigured=False and matching active card."""
+    orig = getattr(voice, "PROVIDER", "edge")
+    try:
+        voice.PROVIDER = "edge"
+        edge_data = main.get_models_hub()
+        assert edge_data["active"]["tts"] == "edge"
+        assert edge_data["active"]["tts_name"] == "Microsoft Edge Neural TTS"
+        assert edge_data["active"]["ttsMisconfigured"] is False
+        assert edge_data["active"]["ttsMisconfiguredReason"] is None
+        assert next(m for m in edge_data["providers"]["tts"] if m["id"] == "edge")["is_active"] is True
+
+        monkeypatch.setenv("SARVAM_API_KEY", "sk_test_sarvam_12345678")
+        voice.PROVIDER = "sarvam"
+        sarvam_data = main.get_models_hub()
+        assert sarvam_data["active"]["tts"] == "sarvam"
+        assert sarvam_data["active"]["tts_name"] == "Sarvam AI Bulbul v3"
+        assert sarvam_data["active"]["ttsMisconfigured"] is False
+        assert next(m for m in sarvam_data["providers"]["tts"] if m["id"] == "sarvam")["is_active"] is True
     finally:
         voice.PROVIDER = orig
 
@@ -247,3 +273,62 @@ def test_zero_api_keys_leaked_in_model_hub_responses():
     data = main.get_models_hub()
     raw_hub = json.dumps(data)
     assert not re.search(r"(nvapi-[A-Za-z0-9_\-\.]{10,}|gsk_[A-Za-z0-9_\-\.]{10,}|Bearer\s+)", raw_hub)
+
+
+def test_switch_llm_uses_secrets_store_key(tmp_path, monkeypatch):
+    """Stage 1 (B3): switching LLM uses UI-stored key from secrets_store without server restart."""
+    from cryptography.fernet import Fernet
+    import secrets_store
+
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "b3_secrets.db"))
+    monkeypatch.setenv("SECRETS_KEY", Fernet.generate_key().decode("utf-8"))
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("CHAT_API_KEY", raising=False)
+    secrets_store.clear_cache()
+    db.init()
+    secrets_store.set("GROQ_API_KEY", "x")
+
+    orig_model = brain.CHAT_MODEL
+    orig_base = brain.CHAT_BASE_URL
+    orig_key = brain.CHAT_API_KEY
+    monkeypatch.setattr(brain, "CHAT_API_KEY", "old-env-key")
+    try:
+        res = main.switch_model(_req(), {"type": "llm", "model_id": "openai/gpt-oss-20b"})
+        assert res["ok"] is True
+        assert brain.CHAT_API_KEY == "x"
+    finally:
+        brain.CHAT_MODEL = orig_model
+        brain.CHAT_BASE_URL = orig_base
+        brain.CHAT_API_KEY = orig_key
+        secrets_store.clear_cache()
+
+
+def test_hub_reports_sarvam_misconfigured_when_key_missing(tmp_path, monkeypatch):
+    """Stage 1 (B5): hub reports ttsMisconfigured when Sarvam is selected and SARVAM_API_KEY is missing."""
+    import secrets_store
+
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "b5_sarvam.db"))
+    monkeypatch.delenv("SARVAM_API_KEY", raising=False)
+    secrets_store.clear_cache()
+    db.init()
+    orig = getattr(voice, "PROVIDER", "edge")
+    try:
+        voice.PROVIDER = "sarvam"
+        data = main.get_models_hub()
+        assert data["active"]["tts"] == "sarvam"
+        assert data["active"]["tts_name"] == "Sarvam AI Bulbul v3"
+        assert data["active"]["ttsMisconfigured"] is True
+        assert "SARVAM_API_KEY" in (data["active"]["ttsMisconfiguredReason"] or "")
+    finally:
+        voice.PROVIDER = orig
+
+
+def test_clone_speak_raises_when_external_tts_disabled(monkeypatch):
+    """Stage 1 (B4): _clone_speak enforces ALLOW_EXTERNAL_TTS policy before calling _edge_speak."""
+    import asyncio
+    import edge_tts
+
+    monkeypatch.setenv("ALLOW_EXTERNAL_TTS", "false")
+    monkeypatch.setattr(edge_tts, "Communicate", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not call edge_tts")))
+    with pytest.raises(RuntimeError, match="ALLOW_EXTERNAL_TTS=false"):
+        asyncio.run(voice._clone_speak("Namaste", "clone:test_id", "hi"))

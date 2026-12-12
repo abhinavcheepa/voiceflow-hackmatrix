@@ -335,10 +335,10 @@ async def startup() -> None:
         brain.CHAT_MODEL = persisted_llm
         if "nvidia" in persisted_llm or "deepseek" in persisted_llm or "nemotron" in persisted_llm:
             brain.CHAT_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
-            brain.CHAT_API_KEY = os.getenv("NVIDIA_KEY_LLM_1") or os.getenv("CHAT_API_KEY", "")
+            brain.CHAT_API_KEY = lookup_key("NVIDIA_KEY_LLM_1") or lookup_key("CHAT_API_KEY")
         elif "groq" in persisted_llm or "gpt-oss" in persisted_llm:
             brain.CHAT_BASE_URL = brain.GROQ_URL
-            brain.CHAT_API_KEY = brain.GROQ_KEY
+            brain.CHAT_API_KEY = lookup_key("GROQ_API_KEY")
 
     persisted_tts = db.get_setting("voice_provider")
     if persisted_tts:
@@ -431,6 +431,7 @@ def health() -> dict:
             "whatsapp": {"provider": whatsapp.PROVIDER, "configured": whatsapp.configured()},
         }
     import cloning as _cloning
+    import provider_router as _provider_router
     return {
         "ok": True,
         "vapi": vapi.configured(),
@@ -447,10 +448,12 @@ def health() -> dict:
         "budget": brain.budget,
         "worker": worker.state(),
         "clone": _cloning.last_result,
+        "omnivoice": omnivoice_preview.last_result,
         "push": push.configured(),
         "sseClients": events.client_count(),
         "pendingJobs": db.get_pending_jobs_count(),
         "automation": worker.automation_enabled(),
+        "routing": _provider_router.routing_summary(),
         "self_check": self_chk,
     }
 
@@ -460,13 +463,12 @@ from provider_registry import (
     is_nvidia_enabled,
     is_provider_configured,
     check_rag_eval_gate,
+    lookup_key,
 )
 
 
 def _effective_tts_provider() -> str:
-    prov = getattr(voice, "PROVIDER", "edge").lower()
-    entry = PROVIDER_REGISTRY.get(prov, {})
-    return prov if is_provider_configured(entry) else "edge"
+    return (getattr(voice, "PROVIDER", "") or "edge").strip().lower() or "edge"
 
 
 @app.get("/api/models/hub")
@@ -509,36 +511,76 @@ def get_models_hub() -> dict:
         if entry.get("requires_nvidia") and cat == "llm" and not check_rag_eval_gate(model_id):
             badge = "experimental: test calls only, never customer traffic"
 
+        stats = stats_by_kind.get(cat, {}).get(model_id)
         card = {
             "id": entry["id"],
             "name": entry["name"],
             "provider": entry["provider_display"],
             "badge": badge,
             "latency": entry["latency"],
+            "indicative": bool(entry.get("indicative", True)),
             "cost": entry["cost"],
             "description": entry["description"],
             "configured": is_conf,
             "is_active": active,
             "keyEnv": key_env,
             "keyStatus": key_status,
-            "stats": stats_by_kind.get(cat, {}).get(model_id),
+            "stats": stats,
         }
+        if stats and stats.get("n"):
+            pct = int(round((stats.get("success_rate") or 0) * 100)) if stats.get("success_rate") is not None else 0
+            med = stats.get("median_ms", stats.get("medianMs", 0))
+            p95 = stats.get("p95_ms", stats.get("p95Ms", 0))
+            card["liveLatency"] = f"median {med} ms, p95 {p95} ms, {pct}% ok, n={stats['n']}"
         if "model_name" in entry:
             card["model_name"] = entry["model_name"]
         providers_by_cat[cat].append(card)
 
+    tts_entry = PROVIDER_REGISTRY.get(active_tts, {})
+    tts_configured = is_provider_configured(tts_entry) if tts_entry else False
+    tts_misconfigured = not tts_configured
+    if tts_misconfigured:
+        key_env = tts_entry.get("key_env")
+        tts_misconfigured_reason = (
+            f"{active_tts} key missing ({key_env})" if key_env else f"{active_tts} key missing"
+        )
+    else:
+        tts_misconfigured_reason = None
+
+    import provider_router as _provider_router
     return {
         "active": {
             "llm": active_llm,
             "llm_name": PROVIDER_REGISTRY.get(active_llm, {}).get("name", active_llm),
             "tts": active_tts,
-            "tts_name": PROVIDER_REGISTRY.get(active_tts, {}).get("name", "Microsoft Edge Neural TTS"),
+            "tts_name": tts_entry.get("name", active_tts),
+            "ttsMisconfigured": tts_misconfigured,
+            "ttsMisconfiguredReason": tts_misconfigured_reason,
             "stt": active_stt,
             "stt_name": PROVIDER_REGISTRY.get(active_stt, {}).get("name", "Groq Whisper Large V3 Turbo"),
             "stt_model": PROVIDER_REGISTRY.get(active_stt, {}).get("model_name", "whisper-large-v3-turbo"),
         },
+        "routing": _provider_router.routing_summary(),
         "providers": providers_by_cat,
     }
+
+
+@app.get("/api/models/routing")
+def get_models_routing() -> dict:
+    import provider_router
+    return provider_router.routing_summary()
+
+
+@app.put("/api/models/routing")
+def put_models_routing(request: Request, payload: dict = Body(...)) -> dict:
+    _require_key_management_allowed(request)
+    import provider_router
+    mode = (payload.get("mode") or "").strip().lower()
+    try:
+        provider_router.set_routing_mode(mode)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return provider_router.routing_summary()
 
 
 @app.post("/api/models/switch")
@@ -573,7 +615,10 @@ def switch_model(request: Request, payload: dict = Body(...)) -> dict:
 
     # 4. Credential configuration check
     if not is_provider_configured(entry):
-        raise HTTPException(400, f"Cannot activate {model_id}: Required key ({entry.get('key_env')}) is not configured in backend/.env")
+        raise HTTPException(
+            400,
+            f"Cannot activate {model_id}: Required key ({entry.get('key_env')}) is not configured (set it in Model Engine or backend/.env)",
+        )
 
     # 5. Customer-facing RAG eval gate check for LLMs
     # TTS (Magpie) requires only NVIDIA_ENABLED=1; LLMs require BOTH NVIDIA_ENABLED=1 and eval pass (dev + held-out)
@@ -590,7 +635,7 @@ def switch_model(request: Request, payload: dict = Body(...)) -> dict:
         brain.CHAT_BASE_URL = entry["base_url"]
         key_env = entry.get("key_env")
         if key_env:
-            brain.CHAT_API_KEY = os.getenv(key_env) or brain.CHAT_API_KEY
+            brain.CHAT_API_KEY = lookup_key(key_env) or brain.CHAT_API_KEY
         db.set_setting("chat_model", model_id)
         db.set_setting("chat_provider", entry["provider"])
         log.info("Switched primary LLM to %s (provider: %s)", model_id, entry["provider"])
@@ -702,6 +747,17 @@ async def test_model_provider(model_id: str, request: Request) -> dict:
             elif model_id == "local":
                 if not brain._local_stt_available():
                     raise RuntimeError("faster-whisper not installed")
+            elif model_id == "sarvam-stt":
+                import io as _io, struct as _struct, wave as _wave
+                if not brain._secret("SARVAM_API_KEY"):
+                    raise RuntimeError("SARVAM_API_KEY missing")
+                buf = _io.BytesIO()
+                with _wave.open(buf, "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(16000)
+                    wf.writeframes(_struct.pack("<4800h", *([0] * 4800)))
+                await brain._transcribe_sarvam(buf.getvalue(), "test.wav", "", "hi", None)
             elif model_id == studio.ASR:
                 await studio.models()
         elif cat == "llm":
@@ -720,6 +776,9 @@ async def test_model_provider(model_id: str, request: Request) -> dict:
     except Exception as e:
         latency_ms = int((time.perf_counter() - t0) * 1000)
         safe_err = webcall.mask_error(e)[:180]
+        _k = brain._secret(entry.get("key_env") or "") if entry.get("key_env") else ""
+        if _k and _k in safe_err:
+            safe_err = safe_err.replace(_k, "***")
         try:
             db.record_provider_call(cat, model_id, False, latency_ms, error=safe_err)
         except Exception:
@@ -1324,8 +1383,72 @@ def voice_tuning(rate: str = Body(None), pitch: str = Body(None)) -> dict:
 
 @app.post("/api/voice/select")
 def voice_select(voice_id: str = Body(...), name: str = Body(...)) -> dict:
-    voice.select(voice_id, name)
+    try:
+        voice.select(voice_id, name)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
     return voice.profile()
+
+
+@app.post("/api/voice/omnivoice/{voice_id}/benchmark")
+async def omnivoice_benchmark(
+    voice_id: str,
+    tenant: str = Depends(auth.require_strict_principal),
+) -> dict:
+    from uuid import UUID as _UUID
+    import json as _json
+    try:
+        parsed_id = str(_UUID(voice_id))
+    except Exception as e:
+        raise HTTPException(400, "Invalid OmniVoice voice_id") from e
+
+    lang = "hi"
+    try:
+        meta_path = omnivoice_preview._private_dir(tenant) / f"{parsed_id}.json"
+        if meta_path.is_file():
+            lang = (_json.loads(meta_path.read_text(encoding="utf-8")).get("language") or "hi").lower()
+    except Exception:
+        lang = "hi"
+
+    sentences = (
+        (
+            "Hello, how can I help you today?",
+            "Your appointment is confirmed for tomorrow morning.",
+            "Thank you for calling us today.",
+        )
+        if lang == "en"
+        else (
+            "Namaste, main aapki kaise madad kar sakti hoon?",
+            "Aapka appointment kal subah 10 baje confirm hai.",
+            "Dhanyavaad, phir milenge.",
+        )
+    )
+    samples_ms: list[int] = []
+    for sentence in sentences:
+        t0 = time.perf_counter()
+        try:
+            await omnivoice_preview.synthesize_voice(tenant, parsed_id, sentence, lang)
+        except omnivoice_preview.OmniVoiceError as err:
+            if err.kind in ("unavailable", "revoked"):
+                raise HTTPException(403, err.reason) from err
+            if err.kind == "missing":
+                raise HTTPException(404, err.reason) from err
+            raise HTTPException(503, err.reason) from err
+        samples_ms.append(int((time.perf_counter() - t0) * 1000))
+
+    median_ms = sorted(samples_ms)[len(samples_ms) // 2]
+    db.set_setting(f"omni_latency_ms:{parsed_id}", str(median_ms))
+    return {"voice_id": parsed_id, "samples_ms": samples_ms, "median_ms": median_ms}
+
+
+@app.put("/api/voice/omnivoice/live-calls")
+def omnivoice_live_calls_toggle(
+    enabled: bool = Body(..., embed=True),
+    tenant: str = Depends(auth.require_strict_principal),
+) -> dict:
+    _ = tenant
+    db.set_setting("omni_live_calls", "1" if enabled else "0")
+    return {"enabled": enabled, "omni_live_calls": "1" if enabled else "0"}
 
 
 @app.post("/api/voice/clone")
@@ -1461,11 +1584,21 @@ def booking_delete(booking_id: int, tenant_id: str = Depends(auth.require_princi
 
 @app.post("/api/voice/preview")
 async def voice_preview(
-    text: str = Body(...), voice_id: str = Body(None), language: str = Body(None)
+    text: str = Body(...),
+    voice_id: str = Body(None),
+    language: str = Body(None),
+    provider: str = Body(None),
 ) -> Response:
-    """Speak `text`. Pass `voice_id` to audition a voice without selecting it."""
+    """Speak `text`. Pass `voice_id` or `provider` to audition without switching."""
+    chosen_provider = (provider or "").strip().lower() or None
+    if chosen_provider is not None:
+        entry = PROVIDER_REGISTRY.get(chosen_provider)
+        if not entry or entry.get("type") != "tts":
+            raise HTTPException(400, f"Unknown TTS provider: {provider!r}")
+        if not is_provider_configured(entry):
+            raise HTTPException(400, f"TTS provider {chosen_provider!r} is not configured")
     try:
-        audio = await voice.synthesize(text, language, as_voice=voice_id)
+        audio = await voice.synthesize(text, language, as_voice=voice_id, provider=chosen_provider)
     except RuntimeError as e:
         raise HTTPException(503, str(e))
     return Response(content=audio, media_type=voice.OUTPUT_MIME)
