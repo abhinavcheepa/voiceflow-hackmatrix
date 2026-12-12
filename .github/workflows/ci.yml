@@ -15,6 +15,7 @@ jobs:
       - run: npm ci
       - run: npm run test:secrets
       - run: npm run build
+      - run: node --test src/vad.test.mjs
 
   wa-bridge-tests:
     runs-on: ubuntu-latest
@@ -24,12 +25,15 @@ jobs:
         with:
           node-version: "22"
       - working-directory: wa-bridge
-        run: node --test test_bridge_auth.mjs
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: "1"
+        run: |
+          npm ci
+          node --test test_bridge_auth.mjs chat_history.test.js test_recovery_cap.js
 
   backend-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker compose build backend
+      - run: docker build -t voiceflow-hackmatrix-backend:latest ./backend
       - run: docker run --rm --network=none voiceflow-hackmatrix-backend:latest python -m pytest --cov=auth --cov=db --cov=main --cov-report=term-missing -v
-
