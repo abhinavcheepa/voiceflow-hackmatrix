@@ -219,7 +219,7 @@ def _kaggle_config() -> tuple[bool, str, str]:
 
 
 def unavailable_reason() -> str | None:
-    env = (os.getenv("ENV") or os.getenv("APP_ENV") or "development").strip().lower()
+    env = (os.getenv("ENV") or os.getenv("APP_ENV") or "production").strip().lower()
     if env in {"production", "prod"}:
         return "OmniVoice (CC-BY-NC) is disabled in production."
     k_enabled, _, _ = _kaggle_config()

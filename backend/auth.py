@@ -32,11 +32,17 @@ import db
 log = logging.getLogger("voiceflow.auth")
 
 API_TOKEN = os.getenv("API_TOKEN", "").strip()
-ENV = os.getenv("ENV", "development").strip().lower()
+ENV = (os.getenv("ENV") or "production").strip().lower()
 IS_PROD = ENV in ("production", "prod")
 
-if IS_PROD and not API_TOKEN:
-    log.warning("CRITICAL: ENV=production but API_TOKEN is empty! All protected routes will reject requests.")
+
+def _is_dev_open() -> bool:
+    """Open (no-auth) mode is enabled ONLY when ENV is explicitly 'development'."""
+    return (ENV or "").strip().lower() == "development" and not IS_PROD
+
+
+if not _is_dev_open() and not API_TOKEN:
+    log.warning("CRITICAL: ENV=%s (non-development) but API_TOKEN is empty! All protected routes will reject requests.", ENV)
 
 # Paths that skip Bearer token verification because they either:
 # 1. Are public health checks
@@ -304,9 +310,9 @@ def require_principal(request: Request) -> str:
     if cookie_tenant is not None:
         return cookie_tenant
     if not configured:
-        if ENV in ("production", "prod"):
-            raise HTTPException(status_code=401, detail="Production server requires API_TOKEN")
-        return get_tenant_id(request)
+        if _is_dev_open():
+            return get_tenant_id(request)
+        raise HTTPException(status_code=401, detail="Production server requires API_TOKEN")
     raise HTTPException(status_code=401, detail="Missing or invalid API token")
 
 
@@ -372,8 +378,8 @@ class TokenAuthMiddleware(BaseHTTPMiddleware):
 
         configured = _configured_api_token()
 
-        # In production without an API_TOKEN, allow only if authenticated via bootstrapped session
-        if IS_PROD and not configured and path.startswith("/api"):
+        # Unless ENV is explicitly 'development', fail closed when API_TOKEN is unset (allow bootstrapped owner session only)
+        if not _is_dev_open() and not configured and path.startswith("/api"):
             if cookie_record is not None:
                 return await call_next(request)
             if token and verify_session_token(token) is not None:
@@ -383,7 +389,7 @@ class TokenAuthMiddleware(BaseHTTPMiddleware):
                 status_code=401,
             )
 
-        # In development without an API_TOKEN, allow open access unless an owner credential is bootstrapped
+        # In explicit ENV=development without an API_TOKEN, allow open access unless an owner credential is bootstrapped
         if not configured:
             return await call_next(request)
 

@@ -166,3 +166,61 @@ def test_session_expiry_rejected(hardened_client, monkeypatch):
     r = c.get("/api/calls", headers={"Authorization": f"Bearer {expired_tok}"})
     assert r.status_code == 401
 
+
+def test_env_unset_defaults_to_production_and_fails_closed(tmp_path, monkeypatch):
+    """When ENV and API_TOKEN are unset, auth defaults to production and fails closed (401)."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    backend_dir = Path(__file__).resolve().parent
+    sub_db = str(tmp_path / "unset_env.db")
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("ENV", "API_TOKEN")}
+    clean_env["DB_PATH"] = sub_db
+    clean_env["DATABASE_PATH"] = sub_db
+    clean_env["VF_TEST_MODE"] = "1"
+    clean_env["VF_OFFLINE"] = "1"
+
+    script = (
+        "import auth, main; "
+        "from fastapi.testclient import TestClient; "
+        "assert auth.ENV == 'production', f'got {auth.ENV!r}'; "
+        "assert auth.IS_PROD is True; "
+        "assert auth._is_dev_open() is False; "
+        "r = TestClient(main.app).get('/api/calls'); "
+        "assert r.status_code in (401, 403), f'got {r.status_code}: {r.text}'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(backend_dir),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+
+    # Non-development values (e.g. staging / empty) must also fail closed when API_TOKEN is empty
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "staging.db"))
+    monkeypatch.setattr(auth, "API_TOKEN", "")
+    db.init()
+    for non_dev in ("staging", "test", ""):
+        monkeypatch.setattr(auth, "ENV", non_dev)
+        monkeypatch.setattr(auth, "IS_PROD", False)
+        r = TestClient(main.app).get("/api/calls")
+        assert r.status_code == 401
+
+
+def test_explicit_env_development_allows_open_mode(tmp_path, monkeypatch):
+    """When ENV=development is explicitly set and API_TOKEN is empty, open mode still works."""
+    monkeypatch.setenv("ENV", "development")
+    monkeypatch.setattr(auth, "ENV", "development")
+    monkeypatch.setattr(auth, "IS_PROD", False)
+    monkeypatch.delenv("API_TOKEN", raising=False)
+    monkeypatch.setattr(auth, "API_TOKEN", "")
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "dev_open.db"))
+    db.init()
+    r = TestClient(main.app).get("/api/calls")
+    assert r.status_code == 200
+
