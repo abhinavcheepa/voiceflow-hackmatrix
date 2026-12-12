@@ -10,4 +10,11 @@ npm-debug.log*
 # WhatsApp Sessions
 .session/
 .wwebjs_auth/
+.wwebjs_cache/
+
+# Audio and recordings
+recordings/
+*.wav
+*.ogg
+*.mp3
 
