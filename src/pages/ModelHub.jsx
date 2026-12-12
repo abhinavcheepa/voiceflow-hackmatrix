@@ -29,6 +29,8 @@ function formatEvalBadge(evalStatus) {
     ttftP50,
     errors,
     date,
+    pipeline,
+    legacy,
     ts,
   } = evalStatus;
   if (!dev && !heldOut) {
@@ -42,6 +44,13 @@ function formatEvalBadge(evalStatus) {
       label: "RAG eval: error",
       tone: "text-amber-400",
       detail: parts.join(" · "),
+    };
+  }
+  if (legacy || (dev === "passed" && heldOut === "passed" && pipeline !== "production_reply")) {
+    return {
+      label: "RAG eval: legacy eval, re-run needed",
+      tone: "text-amber-400",
+      detail: dateLabel || null,
     };
   }
   if (dev === "passed" && heldOut === "passed") {

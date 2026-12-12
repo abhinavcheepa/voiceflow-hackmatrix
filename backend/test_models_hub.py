@@ -128,14 +128,19 @@ def test_switch_nvidia_tts_magpie_allowed_with_flag_alone(monkeypatch):
 
 
 def test_switch_nvidia_llm_allowed_with_both_flag_and_eval_pass(monkeypatch):
-    """When NVIDIA_ENABLED=1 AND both dev + held-out runs are recorded in DB, switch succeeds."""
+    """When NVIDIA_ENABLED=1 AND both dev + held-out production_reply runs are recorded in DB, switch succeeds."""
+    import json
     monkeypatch.setenv("NVIDIA_ENABLED", "1")
     monkeypatch.setenv("NVIDIA_KEY_LLM_1", "nvapi-mock-test-key")
     db.init()
     orig_dev = db.get_setting("rag_eval_dev_nvidia/nemotron-3.5-lightning-30b-a3b")
     orig_held = db.get_setting("rag_eval_held_out_nvidia/nemotron-3.5-lightning-30b-a3b")
+    orig_dev_m = db.get_setting("rag_eval_dev_metrics_nvidia/nemotron-3.5-lightning-30b-a3b")
+    orig_held_m = db.get_setting("rag_eval_held_out_metrics_nvidia/nemotron-3.5-lightning-30b-a3b")
     db.set_setting("rag_eval_dev_nvidia/nemotron-3.5-lightning-30b-a3b", "passed")
     db.set_setting("rag_eval_held_out_nvidia/nemotron-3.5-lightning-30b-a3b", "passed")
+    db.set_setting("rag_eval_dev_metrics_nvidia/nemotron-3.5-lightning-30b-a3b", json.dumps({"pipeline": "production_reply"}))
+    db.set_setting("rag_eval_held_out_metrics_nvidia/nemotron-3.5-lightning-30b-a3b", json.dumps({"pipeline": "production_reply"}))
     orig_model = brain.CHAT_MODEL
     try:
         resp = main.switch_model(_req(), {"type": "llm", "model_id": "nvidia/nemotron-3.5-lightning-30b-a3b"})
@@ -145,6 +150,8 @@ def test_switch_nvidia_llm_allowed_with_both_flag_and_eval_pass(monkeypatch):
         brain.CHAT_MODEL = orig_model
         db.set_setting("rag_eval_dev_nvidia/nemotron-3.5-lightning-30b-a3b", orig_dev or "passed")
         db.set_setting("rag_eval_held_out_nvidia/nemotron-3.5-lightning-30b-a3b", orig_held or "failed")
+        db.set_setting("rag_eval_dev_metrics_nvidia/nemotron-3.5-lightning-30b-a3b", orig_dev_m or "")
+        db.set_setting("rag_eval_held_out_metrics_nvidia/nemotron-3.5-lightning-30b-a3b", orig_held_m or "")
 
 
 def test_cartesia_never_active_when_key_unconfigured(monkeypatch):
