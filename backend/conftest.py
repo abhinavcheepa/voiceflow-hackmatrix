@@ -95,10 +95,12 @@ def isolate_auth_and_voice_state(monkeypatch):
     """Prevent module-level auth, .env API_TOKEN, outbound flags, or voice circuit-breaker mutations from leaking across tests."""
     import auth
     import outbound_http
+    import vapi
     import voice
 
     orig_cb = voice.circuit_breaker
     voice.circuit_breaker = voice.TTSCircuitBreaker()
+    vapi.outbound_rate_limiter.reset()
     orig_token = auth.API_TOKEN
     orig_env = auth.ENV
     orig_prod = auth.IS_PROD
@@ -109,6 +111,7 @@ def isolate_auth_and_voice_state(monkeypatch):
         monkeypatch.setattr(outbound_http, flag, False)
     yield
     voice.circuit_breaker = orig_cb
+    vapi.outbound_rate_limiter.reset()
     auth.API_TOKEN = orig_token
     auth.ENV = orig_env
     auth.IS_PROD = orig_prod

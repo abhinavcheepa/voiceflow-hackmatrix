@@ -70,6 +70,7 @@ import asterisk_ari  # noqa: E402
 import brain  # noqa: E402
 import db  # noqa: E402
 import kb  # noqa: E402
+import opt_out  # noqa: E402
 import rag  # noqa: E402
 import recording  # noqa: E402
 import vapi  # noqa: E402
@@ -978,10 +979,34 @@ def conversation_messages(
 
 # --- outbound / setup ---------------------------------------------------
 
+_E164_RE = re.compile(r"\A\+[1-9]\d{7,14}\Z")
+
+
+def _normalize_e164(raw: str) -> str:
+    """Strip spaces and dashes and enforce strict E.164 format (+[1-9] + 7..14 digits)."""
+    cleaned = (raw or "").replace(" ", "").replace("-", "")
+    if not _E164_RE.fullmatch(cleaned):
+        raise HTTPException(
+            422,
+            "Invalid phone number: expected E.164 format (e.g. +919812345678, 8-15 digits starting with '+')",
+        )
+    return cleaned
+
+
 @app.post("/api/calls/outbound")
 async def outbound(number: str = Body(..., embed=True)) -> dict:
+    cleaned = _normalize_e164(number)
+    if opt_out.is_number_opted_out(cleaned, channel="voice"):
+        raise HTTPException(403, "Outbound call blocked: recipient has opted out")
+    retry_after = vapi.outbound_rate_limiter.check_and_record()
+    if retry_after is not None:
+        raise HTTPException(
+            429,
+            "Outbound call hourly rate limit exceeded",
+            headers={"Retry-After": str(retry_after)},
+        )
     try:
-        return await vapi.create_call(number)
+        return await vapi.create_call(cleaned)
     except RuntimeError as e:
         raise HTTPException(503, str(e))
 
