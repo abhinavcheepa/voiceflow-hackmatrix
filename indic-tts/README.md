@@ -1,0 +1,61 @@
+# IndicVoice — Multilingual Zero-Shot Indic TTS (Built From Scratch)
+
+Phase 1 implements the **config-driven data preparation pipeline** starting with **Hindi (`hi`)**. Adding Marathi (`mr`), Tamil (`ta`), and Telugu (`te`) later requires updating `active_languages` in YAML without changing pipeline code.
+
+> See [`DATA_LICENSES.md`](DATA_LICENSES.md) for audited commercial licences (`CC-BY-4.0`, `CC0-1.0`) and [`ATTRIBUTION.md`](ATTRIBUTION.md) for required copyright notices.
+
+## Phase 1 Pre-Download Size Estimates
+
+| Language | Source | Licence | Quality Tier | Download Size (Full Raw Subset) | Normalized 24 kHz 16-bit WAV (~164.8 MiB/hr) |
+|---|---|---|---:|---:|---:|
+| **`hi` (Phase 1 Active)** | IndicVoices-R (`ai4bharat/indicvoices_r`) | `CC-BY-4.0` | `high` | ~7–12 GB (~73–110h subset) | ~3.3 GB @ `--max_hours 20` (~16.5 GB @ 100h) |
+| **`hi` (Phase 1 Active)** | Mozilla Common Voice | `CC0-1.0` | `medium` | ~0.6–1.0 GB (~15.7h validated / 26.7h total) | ~1.6 GB @ `--max_hours 10` |
+| `mr` (Phase 1b Hold) | IndicVoices-R + Common Voice | `CC-BY-4.0` / `CC0-1.0` | `high` / `medium` | ~7–12 GB + ~0.6–1.0 GB (18.9h val.) | Wait for `hi` approval |
+| `ta` (Phase 1b Hold) | IndicVoices-R + Common Voice | `CC-BY-4.0` / `CC0-1.0` | `high` / `medium` | ~10–15 GB + ~8.58 GB (234.8h val.) | Wait for `hi` approval |
+| `te` (Phase 1b Hold) | IndicVoices-R + Common Voice | `CC-BY-4.0` / `CC0-1.0` | `high` / `medium` | ~7–12 GB + <0.2 GB (0.94h val.) | Wait for `hi` approval |
+
+## Owner Setup & Hindi Download / Prepare Commands
+
+Install download extras alongside core audio packages (from repo root):
+
+```powershell
+.\backend\venv\Scripts\pip.exe install -r indic-tts\requirements.txt
+huggingface-cli login   # required once after accepting the ai4bharat/indicvoices_r HF card
+```
+
+1. **Resumable IndicVoices-R download (`hi`, capped via `--max_hours`):**
+
+```powershell
+.\backend\venv\Scripts\python.exe indic-tts\scripts\download_indicvoices_r.py `
+  --language hi `
+  --config indic-tts\configs\data_hi.yaml `
+  --out_dir indic-tts\data\raw\indicvoices_r `
+  --max_hours 20
+```
+
+2. **Common Voice import (`hi`, extra speaker variety — download `cv-corpus-*-hi.tar.gz` from Mozilla Data Collective first, or pass `--url`):**
+
+```powershell
+.\backend\venv\Scripts\python.exe indic-tts\scripts\download_common_voice.py `
+  --language hi `
+  --config indic-tts\configs\data_hi.yaml `
+  --archive C:\path\to\cv-corpus-hi.tar.gz `
+  --out_dir indic-tts\data\raw\common_voice `
+  --max_hours 10
+```
+
+3. **Run full Phase 1 preparation (24 kHz mono PCM16, VAD trim, 3–20s split, filters, speaker-disjoint splits, `stats.md`):**
+
+```powershell
+.\backend\venv\Scripts\python.exe indic-tts\scripts\prepare_data.py `
+  --config indic-tts\configs\data_hi.yaml `
+  --inputs indic-tts\data\raw\indicvoices_r\hi indic-tts\data\raw\common_voice\hi `
+  --out_dir indic-tts\data\processed\hi `
+  --stats_out indic-tts\data\stats.md
+```
+
+## Offline Unit Tests
+
+```powershell
+.\backend\venv\Scripts\python.exe -m pytest indic-tts\tests -v
+```

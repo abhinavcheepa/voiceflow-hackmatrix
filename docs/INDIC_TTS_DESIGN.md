@@ -110,3 +110,28 @@ Every language is evaluated on a **strict speaker-disjoint held-out test split**
 3. **Human Listening Evaluation (MOS):** CSV evaluation sheet template covering `>= 10` native listeners × `20` sentences per language rating **Naturalness (1–5)** and **Speaker Similarity (1–5)**.
 4. **Speed & Streaming Latency:** Measure **RTF** (Real-Time Factor) and **TTFA** (time to first sentence audio chunk) on both GPU and CPU, verifying compliance with VoiceFlow's `<= 3000 ms` live-call interactive budget.
 5. **Release Gating (`configs/eval_gates.yaml`):** A language receives the **`stable`** badge in Voice Studio / ModelHub only when both objective WER margin and speaker similarity meet configured thresholds; otherwise it ships flagged **`experimental`**.
+
+---
+
+## 9. Latency Budget & Deployment Plan
+
+- **Live-Call Target:** **`<= 3.0 s` (`3000 ms`) first-audio latency** for the first spoken sentence on phone/WebCall turns (matching VoiceFlow's `liveCallsTooSlow` gate in `src/pages/OmniVoiceClones.jsx`).
+- **Planned Deployment:** Separate **GPU TTS microservice** (FastAPI service over HTTP/JSON, mirroring the `voice-core` microservice pattern) so the main FastAPI backend remains lightweight on CPU hosts and can fail over to configured base TTS on timeout/error.
+- **Required Phase 5 Measurements (Recorded to `indic-tts/README.md`):**
+  1. **GPU Real-Time Factor (RTF)** and **First-Audio Latency (ms)** across step counts **`steps = 8, 16, 24`** (sentence split + first-sentence codec decode).
+  2. **CPU Reference Latency & RTF** at **`steps = 8, 16, 24`** for transparency on non-GPU hosts.
+
+---
+
+## 10. Phase 1 Pre-Download Storage & Bandwidth Estimates
+
+24 kHz mono 16-bit PCM WAV consumes $24{,}000 \times 2 = 48{,}000\text{ bytes/sec} = \mathbf{164.8\text{ MiB/hour}}$ ($\sim 0.165\text{ GB/hour}$).
+
+| Language | IndicVoices-R (`CC-BY-4.0`, `high`) | Mozilla Common Voice (`CC0-1.0`, `medium`) | Normalized 24 kHz WAV Disk (at `--max_hours 100`) |
+| :--- | :--- | :--- | :--- |
+| **`hi` (Hindi, first)** | Gated HF Parquet (22-lang corpus = 1,704h total, 9–175h/lang → est. **~2–10 GB** for `hi`, ~1.8–5.5 GB if capped at 50–100h) | ~26.74h total / **15.71h** validated (**~0.5–1.0 GB**) | **~16.5 GB** (+ ~2–4 GB temp staging during conversion) |
+| **`mr` (Marathi)** | Est. **~1–6 GB** (`9–175h` corpus range) | ~27.72h total / **18.94h** validated (**~0.5–1.0 GB**) | **~16.5 GB** (or scaled to available valid hrs) |
+| **`ta` (Tamil)** | Est. **~2–10 GB** | ~425.42h total / **234.82h** validated (**8.58 GB** `.tar.gz`) | **~16.5 GB** at `--max_hours 100` |
+| **`te` (Telugu)** | Est. **~1–6 GB** | ~3.20h total / **0.94h** validated (**< 0.2 GB**) | **~16.5 GB** (or scaled to available valid hrs) |
+
+
