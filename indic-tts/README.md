@@ -59,3 +59,13 @@ huggingface-cli login   # required once after accepting the ai4bharat/indicvoice
 ```powershell
 .\backend\venv\Scripts\python.exe -m pytest indic-tts\tests -v
 ```
+
+
+## Phase 2: Config-Driven Text Frontend (`hi`, `mr`, `ta`, `te`)
+
+- Config: `indic-tts/configs/frontend.yaml` (NFC normalization, script detection, Indian number/date/time/currency/%/unit expansion, grapheme vocabulary generated deterministically from Unicode script blocks + punctuation, optional `espeak-ng` subprocess wrapper).
+- Adding a new language requires editing only `indic-tts/configs/frontend.yaml`.
+
+## Cloud GPU Workflow (Kaggle & Colab)
+
+See [`../docs/GPU_RUNBOOK.md`](../docs/GPU_RUNBOOK.md) for step-by-step instructions covering private dataset upload, secrets (`HF_TOKEN`, `GITHUB_TOKEN`), `--smoke` checks, `precision: auto` (`bf16` or `fp16 + GradScaler`), `--resume auto`, and the notebooks under `indic-tts/notebooks/`.

@@ -1,0 +1,14 @@
+{
+  "id": "<YOUR_KAGGLE_USERNAME>/indicvoice-02-train",
+  "title": "IndicVoice 02 Train",
+  "code_file": "../../02_train.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_tpu": "false",
+  "enable_internet": "true",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": []
+}

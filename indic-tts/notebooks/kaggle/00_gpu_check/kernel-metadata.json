@@ -1,0 +1,14 @@
+{
+  "id": "<YOUR_KAGGLE_USERNAME>/indicvoice-00-gpu-check",
+  "title": "IndicVoice 00 GPU Check",
+  "code_file": "../../00_gpu_check.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_tpu": "false",
+  "enable_internet": "true",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": []
+}
