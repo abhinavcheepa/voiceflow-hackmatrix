@@ -12,6 +12,7 @@ NOTEBOOKS_DIR = REPO_ROOT / "indic-tts" / "notebooks"
 
 EXPECTED_NOTEBOOKS = [
     ("00_gpu_check", "00_gpu_check.ipynb"),
+    ("01a_codec_bakeoff", "01a_codec_bakeoff.ipynb"),
     ("01_codec_encode", "01_codec_encode.ipynb"),
     ("02_train", "02_train.ipynb"),
     ("03_eval_bench", "03_eval_bench.ipynb"),
@@ -51,3 +52,4 @@ def test_notebook_structure_secrets_and_env_detection(slug: str, filename: str) 
     assert meta["enable_internet"] == "true"
     resolved_code = (meta_path.parent / meta["code_file"]).resolve()
     assert resolved_code == nb_path.resolve()
+

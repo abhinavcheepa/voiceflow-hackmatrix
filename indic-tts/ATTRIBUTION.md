@@ -31,3 +31,14 @@ This product / model includes audio or derived acoustic representations built us
 - **Licence:** [Creative Commons Zero 1.0 Universal (CC0 1.0 Public Domain Dedication)](https://creativecommons.org/publicdomain/zero/1.0/)
 - **Attribution / Acknowledgement Text (optional under CC0, included for completeness):**
   > Additional speaker-diversity samples derived from **Mozilla Common Voice** (https://commonvoice.mozilla.org/), dedicated to the public domain under **CC0 1.0**.
+
+
+---
+
+## 3. Kyutai Mimi Neural Audio Codec (`CC-BY-4.0`, if selected in Phase 3)
+
+- **Model:** Kyutai Mimi (`kyutai/mimi`)
+- **URL:** https://huggingface.co/kyutai/mimi
+- **Licence:** [Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/)
+- **Required Product Attribution Text (if Mimi is chosen):**
+  > Discrete acoustic tokenization powered by **Mimi** by **Kyutai** (https://huggingface.co/kyutai/mimi), licensed under **CC BY 4.0**.

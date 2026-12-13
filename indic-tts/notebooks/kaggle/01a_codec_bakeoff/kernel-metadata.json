@@ -1,0 +1,14 @@
+{
+  "id": "<YOUR_KAGGLE_USERNAME>/indicvoice-01a-codec-bakeoff",
+  "title": "IndicVoice 01a Codec Bakeoff",
+  "code_file": "../../01a_codec_bakeoff.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_tpu": "false",
+  "enable_internet": "true",
+  "dataset_sources": ["<YOUR_KAGGLE_USERNAME>/indicvoice-hi-processed"],
+  "competition_sources": [],
+  "kernel_sources": []
+}
