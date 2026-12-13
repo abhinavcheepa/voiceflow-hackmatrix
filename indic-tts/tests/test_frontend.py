@@ -57,8 +57,7 @@ def test_golden_normalization_and_roundtrip_tokenization(lang: str, case: dict) 
     # Zero ASCII/Indic digits should survive normalization after expansion.
     assert not any(ch.isdigit() for ch in actual), f"Unexpanded digit left in {case['id']}: {actual}"
 
-    if not case.get("skip_strict_exact", False):
-        assert actual == case["expected"], f"{case['id']} mismatch:\n got: {actual}\n exp: {case['expected']}"
+    assert actual == case["expected"], f"{case['id']} mismatch:\n got: {actual}\n exp: {case['expected']}"
 
     # Verify grapheme tokenizer encodes without <unk> and decodes cleanly back to normalized string.
     ids = tok.encode(case["input"], language=lang)

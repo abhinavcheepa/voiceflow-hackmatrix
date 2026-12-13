@@ -281,11 +281,15 @@ def expand_text_entities(text: str, lang_spec: LanguageFrontendSpec) -> str:
     def _sub_currency(m: re.Match) -> str:
         sym = m.group(1).strip().upper()
         val_str = m.group(2)
-        words = number_str_to_words(val_str, lang, dec_w)
+        is_one = val_str.replace(",", "") in {"1", "1.0", "1.00"}
+        if lang == "ta" and is_one and sym != "$":
+            # Tamil uses the adjectival numeral "ஒரு" before "ரூபாய்" rather than cardinal "ஒன்று".
+            words = "ஒரு"
+        else:
+            words = number_str_to_words(val_str, lang, dec_w)
         if sym == "$":
             cur = lang_spec.currency.get("USD", "$")
         else:
-            is_one = val_str.replace(",", "") in {"1", "1.0", "1.00"}
             cur = lang_spec.currency.get("INR_SINGULAR" if is_one else "INR", "INR")
         return f"{words} {cur}".strip()
 
