@@ -19,6 +19,7 @@ const PRESETS = [
 export default function ModelHub() {
   const { data: hub, reload, loading } = useApi("/api/models/hub", null, 0);
   const { data: latestBench, reload: reloadBench } = useApi("/api/models/benchmark/latest", null, 0);
+  const { data: indicLangs } = useApi("/api/voices/languages", null, 0);
   const [tab, setTab] = useState("llm");
   const [busy, setBusy] = useState(null);
   const [notice, setNotice] = useState(null);
@@ -440,6 +441,25 @@ export default function ModelHub() {
                 <p className="mt-3 text-xs leading-relaxed text-dim">
                   {m.description}
                 </p>
+
+                {m.id === "indicvoice" && indicLangs?.languages?.length > 0 && (
+                  <div className="mt-2.5 flex flex-wrap gap-1.5">
+                    {indicLangs.languages.map((lang) => (
+                      <span
+                        key={lang.code}
+                        className={`rounded-md border px-2 py-0.5 text-[10px] font-medium ${
+                          lang.status === "stable"
+                            ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                            : lang.status === "experimental"
+                            ? "border-saffron/30 bg-saffron/10 text-saffron"
+                            : "border-line bg-panel-2 text-dim"
+                        }`}
+                      >
+                        {lang.code}: {lang.status}
+                      </span>
+                    ))}
+                  </div>
+                )}
 
                 {m.keyEnv && (
                   <p className="mt-2 text-[11px] text-dim font-mono">

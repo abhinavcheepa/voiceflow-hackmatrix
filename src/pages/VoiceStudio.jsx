@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import OmniVoiceClones from "./OmniVoiceClones.jsx";
+import IndicVoicePanel from "./IndicVoicePanel.jsx";
 import { Mic, Square, Check, Play, Trash2, Loader2, Lock, ChevronDown, Download, Volume2, RefreshCw } from "lucide-react";
 import { Card, Waveform } from "../ui.jsx";
 import { API, getApiToken, getCsrfToken, useApi, post, put, requestResponse } from "../api.js";
@@ -651,12 +652,17 @@ function SavedClonedAudios() {
 
 export default function VoiceStudio() {
   const [params, setParams] = useSearchParams();
-  const tab = params.get("tab") === "omnivoice" ? "omnivoice" : "agent";
+  const rawTab = params.get("tab");
+  const tab = rawTab === "omnivoice" ? "omnivoice" : rawTab === "indicvoice" ? "indicvoice" : "agent";
   return (
     <div className="mx-auto max-w-5xl p-6 lg:p-8">
       <h1 className="text-2xl font-semibold tracking-tight">Voice Studio</h1>
       <nav aria-label="Voice Studio views" className="mt-4 inline-flex flex-wrap gap-1 rounded-xl border border-line bg-panel p-1">
-        {[["Agent voice", "agent"], ["OmniVoice cloning", "omnivoice"]].map(([label, value]) => (
+        {[
+          ["Agent voice", "agent"],
+          ["IndicVoice cloning", "indicvoice"],
+          ["OmniVoice cloning", "omnivoice"],
+        ].map(([label, value]) => (
           <button key={label} aria-pressed={tab === value}
             onClick={() => setParams(value === "agent" ? {} : { tab: value })}
             className={`rounded-lg px-3.5 py-2 text-sm ${tab === value ? "bg-violet text-white" : "text-dim hover:text-white"}`}>
@@ -664,9 +670,14 @@ export default function VoiceStudio() {
           </button>
         ))}
       </nav>
-      {tab === "omnivoice" ? <OmniVoiceRecorder /> : <AgentVoice />}
+      {tab === "omnivoice" ? <OmniVoiceRecorder /> : tab === "indicvoice" ? <IndicVoiceTab /> : <AgentVoice />}
     </div>
   );
+}
+
+function IndicVoiceTab() {
+  const recorder = useRecorder();
+  return <IndicVoicePanel recorder={recorder} />;
 }
 
 function OmniVoiceRecorder() {

@@ -13,3 +13,5 @@
 ### Risk
 - Consent recordings (`VoiceConsent.phrase_audio_path`), enrolled voice reference samples (`AudioAsset`), and cloned prompts sit on ephemeral container-local disk (`LOCAL_STORAGE_DIR`) rather than durable object storage (MinIO/S3).
 - Container rebuilds, multi-replica scaling, or unmounted `LOCAL_STORAGE_DIR` volumes result in dangling DB paths (`voices` / `voice_consents` records pointing to missing local files) and unrecoverable loss of consent evidence or accidental persistence across container snapshots if backups are taken carelessly.
+- IndicVoice voices enrolled and persisted through `voice-core` inherit the same `LOCAL_STORAGE_DIR` local-disk versus MinIO durability risk (`voice-core/app/storage/blob.py` remains untouched here).
+

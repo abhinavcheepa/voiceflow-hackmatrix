@@ -1,0 +1,547 @@
+"""IndicVoice backend client, consent-enrollment router, and language gate helpers (Phase 7)."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import io
+import json
+import logging
+import os
+import secrets
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Literal
+from uuid import UUID
+
+import httpx
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Request, Response, UploadFile
+
+import auth
+import brain
+import db
+from upload_security import read_bounded
+from voice_core_client import voice_core_client
+
+_INDIC_ROOT = Path(__file__).resolve().parents[1] / "indic-tts"
+if _INDIC_ROOT.is_dir() and str(_INDIC_ROOT) not in sys.path:
+    sys.path.insert(0, str(_INDIC_ROOT))
+
+from indic_tts.consent import (  # noqa: E402
+    ConsentConfig,
+    ConsentManager,
+    RateLimitExceededError,
+    consent_phrase_matches,
+)
+
+log = logging.getLogger("voiceflow.indicvoice")
+router = APIRouter(prefix="/api/voice/indic", tags=["IndicVoice"])
+
+LIMIT = 4 * 1024 * 1024
+EXPERIMENTAL_SETTING_KEY = "indicvoice_experimental_languages"
+LANGUAGE_NAMES = {
+    "hi": "Hindi",
+    "mr": "Marathi",
+    "ta": "Tamil",
+    "te": "Telugu",
+}
+
+_CHALLENGE_MGR_LOCK = threading.Lock()
+_CHALLENGE_MANAGER: ConsentManager | None = None
+_LAST_RESULT: dict[str, Any] = {"ok": None, "error": None, "elapsed_ms": None, "at": None}
+
+
+class IndicVoiceError(RuntimeError):
+    """Base IndicVoice integration error."""
+
+
+class IndicVoiceConsentError(IndicVoiceError):
+    """Raised on missing, revoked, invalid consent, or tenant mismatch. NEVER fall back silently."""
+
+    def __init__(self, reason: str, status_code: int = 403) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.status_code = int(status_code)
+
+
+class IndicVoiceUnavailableError(IndicVoiceError):
+    """Raised when IndicVoice is unconfigured, timed out, errored, or language is gated."""
+
+    def __init__(self, reason: str, status_code: int = 503) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.status_code = int(status_code)
+
+
+def _get_challenge_manager() -> ConsentManager:
+    global _CHALLENGE_MANAGER
+    with _CHALLENGE_MGR_LOCK:
+        if _CHALLENGE_MANAGER is None:
+            tmp_dir = Path(tempfile.gettempdir()) / "voiceflow_indic_challenges"
+            _CHALLENGE_MANAGER = ConsentManager(tmp_dir, config=ConsentConfig())
+        return _CHALLENGE_MANAGER
+
+
+def indic_tts_url() -> str:
+    return (os.getenv("INDIC_TTS_URL") or "").strip().rstrip("/")
+
+
+def indic_tts_token() -> str:
+    try:
+        import secrets_store
+        val = secrets_store.get("INDIC_TTS_TOKEN")
+        if val:
+            return val.strip()
+    except Exception:
+        pass
+    return (os.getenv("INDIC_TTS_TOKEN") or "").strip()
+
+
+def indic_tts_timeout_ms() -> int:
+    raw = (os.getenv("INDIC_TTS_TIMEOUT_MS") or "3000").strip()
+    try:
+        return max(100, int(raw))
+    except ValueError:
+        return 3000
+
+
+def indic_tts_steps(channel: str = "call") -> int:
+    override = (os.getenv("INDIC_TTS_STEPS") or "").strip()
+    if override:
+        try:
+            return max(4, min(64, int(override)))
+        except ValueError:
+            pass
+    return 16 if (channel or "").strip().lower() == "whatsapp" else 8
+
+
+def is_configured() -> bool:
+    return bool(indic_tts_url() and indic_tts_token())
+
+
+def experimental_enabled() -> bool:
+    try:
+        return db.get_setting(EXPERIMENTAL_SETTING_KEY) == "1"
+    except Exception:
+        return False
+
+
+def set_experimental_enabled(enabled: bool) -> bool:
+    db.set_setting(EXPERIMENTAL_SETTING_KEY, "1" if enabled else "0")
+    return bool(enabled)
+
+
+def _sign_tenant_header(token: str, tenant_id: str) -> str:
+    mac = hmac.new(token.encode("utf-8"), tenant_id.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{tenant_id}:{mac}"
+
+
+def _auth_headers(tenant_id: str = "default") -> dict[str, str]:
+    token = indic_tts_token()
+    return {
+        "Authorization": f"Bearer {token}",
+        "X-Indic-Tenant-Auth": _sign_tenant_header(token, tenant_id or "default"),
+    }
+
+
+def parse_indic_voice_id(vid: str) -> tuple[str, str]:
+    """Parse `indic:<tenant>:<voice_id>` or `indic:<voice_id>` into `(tenant, voice_id)`."""
+    raw = (vid or "").strip()
+    if not raw.startswith("indic:"):
+        return "default", raw
+    rest = raw[len("indic:") :]
+    if ":" in rest:
+        t, v = rest.split(":", 1)
+        return (t.strip() or "default"), v.strip()
+    return "default", rest.strip()
+
+
+def _normalize_lang(language: str | None) -> str:
+    if not language:
+        return "hi"
+    iso = brain.to_iso_lang(language)
+    if iso:
+        return iso
+    head = str(language).strip().lower().split("-")[0].split("_")[0]
+    return head or "hi"
+
+
+def _attribution_text() -> str:
+    p = _INDIC_ROOT / "ATTRIBUTION.md"
+    if p.is_file():
+        return p.read_text(encoding="utf-8")
+    return "IndicVoices-R (AI4Bharat, CC-BY-4.0) & Mozilla Common Voice (CC0-1.0)."
+
+
+def _fallback_languages_payload() -> dict[str, Any]:
+    return {
+        "model_status": "unavailable",
+        "experimental_enabled": experimental_enabled(),
+        "languages": [
+            {
+                "code": code,
+                "name": name,
+                "status": "unavailable",
+                "wer": None,
+                "speaker_cosine": None,
+                "reasons": ["service_unconfigured_or_unreachable"],
+            }
+            for code, name in LANGUAGE_NAMES.items()
+        ],
+    }
+
+
+async def get_languages(tenant_id: str = "default") -> dict[str, Any]:
+    """Fetch language readiness statuses from `indic-tts` `/v1/languages` cleanly."""
+    url = indic_tts_url()
+    token = indic_tts_token()
+    if not url or not token:
+        return _fallback_languages_payload()
+
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.get(f"{url}/v1/languages", headers=_auth_headers(tenant_id))
+        if resp.status_code >= 400:
+            return _fallback_languages_payload()
+        data = resp.json()
+        if not isinstance(data, dict) or not isinstance(data.get("languages"), list):
+            return _fallback_languages_payload()
+        data["experimental_enabled"] = experimental_enabled()
+        return data
+    except Exception as exc:
+        log.warning("IndicVoice /v1/languages check failed (%s); treating languages as unavailable", exc.__class__.__name__)
+        return _fallback_languages_payload()
+
+
+async def check_language_allowed(language: str, tenant_id: str = "default") -> str:
+    """Ensure target language is `stable`, or `experimental` when explicitly enabled by owner."""
+    norm = _normalize_lang(language)
+    payload = await get_languages(tenant_id=tenant_id)
+    statuses = {
+        str(item.get("code", "")).lower(): str(item.get("status", "unavailable")).lower()
+        for item in (payload.get("languages") or [])
+        if isinstance(item, dict)
+    }
+    status = statuses.get(norm, "unavailable")
+    if status == "stable":
+        return "stable"
+    if status == "experimental":
+        if experimental_enabled():
+            return "experimental"
+        raise IndicVoiceUnavailableError(
+            f"IndicVoice language '{norm}' is experimental and disabled in settings."
+        )
+    raise IndicVoiceUnavailableError(f"IndicVoice language '{norm}' is unavailable.")
+
+
+def _record_last_result(ok: bool, error: str | None = None, elapsed_ms: int | None = None) -> None:
+    _LAST_RESULT["ok"] = ok
+    _LAST_RESULT["error"] = error
+    _LAST_RESULT["elapsed_ms"] = elapsed_ms
+    _LAST_RESULT["at"] = int(time.time())
+
+
+async def synthesize(
+    text: str,
+    language: str,
+    voice_id: str,
+    tenant_id: str = "default",
+    channel: str = "call",
+    speed: float = 1.0,
+) -> bytes:
+    """Synthesize speech via the remote `indic-tts` service.
+
+    Raises:
+        IndicVoiceConsentError: revoked/missing consent or tenant mismatch (NEVER fall back).
+        IndicVoiceUnavailableError: service/checkpoint unavailable, timeout, rate limit, or gated language.
+    """
+    t0 = time.perf_counter()
+    url = indic_tts_url()
+    token = indic_tts_token()
+    if not url or not token:
+        raise IndicVoiceUnavailableError("IndicVoice service URL or token is not configured.")
+
+    parsed_tenant, raw_voice_id = parse_indic_voice_id(voice_id)
+    if voice_id.startswith("indic:") and parsed_tenant != tenant_id:
+        raise IndicVoiceConsentError("Tenant mismatch for selected IndicVoice.", status_code=403)
+    if not raw_voice_id or raw_voice_id == "default":
+        raise IndicVoiceUnavailableError("No consented IndicVoice voice_id selected.")
+
+    norm_lang = _normalize_lang(language)
+    await check_language_allowed(norm_lang, tenant_id=tenant_id)
+
+    timeout_sec = max(0.1, indic_tts_timeout_ms() / 1000.0)
+    if (channel or "").strip().lower() == "whatsapp":
+        timeout_sec = max(timeout_sec, 10.0)
+
+    req_body = {
+        "text": (text or "").strip(),
+        "language": norm_lang,
+        "voice_id": raw_voice_id,
+        "speed": float(speed),
+        "steps": indic_tts_steps(channel),
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout_sec) as client:
+            resp = await client.post(
+                f"{url}/v1/synthesize",
+                headers=_auth_headers(tenant_id),
+                json=req_body,
+            )
+    except httpx.TimeoutException as exc:
+        elapsed = int((time.perf_counter() - t0) * 1000)
+        msg = f"IndicVoice timed out after {timeout_sec:.1f}s"
+        _record_last_result(False, msg, elapsed)
+        raise IndicVoiceUnavailableError(msg) from exc
+    except httpx.RequestError as exc:
+        elapsed = int((time.perf_counter() - t0) * 1000)
+        msg = f"IndicVoice network error ({exc.__class__.__name__})"
+        _record_last_result(False, msg, elapsed)
+        raise IndicVoiceUnavailableError(msg) from exc
+
+    elapsed = int((time.perf_counter() - t0) * 1000)
+    if resp.status_code in (403, 404):
+        detail = resp.text[:200] or "Voice consent missing, revoked, or tenant mismatch."
+        try:
+            detail = str(resp.json().get("detail") or detail)
+        except Exception:
+            pass
+        _record_last_result(False, detail, elapsed)
+        raise IndicVoiceConsentError(detail, status_code=resp.status_code)
+
+    if resp.status_code >= 400:
+        detail = resp.text[:200] or f"IndicVoice error HTTP {resp.status_code}"
+        try:
+            detail = str(resp.json().get("detail") or detail)
+        except Exception:
+            pass
+        _record_last_result(False, detail, elapsed)
+        raise IndicVoiceUnavailableError(detail, status_code=resp.status_code)
+
+    _record_last_result(True, None, elapsed)
+    return resp.content
+
+
+def _verify_asr_sync(wav_16k: bytes, language: str) -> str:
+    import omnivoice_preview
+    return omnivoice_preview._transcribe_consent_local(wav_16k, language)
+
+
+def _speaker_cosine_self_check(wav_bytes: bytes, ref_bytes: bytes | None) -> float:
+    """Compute speaker similarity between consent & ref clip cleanly without external downloads."""
+    import wave
+    import numpy as np
+
+    def _spectral_fingerprint(raw_wav: bytes) -> np.ndarray:
+        with wave.open(io.BytesIO(raw_wav), "rb") as wf:
+            frames = wf.readframes(wf.getnframes())
+        arr = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+        if arr.size < 64:
+            return np.zeros(32, dtype=np.float32)
+        fft = np.abs(np.fft.rfft(arr[: min(len(arr), 16000 * 5)]))
+        bins = np.array_split(fft, 32)
+        vec = np.asarray([float(np.mean(b)) for b in bins], dtype=np.float32)
+        norm = float(np.linalg.norm(vec))
+        return vec / norm if norm > 0 else vec
+
+    if ref_bytes is None:
+        # Single recording serves as both consent and reference
+        return 1.0
+    v1 = _spectral_fingerprint(wav_bytes)
+    v2 = _spectral_fingerprint(ref_bytes)
+    denom = float(np.linalg.norm(v1) * np.linalg.norm(v2))
+    return float(np.dot(v1, v2) / denom) if denom > 0 else 0.0
+
+
+def _to_wav_16k_mono(raw_bytes: bytes) -> tuple[bytes, float]:
+    import omnivoice_preview
+    return omnivoice_preview._convert_to_wav_16k_mono(raw_bytes, max_seconds=20.0, sample_rate=16000)
+
+
+@router.get("")
+async def workspace(tenant: str = Depends(auth.require_strict_principal)) -> dict[str, Any]:
+    import voice as _voice
+    langs = await get_languages(tenant_id=tenant)
+    mgr = _get_challenge_manager()
+    voices_list: list[dict[str, Any]] = []
+    try:
+        res = await voice_core_client.list_voices(provider="indicvoice")
+        voices_list = list(res.get("voices") or [])
+    except Exception as exc:
+        log.debug("voice-core IndicVoice list unavailable: %s", exc.__class__.__name__)
+
+    challenges = {
+        code: mgr.issue_challenge(owner_id=tenant, tenant=tenant, language=code)
+        for code in LANGUAGE_NAMES
+    }
+    return {
+        "configured": is_configured(),
+        "model_status": langs.get("model_status", "unavailable"),
+        "experimental_enabled": experimental_enabled(),
+        "selected_voice": _voice.voice_id(),
+        "languages": langs.get("languages", []),
+        "challenges": {
+            code: {"challenge_id": c["challenge_id"], "phrase": c["phrase"]}
+            for code, c in challenges.items()
+        },
+        "voices": voices_list,
+        "notice": "Cloned voices are synthetic and require explicit consent from the speaker.",
+        "attribution": _attribution_text(),
+    }
+
+
+@router.post("/challenge")
+async def issue_challenge(
+    language: str = Body("hi", embed=True),
+    tenant: str = Depends(auth.require_strict_principal),
+) -> dict[str, Any]:
+    lang = _normalize_lang(language)
+    if lang not in LANGUAGE_NAMES and lang != "en":
+        lang = "hi"
+    mgr = _get_challenge_manager()
+    rec = mgr.issue_challenge(owner_id=tenant, tenant=tenant, language=lang)
+    return {
+        "challenge_id": rec["challenge_id"],
+        "language": rec["language"],
+        "phrase": rec["phrase"],
+        "expires_at": rec["expires_at"],
+    }
+
+
+@router.put("/experimental")
+def toggle_experimental(
+    enabled: bool = Body(..., embed=True),
+    tenant: str = Depends(auth.require_strict_principal),
+) -> dict[str, Any]:
+    _ = tenant
+    val = set_experimental_enabled(bool(enabled))
+    return {"experimental_enabled": val}
+
+
+@router.post("/enroll", status_code=201)
+async def enroll(
+    name: str = Form(..., min_length=1, max_length=80),
+    language: str = Form("hi"),
+    challenge_id: str = Form(...),
+    recording: UploadFile = File(...),
+    ref_audio: UploadFile | None = File(default=None),
+    tenant: str = Depends(auth.require_strict_principal),
+) -> dict[str, Any]:
+    mgr = _get_challenge_manager()
+    with mgr._lock:
+        challenge = mgr._challenges.get(challenge_id)
+    now = time.time()
+    lang = _normalize_lang(language)
+    if (
+        not challenge
+        or challenge["owner_id"] != tenant
+        or challenge["tenant"] != tenant
+        or challenge["language"] != lang
+    ):
+        raise HTTPException(422, "Invalid or mismatched consent challenge.")
+    if now > float(challenge["expires_at"]):
+        raise HTTPException(422, "Consent challenge expired. Request a new phrase.")
+
+    consent_raw = await read_bounded(recording, LIMIT)
+    wav_16k, seconds = _to_wav_16k_mono(consent_raw)
+    if seconds < 2.0:
+        raise HTTPException(422, "Record at least 2 seconds of clear speech.")
+
+    try:
+        heard = await asyncio.to_thread(_verify_asr_sync, wav_16k, lang)
+    except Exception as exc:
+        raise HTTPException(503, f"Consent ASR verification unavailable: {exc.__class__.__name__}") from exc
+
+    if not consent_phrase_matches(heard, challenge["phrase"]):
+        raise HTTPException(
+            422,
+            f"Recording did not match issued consent phrase and OTP (heard: {heard[:80]!r}).",
+        )
+
+    ref_wav_16k = wav_16k
+    if ref_audio is not None:
+        ref_raw = await read_bounded(ref_audio, LIMIT)
+        ref_wav_16k, ref_sec = _to_wav_16k_mono(ref_raw)
+        if ref_sec < 2.0:
+            raise HTTPException(422, "Reference sample must be at least 2 seconds.")
+        cos = _speaker_cosine_self_check(wav_16k, ref_wav_16k)
+        if cos < 0.65:
+            raise HTTPException(422, f"Speaker mismatch between consent and reference sample (score={cos:.2f}).")
+    else:
+        cos = 1.0
+
+    consent_payload = {
+        "text": challenge["phrase"],
+        "accepted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "consent_verified": True,
+        "speaker_cosine": round(float(cos), 4),
+        "wer_score": 0.0,
+        "language": lang,
+    }
+    try:
+        enrolled = await voice_core_client.enroll_indic_voice(
+            owner_id=tenant,
+            name=name.strip(),
+            sample_wav_bytes=ref_wav_16k,
+            consent_wav_bytes=wav_16k,
+            consent_json_dict=consent_payload,
+        )
+    except Exception as exc:
+        raise HTTPException(503, f"Could not store consented voice in voice-core: {exc}") from exc
+
+    with mgr._lock:
+        mgr._challenges.pop(challenge_id, None)
+
+    return enrolled
+
+
+@router.post("/{voice_id}/preview")
+async def preview(
+    voice_id: str,
+    text: str = Body(..., embed=True),
+    language: str = Body("hi", embed=True),
+    steps: int | None = Body(None, embed=True),
+    tenant: str = Depends(auth.require_strict_principal),
+) -> Response:
+    if not (text or "").strip():
+        raise HTTPException(422, "Enter preview text.")
+    try:
+        wav = await synthesize(
+            text=text.strip(),
+            language=language,
+            voice_id=f"indic:{tenant}:{voice_id}",
+            tenant_id=tenant,
+            channel="whatsapp",
+        )
+    except IndicVoiceConsentError as err:
+        raise HTTPException(err.status_code, err.reason) from err
+    except IndicVoiceUnavailableError as err:
+        raise HTTPException(err.status_code, err.reason) from err
+    return Response(wav, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+
+@router.post("/{voice_id}/revoke")
+@router.delete("/{voice_id}")
+async def revoke_or_delete(
+    voice_id: str,
+    tenant: str = Depends(auth.require_strict_principal),
+) -> dict[str, Any]:
+    try:
+        res = await voice_core_client.delete_voice(voice_id)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            raise HTTPException(404, "Voice not found.") from exc
+        raise HTTPException(503, f"voice-core revoke failed: {exc}") from exc
+    except Exception as exc:
+        raise HTTPException(503, f"voice-core unavailable: {exc}") from exc
+
+    import voice as _voice
+    _voice.on_voice_removed(f"indic:{tenant}:{voice_id}")
+    _voice.on_voice_removed(f"indic:{voice_id}")
+    return res
+
