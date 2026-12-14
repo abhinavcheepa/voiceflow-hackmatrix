@@ -12,7 +12,7 @@ from app.storage.models import Voice, VoiceConsent, DeletionRecord, ProviderCall
 from app.storage.blob import save_audio_file, delete_audio_file
 from app.config import settings
 from app.core.audio import convert_to_wav_16k_mono
-from app.core.auth import get_current_tenant_id
+from app.core.auth import get_current_tenant_id, is_trusted_backend_service
 
 router = APIRouter(tags=["Voices"])
 
@@ -52,9 +52,30 @@ async def create_voice(
             detail="consent_json must be valid JSON with 'text' field."
         )
 
-    # Production feature flag gate (IndicVoice requires explicit verified consent evidence)
+    if not isinstance(consent_data, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="consent_json must be a JSON object."
+        )
+
+    caller_supplied_consent_verified = "consent_verified" in consent_data
+    caller_supplied_wer_score = "wer_score" in consent_data
+    trusted_service = is_trusted_backend_service(request)
+
+    if (caller_supplied_consent_verified or caller_supplied_wer_score) and not trusted_service:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="consent_verified and wer_score may only be supplied by the trusted VoiceFlow backend service.",
+        )
+
+    # Production feature flag gate (IndicVoice requires explicit trusted service verified consent)
     if clean_provider == "indicvoice":
-        if not settings.is_test and not consent_data.get("consent_verified"):
+        if not trusted_service:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="IndicVoice enrollment is restricted to the trusted VoiceFlow backend service.",
+            )
+        if not consent_data.get("consent_verified"):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="IndicVoice enrollment requires verified spoken consent and speaker match.",
@@ -116,7 +137,15 @@ async def create_voice(
             consent_id=consent_id
         )
         wer_raw = consent_data.get("wer_score")
-        wer_score = float(wer_raw) if isinstance(wer_raw, (int, float)) else 0.05
+        if caller_supplied_wer_score:
+            if not isinstance(wer_raw, (int, float)) or isinstance(wer_raw, bool) or not (0.0 <= float(wer_raw) <= 1.0):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="wer_score must be a float between 0.0 and 1.0.",
+                )
+            wer_score = float(wer_raw)
+        else:
+            wer_score = 0.05
         consent = VoiceConsent(
             id=consent_id,
             voice_id=voice_id,

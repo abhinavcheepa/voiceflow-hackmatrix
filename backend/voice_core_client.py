@@ -84,8 +84,12 @@ class VoiceCoreClient:
             "provider": "indicvoice",
             "consent_json": _json.dumps(consent_json_dict),
         }
+        headers = dict(self.headers)
+        svc_tok = os.getenv("VOICEFLOW_SERVICE_TOKEN", "").strip()
+        if svc_tok:
+            headers["X-VoiceFlow-Service-Token"] = svc_tok
         async with httpx.AsyncClient(timeout=20.0) as client:
-            resp = await client.post(url, headers=self.headers, data=data, files=files)
+            resp = await client.post(url, headers=headers, data=data, files=files)
             resp.raise_for_status()
             return resp.json()
 
