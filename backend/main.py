@@ -409,7 +409,7 @@ def get_system_info(request: Request) -> dict:
 
 
 @app.get("/health/ready")
-def health_ready() -> dict:
+async def health_ready() -> dict:
     """Readiness check verifying core subsystems are initialized and responsive."""
     return {
         "ready": True,
@@ -421,7 +421,7 @@ def health_ready() -> dict:
 
 
 @app.get("/health")
-def health() -> dict:
+async def health() -> dict:
     """Which integrations are live. The dashboard uses this to warn on setup gaps."""
     import recording
     self_chk = getattr(app.state, "self_check", None)
