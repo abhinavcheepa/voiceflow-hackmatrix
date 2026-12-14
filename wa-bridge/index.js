@@ -136,7 +136,7 @@ const client = new Client({
   puppeteer: {
     headless: "new",
     executablePath: chromePath, // undefined = fall back to Puppeteer's own copy
-    protocolTimeout: 60_000,
+    protocolTimeout: Number(process.env.PUPPETEER_PROTOCOL_TIMEOUT_MS) || 180_000,
     args: [
       "--no-sandbox",
       "--disable-setuid-sandbox",
@@ -156,7 +156,7 @@ async function saveHistory(thread) {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Bridge-Token": TOKEN },
       body: JSON.stringify({ threads: [thread] }),
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(45_000),
     });
     if (!r.ok) throw new Error(`History delivery returned HTTP ${r.status}`);
     return await r.json();
@@ -172,7 +172,24 @@ const history = createHistorySync({
 });
 let linkedAt = 0;
 let currentQr = null;
-setInterval(() => history.run(), 15_000).unref();
+let syncFailures = 0;
+let nextAutoSyncAt = 0;
+setInterval(() => {
+  if (Date.now() < nextAutoSyncAt) return;
+  const p = history.run();
+  if (p && typeof p.then === "function") {
+    p.then(() => {
+      if (history.state.status === "error") {
+        syncFailures = Math.min(syncFailures + 1, 5);
+        const delayMs = Math.min(300_000, 15_000 * (2 ** syncFailures));
+        nextAutoSyncAt = Date.now() + delayMs;
+      } else if (history.state.status === "synced") {
+        syncFailures = 0;
+        nextAutoSyncAt = 0;
+      }
+    }).catch(() => {});
+  }
+}, 15_000).unref();
 
 // Watchdog: recover if bridge remains unready after deadline
 const watchdog = runReadinessWatchdog({

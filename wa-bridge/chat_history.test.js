@@ -118,3 +118,24 @@ test("a failed older-page read still delivers the cached message and remains ret
   await sync.run();
   assert.equal(sync.state.status, "synced");
 });
+
+test("protocolTimeout on fetchMessages does not fall back to unbounded fetchMessages({})", async () => {
+  const calls = [];
+  const chat = {
+    id: { _serialized: "5550009@c.us" },
+    timestamp: 99,
+    fetchMessages: async (opts) => {
+      calls.push(opts);
+      throw new Error("Runtime.callFunctionOn timed out.");
+    },
+  };
+  const sync = createHistorySync({
+    list: async () => [chat],
+    addressOf: async () => ({ from: "5550009" }),
+    save: async () => ({ messages: 0 }),
+    log: () => {},
+  });
+  await sync.setConnected(true);
+  assert.equal(calls.length, 1);
+  assert.equal(sync.state.status, "error");
+});
