@@ -77,6 +77,7 @@ import vapi  # noqa: E402
 import voice  # noqa: E402
 import studio  # noqa: E402
 import omnivoice_preview  # noqa: E402
+import indicvoice_client  # noqa: E402
 import webcall
 import webcall_gate  # noqa: E402
 import upload_security  # noqa: E402
@@ -92,6 +93,7 @@ import worker  # noqa: E402
 
 app = FastAPI(title="VoiceFlow AI", version="0.1.0")
 app.include_router(studio.router)
+app.include_router(indicvoice_client.router)
 if not auth.IS_PROD:
     app.include_router(omnivoice_preview.router)
 
@@ -730,6 +732,11 @@ async def test_model_provider(model_id: str, request: Request) -> dict:
             elif model_id == studio.TTS:
                 models = await studio.models()
                 audio = b"ok" if models is not None else b""
+            elif model_id == "indicvoice":
+                langs_info = await indicvoice_client.get_languages()
+                if langs_info.get("model_status") != "ready":
+                    raise RuntimeError("IndicVoice service/checkpoint unavailable")
+                audio = b"ok"
             else:
                 raise RuntimeError(f"Unsupported TTS test target: {model_id}")
             if not audio:
@@ -1607,6 +1614,12 @@ def booking_delete(booking_id: int, tenant_id: str = Depends(auth.require_princi
     return {"ok": True}
 
 
+@app.get("/api/voices/languages")
+async def voices_languages(tenant: str = Depends(auth.require_principal)) -> dict:
+    """List IndicVoice supported languages with real evaluation status badges."""
+    return await indicvoice_client.get_languages(tenant_id=tenant)
+
+
 @app.post("/api/voice/preview")
 async def voice_preview(
     text: str = Body(...),
@@ -1624,6 +1637,8 @@ async def voice_preview(
             raise HTTPException(400, f"TTS provider {chosen_provider!r} is not configured")
     try:
         audio = await voice.synthesize(text, language, as_voice=voice_id, provider=chosen_provider)
+    except indicvoice_client.IndicVoiceConsentError as err:
+        raise HTTPException(err.status_code, err.reason) from err
     except RuntimeError as e:
         raise HTTPException(503, str(e))
     return Response(content=audio, media_type=voice.OUTPUT_MIME)

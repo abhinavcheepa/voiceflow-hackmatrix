@@ -134,4 +134,32 @@ Every language is evaluated on a **strict speaker-disjoint held-out test split**
 | **`ta` (Tamil)** | Est. **~2–10 GB** | ~425.42h total / **234.82h** validated (**8.58 GB** `.tar.gz`) | **~16.5 GB** at `--max_hours 100` |
 | **`te` (Telugu)** | Est. **~1–6 GB** | ~3.20h total / **0.94h** validated (**< 0.2 GB**) | **~16.5 GB** (or scaled to available valid hrs) |
 
+---
+
+## 11. Final Integration Architecture (Phase 7)
+
+```
+Voice Studio / ModelHub (src/)
+   │  GET /api/voices/languages  (auth required)
+   │  POST /api/voice/indic/challenge, /enroll, /{id}/preview, DELETE /{id}
+   ▼
+VoiceFlow Backend (backend/main.py, voice.py, provider_router.py, indicvoice_client.py)
+   ├─ Calls & WhatsApp route through voice.synthesize(..., channel="call"|"whatsapp")
+   ├─ Consent failure (revoked/missing/tenant mismatch) ──▶ Fail closed (NEVER fall back)
+   ├─ Timeout / 503 / unavailable / ungated experimental ──▶ Log reason & fall back to base TTS
+   │
+   ├──▶ voice-core (Postgres: voices, voice_consents, deletion_records, audio_assets, provider_calls)
+   │       Sole persistent source of truth for consented voices & revocation
+   │
+   └──▶ indic-tts Service (indic-tts/service/app.py, internal network :8300, compose.indic.yml gpu profile)
+           ├─ Bearer INDIC_TTS_TOKEN (required on startup, constant-time compare)
+           ├─ HMAC-signed backend tenant assertion (ignores raw X-Tenant-Id client headers)
+           ├─ Strict JSON schema (extra="forbid", rejects raw reference audio) + 1000-char limit
+           ├─ Per-voice/per-tenant 429 rate limits + GPU semaphore queue/synth 503 timeouts
+           └─ Verifies consent & loads ref audio via voice-core, emits RIFF-tagged PCM16 WAV + telemetry
+```
+
+- **Checkpoint-Absent Behaviour:** When no trained checkpoint exists on disk, `/healthz` reports `model_status: "unavailable"` and `/v1/languages` returns `"unavailable"` for all languages; `/v1/synthesize` returns `503` and VoiceFlow cleanly falls back to the configured base provider. Languages are marked `"stable"` only when an evaluation-produced `language_status.json` verifies objective gates in `configs/eval_gates.yaml`.
+
+
 

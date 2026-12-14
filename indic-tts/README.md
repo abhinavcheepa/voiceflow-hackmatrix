@@ -145,3 +145,41 @@ python indic-tts/scripts/evaluate.py `
   --out-dir indic-tts/data/eval `
   --languages hi,mr,ta,te
 ```
+
+## Phase 7: VoiceFlow Microservice & Integration
+
+IndicVoice runs as an internal FastAPI microservice (`indic-tts/service/app.py`) consumed by VoiceFlow's `backend/indicvoice_client.py` and `backend/voice.py` (`VOICE_PROVIDER=indicvoice`, OFF by default). Voices and consent are stored exclusively in `voice-core` Postgres (`voices`, `voice_consents`, `deletion_records`, `audio_assets`, `provider_calls`).
+
+### Run Locally Without a Checkpoint / Mock Model (Dev & Tests)
+
+- **Start the service without a checkpoint** (reports `model_status: "unavailable"` on `/healthz` and marks every language `"unavailable"` on `GET /v1/languages`):
+  ```powershell
+  $env:INDIC_TTS_TOKEN = "local_dev_service_token"
+  .\backend\venv\Scripts\python.exe -m uvicorn service.app:get_app --factory --app-dir indic-tts --host 127.0.0.1 --port 8300
+  ```
+- **Run the offline mock-synthesizer integration suite (no GPU, no network):**
+  ```powershell
+  .\backend\venv\Scripts\python.exe -m pytest indic-tts\tests\test_phase7_service.py -v
+  ```
+
+### Run on GPU via Docker Compose (`gpu` Profile, Internal Network Only)
+
+1. Set a strong token in the environment (compose fails closed without it):
+   ```powershell
+   $env:INDIC_TTS_TOKEN = python -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
+2. Validate compose config (exits non-zero when unset, `0` when set):
+   ```powershell
+   docker compose -f indic-tts/compose.indic.yml config -q
+   ```
+3. Launch on GPU host (binds internally on `indic_internal`, no public host ports):
+   ```powershell
+   docker compose -f indic-tts/compose.indic.yml --profile gpu up -d --build
+   ```
+4. Wire main VoiceFlow backend (`backend/.env`, optional, OFF by default):
+   - `INDIC_TTS_URL=http://indic-tts:8300`
+   - `INDIC_TTS_TOKEN=<same secret>`
+   - `INDIC_TTS_TIMEOUT_MS=3000` (default for live calls)
+   - `INDIC_TTS_STEPS=8` (override; defaults to `8` for calls, `16` for WhatsApp voice notes)
+   - Set `VOICE_PROVIDER=indicvoice` (or select on ModelHub) to enable. Languages without a `stable` evaluation badge remain gated (owners may opt in to `experimental` languages in Voice Studio).
+
