@@ -20,6 +20,7 @@ if str(INDIC_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(INDIC_ROOT / "scripts"))
 
 import codec_bakeoff  # noqa: E402
+import encode_audio  # noqa: E402
 from indic_tts.audio.codec import (  # noqa: E402
     AudioCodec,
     DACCodecAdapter,
@@ -29,6 +30,7 @@ from indic_tts.audio.codec import (  # noqa: E402
     pack_snac_levels,
     unpack_snac_levels,
 )
+from indic_tts.audio.token_io import load_token_array  # noqa: E402
 
 
 class FakeCodec(AudioCodec):
@@ -231,3 +233,132 @@ def test_bakeoff_pipeline_generates_metrics_and_listening_pack(tmp_path: Path) -
     for sr in sheet_rows:
         assert (out_dir / "listening_pack" / sr["orig_wav"]).exists()
         assert (out_dir / "listening_pack" / sr["recon_wav"]).exists()
+
+
+def _make_processed_fixture(root: Path, counts: dict[str, int]) -> Path:
+    wav_dir = root / "wavs" / "hi"
+    wav_dir.mkdir(parents=True, exist_ok=True)
+    t = np.arange(int(3.2 * 24000), dtype=np.float32) / 24000.0
+    idx = 0
+    for split, count in counts.items():
+        rows = []
+        for i in range(count):
+            wav_p = wav_dir / f"{split}_{i}.wav"
+            sf.write(str(wav_p), 0.25 * np.sin(2.0 * np.pi * (200 + idx * 10) * t), 24000, subtype="PCM_16")
+            rows.append(
+                {
+                    "path": f"wavs/hi/{split}_{i}.wav",
+                    "text": "आज मौसम बहुत अच्छा है।",
+                    "language": "hi",
+                    "speaker_id": f"spk_{idx % 4}",
+                    "duration": 3.2,
+                    "source": "indicvoices_r",
+                    "licence": "CC-BY-4.0",
+                    "quality_tier": "high",
+                }
+            )
+            idx += 1
+        (root / f"{split}.jsonl").write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+            encoding="utf-8",
+        )
+    return root
+
+
+def test_encode_dataset_resumable_shards_int16_and_verify(tmp_path: Path) -> None:
+    data_dir = _make_processed_fixture(tmp_path / "processed", {"train": 7, "val": 2, "test": 2})
+    out_dir = tmp_path / "tokens"
+    fake_mimi = FakeCodec(name="mimi", num_codebooks=8, frame_rate_hz=12.5)
+
+    # First run: train splits into 3 shards (3+3+1), val=1, test=1 -> 5 shards total.
+    res1 = encode_audio.encode_dataset(
+        data_dir=data_dir,
+        out_dir=out_dir,
+        codec=fake_mimi,
+        shard_size=3,
+        resume="auto",
+        verify_shards=50,
+    )
+    assert res1["shards_encoded"] == 5
+    assert res1["shards_skipped"] == 0
+    assert res1["shards_verified"] == 5
+    assert res1["verify_passed"] is True
+    assert (out_dir / "decode_verification.json").exists()
+    assert (out_dir / "codec_meta.json").exists()
+
+    for split_name, expected_n in (("train", 7), ("val", 2), ("test", 2)):
+        lines = [
+            json.loads(ln)
+            for ln in (out_dir / f"{split_name}_tokens.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        assert len(lines) == expected_n
+        for row in lines:
+            assert "tokens_path" in row and "#" in row["tokens_path"]
+            assert row["n_frames"] == 40  # 3.2s * 12.5 Hz
+            assert row["codec"] == "mimi"
+            assert row["num_codebooks"] == 8
+            arr = load_token_array(row["tokens_path"], base_dir=out_dir)
+            assert arr.dtype == np.int16
+            assert arr.shape == (8, row["n_frames"])
+
+    # Simulate interruption by deleting last train shard + marker, then resume.
+    (out_dir / "shards" / "train" / "shard_00002.npz").unlink()
+    (out_dir / "shards" / "train" / "shard_00002.done.json").unlink()
+    res2 = encode_audio.encode_dataset(
+        data_dir=data_dir,
+        out_dir=out_dir,
+        codec=fake_mimi,
+        shard_size=3,
+        resume="auto",
+        verify_shards=50,
+    )
+    assert res2["shards_skipped"] == 4
+    assert res2["shards_encoded"] == 1
+
+    # Third run skips everything cleanly.
+    res3 = encode_audio.encode_dataset(
+        data_dir=data_dir,
+        out_dir=out_dir,
+        codec=fake_mimi,
+        shard_size=3,
+        resume="auto",
+        verify_shards=50,
+    )
+    assert res3["shards_skipped"] == 5
+    assert res3["shards_encoded"] == 0
+
+
+def test_encode_audio_cli_smoke_with_locked_mimi_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data_dir = _make_processed_fixture(tmp_path / "processed", {"train": 14, "val": 3, "test": 3})
+    out_dir = tmp_path / "tokens_cli"
+
+    monkeypatch.setattr(
+        encode_audio,
+        "build_codec",
+        lambda name, num_codebooks=None, device="cpu": FakeCodec(
+            name=name,
+            num_codebooks=int(num_codebooks or 8),
+            frame_rate_hz=12.5,
+        ),
+    )
+
+    rc = encode_audio.main(
+        [
+            "--config",
+            str(INDIC_ROOT / "configs" / "codec_mimi_k8.yaml"),
+            "--data-dir",
+            str(data_dir),
+            "--out-dir",
+            str(out_dir),
+            "--smoke",
+            "--device",
+            "cpu",
+        ]
+    )
+    assert rc == 0
+    # smoke_max_utterances=20 captures all 14 train + 3 val + 3 test
+    assert (out_dir / "train_tokens.jsonl").exists()
+    assert (out_dir / "decode_verification.json").exists()
+
+

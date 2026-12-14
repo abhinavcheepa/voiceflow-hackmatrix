@@ -69,3 +69,18 @@ huggingface-cli login   # required once after accepting the ai4bharat/indicvoice
 ## Cloud GPU Workflow (Kaggle & Colab)
 
 See [`../docs/GPU_RUNBOOK.md`](../docs/GPU_RUNBOOK.md) for step-by-step instructions covering private dataset upload, secrets (`HF_TOKEN`, `GITHUB_TOKEN`), `--smoke` checks, `precision: auto` (`bf16` or `fp16 + GradScaler`), `--resume auto`, and the notebooks under `indic-tts/notebooks/`.
+
+## Phase 3b: Full Dataset Tokenization (`mimi_k8`, Resumable Shards)
+
+Locked configuration: `indic-tts/configs/codec_mimi_k8.yaml` (`kyutai/mimi`, 12.5 Hz, `K = 8`, `codebook_size = 2048`, `CC-BY-4.0`).
+
+- **Kaggle/Colab:** Run `indic-tts/notebooks/01_codec_encode.ipynb` (`SMOKE_TEST = True` first, then `False`).
+- **CLI:**
+  ```powershell
+  python indic-tts/scripts/encode_audio.py `
+    --config indic-tts/configs/codec_mimi_k8.yaml `
+    --data-dir indic-tts/data/processed/hi `
+    --out-dir indic-tts/data/tokens/hi `
+    --shard-size 500 `
+    --resume auto
+  ```

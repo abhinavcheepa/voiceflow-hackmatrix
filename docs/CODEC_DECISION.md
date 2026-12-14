@@ -54,9 +54,12 @@ Run `indic-tts/notebooks/01a_codec_bakeoff.ipynb` (`SMOKE_TEST = False`, 200 Hin
 
 ---
 
-## 5. Provisional Recommendation (Pending Owner Bake-Off Sign-Off)
+## 5. Locked Choice (`2026-12-14`): `mimi_k8`
 
-1. **Primary Recommendation: `mimi_k8` (`kyutai/mimi`, 12.5 Hz, `K = 8`, `CC-BY-4.0`)**
+> **Status: LOCKED FOR PHASE 3b** (`indic-tts/configs/codec_mimi_k8.yaml`). Once real Hindi corpus runs are completed on Kaggle, record the empirical table above before Phase 4 full training.
+
+1. **Selected Codec & Codebook Count: `mimi_k8` (`kyutai/mimi`, 12.5 Hz, `K = 8`, `CC-BY-4.0`)**
    - **Why:** Best balance of ultra-short transformer sequence (`T = 125` frames for 10 s — **`6×` shorter than DAC**), cleanest uniform `[8, T]` layout (zero multi-rate interleaving bugs), streaming-ready architecture, and native semantic-first codebook (`c0` distilled toward speech semantics, ideal for non-autoregressive masked prediction & `<= 3 s` interactive TTS). Requires displaying Kyutai's `CC-BY-4.0` notice in product acknowledgements (`indic-tts/ATTRIBUTION.md`).
 2. **Runner-Up (Zero-Attribution MIT Fallback): `snac_k7` (`hubertsiuzdak/snac_24khz`, `grouped_12hz`, 11.72 Hz, `K = 7`, `MIT`)**
    - **Why:** Equally short coarse sequence (`T = 117` @ 10 s), only **82 tokens/sec**, and `MIT` licence (no attribution requirement). Slightly more subtle multi-rate coupling across the 4 sub-frames (`c2[0..3]`) within one coarse frame, which makes parallel independent masking slightly harder than Mimi's uniform grid — if your human listening MOS & speaker similarity on `snac_k7` beat or tie `mimi_k8`, choose `snac_k7` for pure `MIT` simplicity; otherwise lock **`mimi_k8`** (or **`dac_k8`** only if both low-rate codecs fail Hindi consonant clarity / listening MOS).
+
