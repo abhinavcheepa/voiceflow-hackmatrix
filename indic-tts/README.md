@@ -84,3 +84,19 @@ Locked configuration: `indic-tts/configs/codec_mimi_k8.yaml` (`kyutai/mimi`, 12.
     --shard-size 500 `
     --resume auto
   ```
+
+## Phase 4: Model Training (~100M Params, Masked Discrete-Diffusion)
+
+Architecture & hyperparams: `indic-tts/configs/small.yaml` (`d_model=768`, `12` layers, `12` heads, SwiGLU + RoPE + RMSNorm, Mimi `K=8` @ 12.5 Hz).
+
+- **Kaggle/Colab:** Run `indic-tts/notebooks/02_train.ipynb` (`SMOKE_TEST = True` first to verify 50 steps in <10 min, then `False`).
+- **Full Training CLI (with `precision: auto`, EMA, 15m/val checkpoints keeping last 3 + best):**
+  ```powershell
+  python indic-tts/scripts/train.py `
+    --config indic-tts/configs/small.yaml `
+    --runtime-config indic-tts/configs/gpu_16gb.yaml `
+    --tokens-dir indic-tts/data/tokens/hi `
+    --run-dir indic-tts/checkpoints/indicvoice_small_hi `
+    --resume auto
+  ```
+- **50-Step Smoke Run CLI:** Add `--smoke` to the command above.
