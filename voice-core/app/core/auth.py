@@ -75,3 +75,17 @@ def get_current_tenant_id(request: Request) -> str:
             detail={"code": "UNAUTHORIZED", "message": "Tenant identity not established"},
         )
     return tenant_id
+
+
+def is_trusted_backend_service(request: Request) -> bool:
+    """Verify the trusted VoiceFlow backend service identity in constant time.
+
+    Used strictly for privileged assertions such as `consent_verified` and `wer_score`.
+    """
+    expected = (settings.VOICEFLOW_SERVICE_TOKEN or "").strip()
+    if not expected:
+        return False
+    presented = (request.headers.get("x-voiceflow-service-token") or "").strip()
+    if not presented:
+        return False
+    return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))

@@ -10,13 +10,16 @@ import json
 import logging
 import os
 import secrets
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import time
+import wave
 from pathlib import Path
 from typing import Any, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Request, Response, UploadFile
@@ -41,7 +44,14 @@ from indic_tts.consent import (  # noqa: E402
 log = logging.getLogger("voiceflow.indicvoice")
 router = APIRouter(prefix="/api/voice/indic", tags=["IndicVoice"])
 
-LIMIT = 4 * 1024 * 1024
+LIMIT = 4 * 1024 * 1024  # 4 MiB max per uploaded clip
+MIN_AUDIO_SECONDS = 2.0
+MAX_AUDIO_SECONDS = 30.0
+ALLOWED_AUDIO_EXTENSIONS = frozenset({".wav", ".webm", ".ogg", ".oga", ".mp3", ".m4a", ".flac"})
+_CHALLENGE_RATE_MAX = int(os.getenv("INDIC_CHALLENGE_MAX", "10"))
+_CHALLENGE_RATE_WINDOW = int(os.getenv("INDIC_CHALLENGE_WINDOW", "60"))
+_ENROLL_RATE_MAX = int(os.getenv("INDIC_ENROLL_MAX", "10"))
+_ENROLL_RATE_WINDOW = int(os.getenv("INDIC_ENROLL_WINDOW", "3600"))
 EXPERIMENTAL_SETTING_KEY = "indicvoice_experimental_languages"
 LANGUAGE_NAMES = {
     "hi": "Hindi",
@@ -52,7 +62,31 @@ LANGUAGE_NAMES = {
 
 _CHALLENGE_MGR_LOCK = threading.Lock()
 _CHALLENGE_MANAGER: ConsentManager | None = None
+_RATE_LOCK = threading.Lock()
+_CHALLENGE_RATE: dict[str, list[float]] = {}
+_ENROLL_RATE: dict[str, list[float]] = {}
 _LAST_RESULT: dict[str, Any] = {"ok": None, "error": None, "elapsed_ms": None, "at": None}
+
+
+def _check_user_rate_limit(
+    bucket: dict[str, list[float]],
+    key: str,
+    max_attempts: int,
+    window_seconds: int,
+    label: str,
+) -> None:
+    now = time.time()
+    cutoff = now - float(window_seconds)
+    with _RATE_LOCK:
+        recent = [t for t in bucket.get(key, []) if t >= cutoff]
+        if len(recent) >= max_attempts:
+            raise HTTPException(
+                429,
+                f"Rate limit exceeded for {label} ({max_attempts} per {window_seconds}s).",
+                headers={"Retry-After": str(window_seconds)},
+            )
+        recent.append(now)
+        bucket[key] = recent
 
 
 class IndicVoiceError(RuntimeError):
@@ -358,9 +392,109 @@ def _speaker_cosine_self_check(wav_bytes: bytes, ref_bytes: bytes | None) -> flo
     return float(np.dot(v1, v2) / denom) if denom > 0 else 0.0
 
 
-def _to_wav_16k_mono(raw_bytes: bytes) -> tuple[bytes, float]:
-    import omnivoice_preview
-    return omnivoice_preview._convert_to_wav_16k_mono(raw_bytes, max_seconds=20.0, sample_rate=16000)
+def _validate_upload_extension(filename: str | None) -> str:
+    """Validate optional client extension against allowlist; never trust client paths."""
+    raw_name = (filename or "").strip()
+    if not raw_name:
+        return ".bin"
+    # Extract suffix from basename only; client path components are discarded.
+    ext = Path(raw_name).suffix.lower()
+    if ext and ext not in ALLOWED_AUDIO_EXTENSIONS:
+        raise HTTPException(
+            422,
+            f"Unsupported audio format '{ext}'. Allowed: {', '.join(sorted(ALLOWED_AUDIO_EXTENSIONS))}.",
+        )
+    return ext or ".bin"
+
+
+def _to_wav_16k_mono(
+    raw_bytes: bytes,
+    filename: str | None = None,
+    work_dir: Path | None = None,
+) -> tuple[bytes, float]:
+    """Safely decode uploaded audio to 16 kHz mono PCM16 WAV with random server filenames."""
+    import numpy as np
+    import soundfile as sf
+    import recording
+
+    if not raw_bytes or len(raw_bytes) < 64:
+        raise HTTPException(422, "Uploaded audio file is empty or too short.")
+
+    safe_ext = _validate_upload_extension(filename)
+
+    # 1. Try decoding directly in memory with soundfile (safe libsndfile parser for WAV/FLAC/OGG)
+    try:
+        data, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32", always_2d=True)
+        if sr > 0 and data.shape[0] > 0:
+            dur = float(data.shape[0]) / float(sr)
+            if dur < MIN_AUDIO_SECONDS:
+                raise HTTPException(422, f"Recording too short ({dur:.1f}s < {MIN_AUDIO_SECONDS:.0f}s).")
+            if dur > MAX_AUDIO_SECONDS:
+                raise HTTPException(422, f"Recording exceeds {MAX_AUDIO_SECONDS:.0f}s limit ({dur:.1f}s).")
+            mono = data.mean(axis=1)
+            if int(sr) != 16000:
+                target_len = max(1, int(round(mono.shape[0] * (16000.0 / float(sr)))))
+                x_old = np.linspace(0.0, 1.0, num=mono.shape[0], endpoint=False)
+                x_new = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
+                mono = np.interp(x_new, x_old, mono).astype(np.float32)
+            out_buf = io.BytesIO()
+            pcm16 = np.clip(mono, -1.0, 1.0)
+            sf.write(out_buf, pcm16, 16000, subtype="PCM_16", format="WAV")
+            return out_buf.getvalue(), dur
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+
+    # 2. Fallback to ffmpeg inside an isolated temporary directory using random UUID filenames ONLY
+    exe = recording.ffmpeg_exe()
+    if not exe:
+        raise HTTPException(422, "Cannot decode audio format cleanly.")
+
+    own_tmp = work_dir is None
+    tmp_path = Path(tempfile.mkdtemp(prefix="indic_upload_")) if own_tmp else work_dir
+    try:
+        src = tmp_path / f"{uuid4().hex}{safe_ext}"
+        dst = tmp_path / f"{uuid4().hex}.wav"
+        src.write_bytes(raw_bytes)
+        cmd = [
+            exe,
+            "-y",
+            "-i",
+            str(src),
+            "-t",
+            str(MAX_AUDIO_SECONDS + 1.0),
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            str(dst),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, timeout=30)
+        if proc.returncode != 0 or not dst.is_file():
+            raise HTTPException(422, "Cannot decode this audio file. Upload valid WAV, WebM, OGG, MP3, M4A, or FLAC.")
+        wav_bytes = dst.read_bytes()
+    finally:
+        if own_tmp:
+            shutil.rmtree(tmp_path, ignore_errors=True)
+
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as reader:
+            if (reader.getframerate(), reader.getnchannels(), reader.getsampwidth()) != (16000, 1, 2):
+                raise HTTPException(422, "Expected 16 kHz mono PCM16 audio.")
+            dur = reader.getnframes() / 16000.0
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(422, "Invalid decoded audio stream.") from exc
+
+    if dur < MIN_AUDIO_SECONDS:
+        raise HTTPException(422, f"Recording too short ({dur:.1f}s < {MIN_AUDIO_SECONDS:.0f}s).")
+    if dur > MAX_AUDIO_SECONDS:
+        raise HTTPException(422, f"Recording exceeds {MAX_AUDIO_SECONDS:.0f}s limit ({dur:.1f}s).")
+    return wav_bytes, dur
 
 
 @router.get("")
@@ -400,6 +534,13 @@ async def issue_challenge(
     language: str = Body("hi", embed=True),
     tenant: str = Depends(auth.require_strict_principal),
 ) -> dict[str, Any]:
+    _check_user_rate_limit(
+        _CHALLENGE_RATE,
+        tenant,
+        _CHALLENGE_RATE_MAX,
+        _CHALLENGE_RATE_WINDOW,
+        "consent challenge",
+    )
     lang = _normalize_lang(language)
     if lang not in LANGUAGE_NAMES and lang != "en":
         lang = "hi"
@@ -432,6 +573,13 @@ async def enroll(
     ref_audio: UploadFile | None = File(default=None),
     tenant: str = Depends(auth.require_strict_principal),
 ) -> dict[str, Any]:
+    _check_user_rate_limit(
+        _ENROLL_RATE,
+        tenant,
+        _ENROLL_RATE_MAX,
+        _ENROLL_RATE_WINDOW,
+        "voice enrollment",
+    )
     mgr = _get_challenge_manager()
     with mgr._lock:
         challenge = mgr._challenges.get(challenge_id)
@@ -447,57 +595,76 @@ async def enroll(
     if now > float(challenge["expires_at"]):
         raise HTTPException(422, "Consent challenge expired. Request a new phrase.")
 
-    consent_raw = await read_bounded(recording, LIMIT)
-    wav_16k, seconds = _to_wav_16k_mono(consent_raw)
-    if seconds < 2.0:
-        raise HTTPException(422, "Record at least 2 seconds of clear speech.")
-
+    tmp_dir = Path(tempfile.mkdtemp(prefix="indic_enroll_"))
     try:
-        heard = await asyncio.to_thread(_verify_asr_sync, wav_16k, lang)
-    except Exception as exc:
-        raise HTTPException(503, f"Consent ASR verification unavailable: {exc.__class__.__name__}") from exc
-
-    if not consent_phrase_matches(heard, challenge["phrase"]):
-        raise HTTPException(
-            422,
-            f"Recording did not match issued consent phrase and OTP (heard: {heard[:80]!r}).",
+        consent_raw = await read_bounded(recording, LIMIT)
+        wav_16k, _seconds = _to_wav_16k_mono(
+            consent_raw,
+            filename=recording.filename,
+            work_dir=tmp_dir,
         )
 
-    ref_wav_16k = wav_16k
-    if ref_audio is not None:
-        ref_raw = await read_bounded(ref_audio, LIMIT)
-        ref_wav_16k, ref_sec = _to_wav_16k_mono(ref_raw)
-        if ref_sec < 2.0:
-            raise HTTPException(422, "Reference sample must be at least 2 seconds.")
-        cos = _speaker_cosine_self_check(wav_16k, ref_wav_16k)
-        if cos < 0.65:
-            raise HTTPException(422, f"Speaker mismatch between consent and reference sample (score={cos:.2f}).")
-    else:
-        cos = 1.0
+        try:
+            heard = await asyncio.to_thread(_verify_asr_sync, wav_16k, lang)
+        except Exception as exc:
+            raise HTTPException(503, f"Consent ASR verification unavailable: {exc.__class__.__name__}") from exc
 
-    consent_payload = {
-        "text": challenge["phrase"],
-        "accepted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "consent_verified": True,
-        "speaker_cosine": round(float(cos), 4),
-        "wer_score": 0.0,
-        "language": lang,
-    }
-    try:
-        enrolled = await voice_core_client.enroll_indic_voice(
-            owner_id=tenant,
-            name=name.strip(),
-            sample_wav_bytes=ref_wav_16k,
-            consent_wav_bytes=wav_16k,
-            consent_json_dict=consent_payload,
+        if not consent_phrase_matches(heard, challenge["phrase"]):
+            raise HTTPException(
+                422,
+                f"Recording did not match issued consent phrase and OTP (heard: {heard[:80]!r}).",
+            )
+
+        ref_wav_16k = wav_16k
+        if ref_audio is not None:
+            ref_raw = await read_bounded(ref_audio, LIMIT)
+            ref_wav_16k, _ref_sec = _to_wav_16k_mono(
+                ref_raw,
+                filename=ref_audio.filename,
+                work_dir=tmp_dir,
+            )
+            cos = _speaker_cosine_self_check(wav_16k, ref_wav_16k)
+            if cos < 0.65:
+                raise HTTPException(
+                    422,
+                    f"Speaker mismatch between consent and reference sample (score={cos:.2f}).",
+                )
+        else:
+            cos = 1.0
+
+        exp_words = challenge["phrase"].split()
+        got_words = (heard or "").split()
+        wer_est = (
+            min(1.0, abs(len(exp_words) - len(got_words)) / float(max(len(exp_words), 1)))
+            if exp_words
+            else 0.0
         )
-    except Exception as exc:
-        raise HTTPException(503, f"Could not store consented voice in voice-core: {exc}") from exc
 
-    with mgr._lock:
-        mgr._challenges.pop(challenge_id, None)
+        consent_payload = {
+            "text": challenge["phrase"],
+            "accepted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "consent_verified": True,
+            "speaker_cosine": round(float(cos), 4),
+            "wer_score": round(float(wer_est), 4),
+            "language": lang,
+        }
+        try:
+            enrolled = await voice_core_client.enroll_indic_voice(
+                owner_id=tenant,
+                name=name.strip(),
+                sample_wav_bytes=ref_wav_16k,
+                consent_wav_bytes=wav_16k,
+                consent_json_dict=consent_payload,
+            )
+        except Exception as exc:
+            raise HTTPException(503, f"Could not store consented voice in voice-core: {exc}") from exc
 
-    return enrolled
+        with mgr._lock:
+            mgr._challenges.pop(challenge_id, None)
+
+        return enrolled
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 @router.post("/{voice_id}/preview")
