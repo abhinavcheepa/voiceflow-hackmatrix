@@ -131,3 +131,17 @@ Sentence-split cross-faded synthesis (`IndicVoiceSynthesizer.generate`) and low-
 | Local CPU (`dummy` codec timing) | `dummy_mimi_timing` | `16` | `6390.6` | `1.5280` | Linear ~2× step scaling |
 | Local CPU (`dummy` codec timing) | `dummy_mimi_timing` | `24` | `9860.7` | `2.4558` | Confirms GPU microservice is required for `<= 3s` live-call TTFA |
 | Cloud GPU (`T4` / `P100` / `L4`) | `mimi` (`K=8`) | `8, 16, 24` | *pending `03_eval_bench.ipynb`* | *pending* | Run after Phase 4 checkpoint |
+
+## Phase 6: Consented Enrollment, Safeguards & Evaluation Gates
+
+- Consent manager & safeguards: `indic-tts/indic_tts/consent.py` (per-request random phrase + digits verified with ASR + speaker similarity, owner-only access, `audit_log.jsonl`, hourly rate limits, RIFF `LIST/INFO` synthetic metadata tags, and commercial-safe audio watermark hook).
+- Evaluation & release gates: `indic-tts/configs/eval_gates.yaml` and `indic-tts/scripts/evaluate.py` (computes held-out WER vs real ASR baseline, same-language + cross-lingual speaker cosine, generates 10×20 MOS rating CSV, and emits `language_status.json` marking each language `stable` or `experimental`).
+
+```powershell
+python indic-tts/scripts/evaluate.py `
+  --checkpoint indic-tts/checkpoints/indicvoice_small_hi/best.pt `
+  --test-manifest indic-tts/data/processed/hi/test.jsonl `
+  --gates-config indic-tts/configs/eval_gates.yaml `
+  --out-dir indic-tts/data/eval `
+  --languages hi,mr,ta,te
+```
