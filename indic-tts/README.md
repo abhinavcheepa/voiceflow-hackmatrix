@@ -100,3 +100,34 @@ Architecture & hyperparams: `indic-tts/configs/small.yaml` (`d_model=768`, `12` 
     --resume auto
   ```
 - **50-Step Smoke Run CLI:** Add `--smoke` to the command above.
+
+## Phase 5: Inference, Streaming & Measured Latency Benchmarks
+
+Sentence-split cross-faded synthesis (`IndicVoiceSynthesizer.generate`) and low-latency sentence-level streaming (`generate_stream`).
+
+- **CLI Synthesis:**
+  ```powershell
+  python indic-tts/scripts/synth.py `
+    --checkpoint indic-tts/checkpoints/indicvoice_small_hi/best.pt `
+    --text "नमस्ते! कुल बिल ₹1,500 हुआ है।" `
+    --language hi `
+    --ref-audio path/to/ref.wav `
+    --out output.wav `
+    --steps 24 --cfg-scale 2.0 --temperature 0.7 --speed 1.0
+  ```
+- **Latency Benchmark (Kaggle/Colab GPU via `03_eval_bench.ipynb` or CLI):**
+  ```powershell
+  python indic-tts/scripts/bench_latency.py `
+    --checkpoint indic-tts/checkpoints/indicvoice_small_hi/best.pt `
+    --steps 8,16,24 `
+    --out indic-tts/data/latency_bench_gpu.json
+  ```
+
+### Observed Latency Table (`configs/small.yaml`, `106,166,273` params, `cfg_scale = 2.0`, 4.0 s first sentence / 8.0 s total)
+
+| Hardware | Codec | Steps | Median TTFA (ms) | Median RTF | Notes |
+|---|---|---:|---:|---:|---|
+| Local CPU (`dummy` codec timing) | `dummy_mimi_timing` | `8` | `3217.4` | `0.7416` | Transformer-only CPU ref (excludes Mimi encode/decode) |
+| Local CPU (`dummy` codec timing) | `dummy_mimi_timing` | `16` | `6390.6` | `1.5280` | Linear ~2× step scaling |
+| Local CPU (`dummy` codec timing) | `dummy_mimi_timing` | `24` | `9860.7` | `2.4558` | Confirms GPU microservice is required for `<= 3s` live-call TTFA |
+| Cloud GPU (`T4` / `P100` / `L4`) | `mimi` (`K=8`) | `8, 16, 24` | *pending `03_eval_bench.ipynb`* | *pending* | Run after Phase 4 checkpoint |
