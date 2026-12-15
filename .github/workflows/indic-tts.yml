@@ -47,5 +47,5 @@ jobs:
         env:
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
-        run: python -m pytest indic-tts/tests -q
+        run: python -m pytest --noconftest indic-tts/tests -q
 
