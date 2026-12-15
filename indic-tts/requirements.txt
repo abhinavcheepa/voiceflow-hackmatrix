@@ -10,7 +10,7 @@ imageio-ffmpeg==0.7.0
 pytest==8.3.4
 
 # Dataset download helpers (install into your training/prep venv when downloading corpora):
-huggingface-hub==2.6.0
+huggingface-hub==1.33.0
 pyarrow==26.0.1
 tensorboard==2.22.0
 
