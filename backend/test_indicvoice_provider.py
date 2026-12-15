@@ -14,6 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import auth
+import consent_challenge
 import db
 import indicvoice_client
 import main
@@ -200,6 +201,7 @@ def test_api_voices_languages_and_hub_routes(monkeypatch: pytest.MonkeyPatch, tm
         ch = r_ch.json()
 
         monkeypatch.setattr(indicvoice_client, "_verify_asr_sync", lambda wav, lang: ch["phrase"])
+        monkeypatch.setattr(indicvoice_client, "_verify_speaker_embed_sync", lambda wav: [1.0, 0.0, 0.0, 0.0])
 
         enrolled_calls: list[dict] = []
 
@@ -307,6 +309,7 @@ def test_enroll_upload_security_limits_and_temp_cleanup(
 
         # 6. Over-duration reference clip (> 30s -> 422) also rejected cleanly
         monkeypatch.setattr(indicvoice_client, "_verify_asr_sync", lambda wav, lang: ch["phrase"])
+        monkeypatch.setattr(indicvoice_client, "_verify_speaker_embed_sync", lambda wav: [1.0, 0.0, 0.0, 0.0])
         r_long_ref = client.post(
             "/api/voice/indic/enroll",
             headers=hdr,
@@ -340,3 +343,150 @@ def test_enroll_upload_security_limits_and_temp_cleanup(
         r_ch_429 = client.post("/api/voice/indic/challenge", json={"language": "hi"}, headers=hdr)
         assert r_ch_429.status_code == 429
         assert "Retry-After" in r_ch_429.headers
+
+
+def test_enroll_fail_closed_missing_models_mismatch_expiry_wrong_otp(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Fail-closed enrollment tests (run identically inside offline production Docker image)."""
+    import sys
+    import time
+
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_fail_closed.db")
+    db.init()
+    monkeypatch.setattr(auth, "ENV", "production")
+    monkeypatch.setattr(auth, "IS_PROD", True)
+    monkeypatch.setattr(auth, "API_TOKEN", "prod-failclosed-secret")
+    monkeypatch.setattr(indicvoice_client, "_CHALLENGE_MANAGER", None)
+    monkeypatch.setattr(indicvoice_client, "_ASR_MODEL", None)
+    monkeypatch.setattr(indicvoice_client, "_ASR_MODEL_KEY", None)
+    monkeypatch.setattr(indicvoice_client, "_SPEAKER_ENCODER", None)
+    monkeypatch.setattr(indicvoice_client, "_SPEAKER_BACKEND", None)
+    indicvoice_client._CHALLENGE_RATE.clear()
+    indicvoice_client._ENROLL_RATE.clear()
+    monkeypatch.setattr(indicvoice_client, "_CHALLENGE_RATE_MAX", 50)
+    monkeypatch.setattr(indicvoice_client, "_ENROLL_RATE_MAX", 50)
+
+    voice_core_calls: list[dict] = []
+
+    async def _fail_if_called(owner_id, name, sample_wav_bytes, consent_wav_bytes, consent_json_dict):
+        voice_core_calls.append({"owner_id": owner_id, "consent": consent_json_dict})
+        return {"voice_id": "should_never_exist"}
+
+    monkeypatch.setattr(indicvoice_client.voice_core_client, "enroll_indic_voice", _fail_if_called)
+    hdr = {"Authorization": "Bearer prod-failclosed-secret"}
+    wav_bytes = _dummy_wav_bytes(2.5)
+
+    with TestClient(main.app) as client:
+        # (a1) Real unmocked models missing (or offline weights absent) -> fail closed with 503
+        ch1 = client.post("/api/voice/indic/challenge", json={"language": "hi"}, headers=hdr).json()
+        with monkeypatch.context() as mp:
+            mp.setenv("WHISPER_MODEL", "nonexistent-offline-asr-model")
+            mp.setitem(sys.modules, "resemblyzer", None)
+            mp.setitem(sys.modules, "speechbrain", None)
+            mp.setitem(sys.modules, "speechbrain.inference", None)
+            mp.setitem(sys.modules, "speechbrain.inference.speaker", None)
+            r_no_models = client.post(
+                "/api/voice/indic/enroll",
+                headers=hdr,
+                data={"name": "NoModels", "language": "hi", "challenge_id": ch1["challenge_id"]},
+                files={"recording": ("consent.wav", wav_bytes, "audio/wav")},
+            )
+        assert r_no_models.status_code == 503
+
+        # (a2) ASR works, speaker verifier unavailable -> STILL fails closed with 503 (never skipped!)
+        with monkeypatch.context() as mp:
+            mp.setattr(indicvoice_client, "_verify_asr_sync", lambda wav, lang: ch1["phrase"])
+            mp.setattr(indicvoice_client, "_SPEAKER_ENCODER", None)
+            mp.setattr(indicvoice_client, "_SPEAKER_BACKEND", None)
+            mp.setitem(sys.modules, "resemblyzer", None)
+            mp.setitem(sys.modules, "speechbrain", None)
+            mp.setitem(sys.modules, "speechbrain.inference", None)
+            mp.setitem(sys.modules, "speechbrain.inference.speaker", None)
+            r_no_spk = client.post(
+                "/api/voice/indic/enroll",
+                headers=hdr,
+                data={"name": "NoSpeaker", "language": "hi", "challenge_id": ch1["challenge_id"]},
+                files={"recording": ("consent.wav", wav_bytes, "audio/wav")},
+            )
+        assert r_no_spk.status_code == 503
+
+        # (a3) Speaker works, real ASR unavailable -> fails closed with 503
+        with monkeypatch.context() as mp:
+            mp.setenv("WHISPER_MODEL", "nonexistent-offline-asr-model")
+            mp.setattr(indicvoice_client, "_verify_speaker_embed_sync", lambda wav: [1.0, 0.0, 0.0])
+            r_no_asr = client.post(
+                "/api/voice/indic/enroll",
+                headers=hdr,
+                data={"name": "NoASR", "language": "hi", "challenge_id": ch1["challenge_id"]},
+                files={"recording": ("consent.wav", wav_bytes, "audio/wav")},
+            )
+        assert r_no_asr.status_code == 503
+
+        # (b) Phrase mismatch (wrong words even with exact trailing OTP digits) -> 422
+        with monkeypatch.context() as mp:
+            mp.setattr(indicvoice_client, "_verify_speaker_embed_sync", lambda wav: [1.0, 0.0, 0.0])
+            digits_only = " ".join(ch1["phrase"].split()[-3:])
+            mp.setattr(indicvoice_client, "_verify_asr_sync", lambda wav, lang: f"कुछ और वाक्य बोला कोड {digits_only}")
+            r_phrase = client.post(
+                "/api/voice/indic/enroll",
+                headers=hdr,
+                data={"name": "WrongPhrase", "language": "hi", "challenge_id": ch1["challenge_id"]},
+                files={"recording": ("consent.wav", wav_bytes, "audio/wav")},
+            )
+        assert r_phrase.status_code == 422
+
+        # (d) Wrong OTP digits (exact base consent words, different 3-digit OTP) -> 422
+        base_phrase = consent_challenge._BASE_PHRASES["hi"]
+        expected_tail = consent_challenge._get_tail_digits_text(ch1["phrase"]) if hasattr(consent_challenge, "_get_tail_digits_text") else ch1["phrase"].split()[-3:]
+        wrong_digit_pair = "शून्य शून्य शून्य" if expected_tail != ["शून्य", "शून्य", "शून्य"] else "नौ नौ नौ"
+        with monkeypatch.context() as mp:
+            mp.setattr(indicvoice_client, "_verify_speaker_embed_sync", lambda wav: [1.0, 0.0, 0.0])
+            mp.setattr(
+                indicvoice_client,
+                "_verify_asr_sync",
+                lambda wav, lang: f"{base_phrase} कोड {wrong_digit_pair}",
+            )
+            r_otp = client.post(
+                "/api/voice/indic/enroll",
+                headers=hdr,
+                data={"name": "WrongOTP", "language": "hi", "challenge_id": ch1["challenge_id"]},
+                files={"recording": ("consent.wav", wav_bytes, "audio/wav")},
+            )
+        assert r_otp.status_code == 422
+
+        # (c) Expired challenge -> 422
+        ch_exp = client.post("/api/voice/indic/challenge", json={"language": "hi"}, headers=hdr).json()
+        mgr = indicvoice_client._get_challenge_manager()
+        with mgr._lock:
+            mgr._challenges[ch_exp["challenge_id"]]["expires_at"] = time.time() - 5.0
+        with monkeypatch.context() as mp:
+            mp.setattr(indicvoice_client, "_verify_asr_sync", lambda wav, lang: ch_exp["phrase"])
+            mp.setattr(indicvoice_client, "_verify_speaker_embed_sync", lambda wav: [1.0, 0.0, 0.0])
+            r_exp = client.post(
+                "/api/voice/indic/enroll",
+                headers=hdr,
+                data={"name": "Expired", "language": "hi", "challenge_id": ch_exp["challenge_id"]},
+                files={"recording": ("consent.wav", wav_bytes, "audio/wav")},
+            )
+        assert r_exp.status_code == 422
+
+    # Critical guarantee: nothing was ever sent to voice-core with consent_verified
+    assert voice_core_calls == []
+
+
+def test_single_source_consent_challenge_module() -> None:
+    assert indicvoice_client.ConsentChallengeStore is consent_challenge.ConsentChallengeStore
+    assert indicvoice_client.ConsentChallengeConfig is consent_challenge.ConsentChallengeConfig
+    assert indicvoice_client.consent_phrase_matches is consent_challenge.consent_phrase_matches
+
+    store = consent_challenge.ConsentChallengeStore(
+        consent_challenge.ConsentChallengeConfig(challenge_ttl_seconds=600)
+    )
+    ch = store.issue_challenge(owner_id="u1", tenant="t1", language="hi")
+    assert consent_challenge.consent_phrase_matches(ch["phrase"], ch["phrase"]) is True
+    assert consent_challenge.consent_phrase_matches(
+        f"{consent_challenge._BASE_PHRASES['hi']} कोड 9 9 9",
+        f"{consent_challenge._BASE_PHRASES['hi']} कोड एक दो तीन",
+    ) is False
