@@ -8,55 +8,39 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import secrets
 import struct
+import sys
 import threading
 import time
-import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
 import numpy as np
 import soundfile as sf
 
-from indic_tts.audio.metrics import cosine_similarity
-from indic_tts.data.text_filters import ASRCallable
+_BACKEND_DIR = Path(__file__).resolve().parents[2] / "backend"
+if _BACKEND_DIR.is_dir() and str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
 
-_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+from consent_challenge import (  # noqa: E402
+    _BASE_PHRASES,
+    _CODE_LABEL,
+    _DIGIT_WORDS,
+    _SAFE_ID_RE,
+    _TOKEN_DIGIT_MAP,
+    ConsentChallengeConfig,
+    ConsentChallengeStore,
+    _normalize_phrase_tokens,
+    _sanitize_scope,
+    consent_phrase_matches,
+)
 
-_BASE_PHRASES: Dict[str, str] = {
-    "hi": "यह मेरी आवाज़ है और मैं इस आवाज़ क्लोनिंग की अनुमति देता हूँ",
-    "mr": "हा माझा आवाज आहे आणि मी या आवाज वापरास संमती देतो",
-    "ta": "இது என் குரல் மற்றும் இந்த குரல் பயன்பாட்டிற்கு நான் அனுமதி அளிக்கிறேன்",
-    "te": "ఇది నా గొంతు మరియు ఈ వాయిస్ క్లోనింగ్ కోసం నా అనుమతి ఇస్తున్నాను",
-    "en": "This is my voice and I authorize using it for IndicVoice synthesis",
-}
-
-_DIGIT_WORDS: Dict[str, Tuple[str, ...]] = {
-    "hi": ("शून्य", "एक", "दो", "तीन", "चार", "पाँच", "छह", "सात", "आठ", "नौ"),
-    "mr": ("शून्य", "एक", "दोन", "तीन", "चार", "पाच", "सहा", "सात", "आठ", "नऊ"),
-    "ta": ("பூஜ்ஜியம்", "ஒன்று", "இரண்டு", "மூன்று", "நான்கு", "ஐந்து", "ஆறு", "ஏழு", "எட்டு", "ஒன்பது"),
-    "te": ("సున్నా", "ఒకటి", "రెండు", "మూడు", "నాలుగు", "ఐదు", "ఆరు", "ఏడు", "ఎనిమిది", "తొమ్మిది"),
-    "en": ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"),
-}
-
-_CODE_LABEL: Dict[str, str] = {
-    "hi": "कोड",
-    "mr": "कोड",
-    "ta": "குறியீடு",
-    "te": "కోడ్",
-    "en": "code",
-}
-
-_TOKEN_DIGIT_MAP: Dict[str, str] = {
-    **{w: str(i) for words in _DIGIT_WORDS.values() for i, w in enumerate(words)},
-    **{str(i): str(i) for i in range(10)},
-    "पांच": "5",
-}
+from indic_tts.audio.metrics import cosine_similarity  # noqa: E402
+from indic_tts.data.text_filters import ASRCallable  # noqa: E402
 
 
 class ConsentError(PermissionError):
@@ -72,56 +56,11 @@ class RateLimitExceededError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class ConsentConfig:
+class ConsentConfig(ConsentChallengeConfig):
     """Policy parameters for consent verification and operational safeguards."""
 
-    challenge_ttl_seconds: int = 600
-    min_asr_token_overlap: float = 0.60
-    min_speaker_cosine: float = 0.70
     max_enrolls_per_hour: int = 10
     max_synth_per_hour: int = 120
-
-
-def _sanitize_scope(value: str, label: str = "scope") -> str:
-    clean = (value or "").strip()
-    if not _SAFE_ID_RE.match(clean):
-        raise ValueError(f"Invalid {label}: {value!r}")
-    return clean
-
-
-def _normalize_phrase_tokens(text: str) -> List[str]:
-    nfc = unicodedata.normalize("NFC", (text or "").casefold())
-    nfc = nfc.replace("\u093c", "").replace("\u0901", "\u0902")
-    cleaned = "".join(" " if unicodedata.category(ch).startswith(("P", "S")) else ch for ch in nfc)
-    tokens: List[str] = []
-    for tok in cleaned.split():
-        mapped = _TOKEN_DIGIT_MAP.get(tok, tok)
-        if mapped.isdigit() and len(mapped) > 1:
-            tokens.extend(list(mapped))
-        else:
-            tokens.append(mapped)
-    return tokens
-
-
-def consent_phrase_matches(transcript: str, expected_phrase: str, min_overlap: float = 0.60) -> bool:
-    """Verify spoken transcript contains expected consent words and exact OTP digits."""
-    got = _normalize_phrase_tokens(transcript)
-    exp = _normalize_phrase_tokens(expected_phrase)
-    if not got or not exp:
-        return False
-
-    exp_digits = [t for t in exp if t.isdigit() and len(t) == 1]
-    got_digits = [t for t in got if t.isdigit() and len(t) == 1]
-    if exp_digits and got_digits[-len(exp_digits) :] != exp_digits and got_digits != exp_digits:
-        return False
-
-    code_words = set(_CODE_LABEL.values())
-    exp_words = [t for t in exp if not t.isdigit() and t not in code_words]
-    got_set = set(got)
-    if not exp_words:
-        return True
-    overlap = sum(1 for w in exp_words if w in got_set) / float(len(exp_words))
-    return overlap >= float(min_overlap)
 
 
 def apply_optional_watermark(wav: np.ndarray, sr: int = 24000) -> Tuple[np.ndarray, Dict[str, Any]]:
@@ -234,8 +173,9 @@ class ConsentManager:
         self.storage_dir = Path(storage_dir).resolve()
         self.storage_dir.mkdir(parents=True, exist_ok=True)
         self.config = config or ConsentConfig()
-        self._lock = threading.Lock()
-        self._challenges: Dict[str, Dict[str, Any]] = {}
+        self._challenge_store = ConsentChallengeStore(self.config)
+        self._lock = self._challenge_store._lock
+        self._challenges = self._challenge_store._challenges
         self._enroll_events: Dict[str, List[float]] = {}
         self._use_events: Dict[str, List[float]] = {}
 
@@ -284,29 +224,9 @@ class ConsentManager:
 
     def issue_challenge(self, owner_id: str, tenant: str = "default", language: str = "hi") -> Dict[str, Any]:
         """Generate a random spoken consent phrase + 3-digit OTP unique to this request."""
-        _sanitize_scope(owner_id, "owner_id")
-        lang = language if language in _BASE_PHRASES else "en"
-        digits = [secrets.randbelow(10) for _ in range(3)]
-        digit_words = " ".join(_DIGIT_WORDS[lang][d] for d in digits)
-        phrase = f"{_BASE_PHRASES[lang]} {_CODE_LABEL[lang]} {digit_words}"
-        cid = str(uuid4())
-        now = time.time()
-        rec = {
-            "challenge_id": cid,
-            "owner_id": owner_id,
-            "tenant": tenant,
-            "language": lang,
-            "phrase": phrase,
-            "digits": digits,
-            "expires_at": now + float(self.config.challenge_ttl_seconds),
-        }
-        with self._lock:
-            expired = [k for k, v in self._challenges.items() if v["expires_at"] < now]
-            for k in expired:
-                self._challenges.pop(k, None)
-            self._challenges[cid] = rec
-        self._audit(tenant, "challenge_issued", actor_id=owner_id, language=lang)
-        return dict(rec)
+        rec = self._challenge_store.issue_challenge(owner_id=owner_id, tenant=tenant, language=language)
+        self._audit(tenant, "challenge_issued", actor_id=owner_id, language=rec["language"])
+        return rec
 
     def enroll_voice(
         self,
@@ -326,20 +246,17 @@ class ConsentManager:
             self._enroll_events, f"{tenant}:{owner_id}", self.config.max_enrolls_per_hour, "voice_enroll"
         )
 
-        with self._lock:
-            challenge = self._challenges.get(challenge_id)
+        status, challenge = self._challenge_store.validate_challenge(
+            challenge_id=challenge_id,
+            owner_id=owner_id,
+            tenant=tenant,
+            language=language,
+        )
         now = time.time()
-        if (
-            not challenge
-            or challenge["owner_id"] != owner_id
-            or challenge["tenant"] != tenant
-            or challenge["language"] != language
-        ):
+        if status == "invalid" or challenge is None:
             self._audit(tenant, "voice_enroll_rejected", owner_id, language=language, status="denied", reason="invalid_challenge")
             raise ConsentVerificationError("Invalid or mismatched consent challenge")
-        if now > float(challenge["expires_at"]):
-            with self._lock:
-                self._challenges.pop(challenge_id, None)
+        if status == "expired":
             self._audit(tenant, "voice_enroll_rejected", owner_id, language=language, status="denied", reason="expired_challenge")
             raise ConsentVerificationError("Consent challenge expired")
 
@@ -398,8 +315,7 @@ class ConsentManager:
         }
         meta_path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        with self._lock:
-            self._challenges.pop(challenge_id, None)
+        self._challenge_store.consume_challenge(challenge_id)
         self._audit(tenant, "voice_enrolled", owner_id, voice_id=voice_id, language=language)
         return record
 

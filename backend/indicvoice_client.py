@@ -28,100 +28,13 @@ from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Request
 import auth
 import brain
 import db
+from consent_challenge import (
+    ConsentChallengeConfig,
+    ConsentChallengeStore,
+    consent_phrase_matches,
+)
 from upload_security import read_bounded
 from voice_core_client import voice_core_client
-
-_INDIC_ROOT = Path(__file__).resolve().parents[1] / "indic-tts"
-if _INDIC_ROOT.is_dir() and str(_INDIC_ROOT) not in sys.path:
-    sys.path.insert(0, str(_INDIC_ROOT))
-
-try:
-    from indic_tts.consent import (  # type: ignore  # noqa: E402
-        ConsentConfig,
-        ConsentManager,
-        consent_phrase_matches,
-    )
-except ImportError:  # pragma: no cover - standalone backend Docker image has no ../indic-tts
-    _BASE_PHRASES = {
-        "hi": "यह मेरी आवाज़ है और मैं इस आवाज़ क्लोनिंग की अनुमति देता हूँ",
-        "mr": "हा माझा आवाज आहे आणि मी या आवाज वापरास संमती देतो",
-        "ta": "இது என் குரல் மற்றும் இந்த குரல் பயன்பாட்டிற்கு நான் அனுமதி அளிக்கிறேன்",
-        "te": "ఇది నా గొంతు మరియు ఈ వాయిస్ క్లోనింగ్ కోసం నా అనుమతి ఇస్తున్నాను",
-        "en": "This is my voice and I authorize using it for IndicVoice synthesis",
-    }
-    _DIGIT_WORDS = {
-        "hi": ("शून्य", "एक", "दो", "तीन", "चार", "पाँच", "छह", "सात", "आठ", "नौ"),
-        "mr": ("शून्य", "एक", "दोन", "तीन", "चार", "पाच", "सहा", "सात", "आठ", "नऊ"),
-        "ta": ("பூஜ்ஜியம்", "ஒன்று", "இரண்டு", "மூன்று", "நான்கு", "ஐந்து", "ஆறு", "ஏழு", "எட்டு", "ஒன்பது"),
-        "te": ("సున్నా", "ఒకటి", "రెండు", "మూడు", "నాలుగు", "ఐదు", "ఆరు", "ఏడు", "ఎనిమిది", "తొమ్మిది"),
-        "en": ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"),
-    }
-    _CODE_LABEL = {"hi": "कोड", "mr": "कोड", "ta": "குறியீடு", "te": "కోడ్", "en": "code"}
-    _TOKEN_DIGIT_MAP = {
-        **{w: str(i) for words in _DIGIT_WORDS.values() for i, w in enumerate(words)},
-        **{str(i): str(i) for i in range(10)},
-        "पांच": "5",
-    }
-
-    def _normalize_phrase_tokens(text: str) -> list[str]:
-        nfc = unicodedata.normalize("NFC", (text or "").casefold())
-        nfc = nfc.replace("\u093c", "").replace("\u0901", "\u0902")
-        cleaned = "".join(" " if unicodedata.category(ch).startswith(("P", "S")) else ch for ch in nfc)
-        tokens: list[str] = []
-        for tok in cleaned.split():
-            mapped = _TOKEN_DIGIT_MAP.get(tok, tok)
-            if mapped.isdigit() and len(mapped) > 1:
-                tokens.extend(list(mapped))
-            else:
-                tokens.append(mapped)
-        return tokens
-
-    def consent_phrase_matches(transcript: str, expected_phrase: str, min_overlap: float = 0.60) -> bool:
-        got = _normalize_phrase_tokens(transcript)
-        exp = _normalize_phrase_tokens(expected_phrase)
-        if not got or not exp:
-            return False
-        exp_digits = [t for t in exp if t.isdigit() and len(t) == 1]
-        got_digits = [t for t in got if t.isdigit() and len(t) == 1]
-        if exp_digits and got_digits[-len(exp_digits) :] != exp_digits and got_digits != exp_digits:
-            return False
-        code_words = set(_CODE_LABEL.values())
-        exp_words = [t for t in exp if not t.isdigit() and t not in code_words]
-        if not exp_words:
-            return True
-        got_set = set(got)
-        return (sum(1 for w in exp_words if w in got_set) / float(len(exp_words))) >= float(min_overlap)
-
-    class ConsentConfig:
-        def __init__(self, challenge_ttl_seconds: int = 600) -> None:
-            self.challenge_ttl_seconds = challenge_ttl_seconds
-
-    class ConsentManager:
-        def __init__(self, storage_dir: str | Path, config: ConsentConfig | None = None) -> None:
-            self.storage_dir = Path(storage_dir)
-            self.config = config or ConsentConfig()
-            self._lock = threading.Lock()
-            self._challenges: dict[str, dict[str, Any]] = {}
-
-        def issue_challenge(self, owner_id: str, tenant: str = "default", language: str = "hi") -> dict[str, Any]:
-            lang = language if language in _BASE_PHRASES else "en"
-            digits = [secrets.randbelow(10) for _ in range(3)]
-            digit_words = " ".join(_DIGIT_WORDS[lang][d] for d in digits)
-            phrase = f"{_BASE_PHRASES[lang]} {_CODE_LABEL[lang]} {digit_words}"
-            cid = str(uuid4())
-            now = time.time()
-            rec = {
-                "challenge_id": cid,
-                "owner_id": owner_id,
-                "tenant": tenant,
-                "language": lang,
-                "phrase": phrase,
-                "digits": digits,
-                "expires_at": now + float(self.config.challenge_ttl_seconds),
-            }
-            with self._lock:
-                self._challenges[cid] = rec
-            return dict(rec)
 
 log = logging.getLogger("voiceflow.indicvoice")
 router = APIRouter(prefix="/api/voice/indic", tags=["IndicVoice"])
@@ -143,7 +56,7 @@ LANGUAGE_NAMES = {
 }
 
 _CHALLENGE_MGR_LOCK = threading.Lock()
-_CHALLENGE_MANAGER: ConsentManager | None = None
+_CHALLENGE_MANAGER: ConsentChallengeStore | None = None
 _RATE_LOCK = threading.Lock()
 _CHALLENGE_RATE: dict[str, list[float]] = {}
 _ENROLL_RATE: dict[str, list[float]] = {}
@@ -193,12 +106,11 @@ class IndicVoiceUnavailableError(IndicVoiceError):
         self.status_code = int(status_code)
 
 
-def _get_challenge_manager() -> ConsentManager:
+def _get_challenge_manager() -> ConsentChallengeStore:
     global _CHALLENGE_MANAGER
     with _CHALLENGE_MGR_LOCK:
         if _CHALLENGE_MANAGER is None:
-            tmp_dir = Path(tempfile.gettempdir()) / "voiceflow_indic_challenges"
-            _CHALLENGE_MANAGER = ConsentManager(tmp_dir, config=ConsentConfig())
+            _CHALLENGE_MANAGER = ConsentChallengeStore(config=ConsentChallengeConfig())
         return _CHALLENGE_MANAGER
 
 
@@ -443,35 +355,115 @@ async def synthesize(
     return resp.content
 
 
+_ASR_LOCK = threading.Lock()
+_ASR_MODEL: Any = None
+_ASR_MODEL_KEY: tuple[str, str, bool] | None = None
+_SPEAKER_LOCK = threading.Lock()
+_SPEAKER_ENCODER: Any = None
+_SPEAKER_BACKEND: str | None = None
+
+
 def _verify_asr_sync(wav_16k: bytes, language: str) -> str:
-    import omnivoice_preview
-    return omnivoice_preview._transcribe_consent_local(wav_16k, language)
+    """Transcribe consent audio locally; fail closed if faster-whisper model cannot load."""
+    global _ASR_MODEL, _ASR_MODEL_KEY
+    try:
+        from faster_whisper import WhisperModel
+    except Exception as exc:
+        raise RuntimeError("Consent ASR model (faster-whisper) is not installed.") from exc
+
+    model_name = os.getenv("WHISPER_MODEL") or os.getenv("LOCAL_STT_MODEL") or "base"
+    compute = os.getenv("WHISPER_COMPUTE") or "int8"
+    local_only = os.getenv("INDIC_ASR_LOCAL_ONLY", "true").strip().lower() in ("1", "true", "yes", "on")
+    key = (model_name, compute, local_only)
+    with _ASR_LOCK:
+        if _ASR_MODEL is None or _ASR_MODEL_KEY != key:
+            try:
+                _ASR_MODEL = WhisperModel(
+                    model_name,
+                    device="cpu",
+                    compute_type=compute,
+                    local_files_only=local_only,
+                )
+                _ASR_MODEL_KEY = key
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Consent ASR model '{model_name}' unavailable: {exc.__class__.__name__}"
+                ) from exc
+        model = _ASR_MODEL
+
+    lang_code = (language or "hi").split("-")[0].lower()
+    if lang_code not in ("hi", "mr", "ta", "te", "en"):
+        lang_code = "hi"
+    segments, _info = model.transcribe(io.BytesIO(wav_16k), language=lang_code, beam_size=1)
+    return " ".join((seg.text or "").strip() for seg in segments).strip()
 
 
-def _speaker_cosine_self_check(wav_bytes: bytes, ref_bytes: bytes | None) -> float:
-    """Compute speaker similarity between consent & ref clip cleanly without external downloads."""
-    import wave
+def _verify_speaker_embed_sync(wav_bytes: bytes) -> list[float]:
+    """Compute speaker embedding using resemblyzer/speechbrain; fail closed when absent."""
+    global _SPEAKER_ENCODER, _SPEAKER_BACKEND
+    import numpy as np
+    import soundfile as sf
+
+    samples, sr = sf.read(io.BytesIO(wav_bytes), dtype="float32")
+    if getattr(samples, "ndim", 1) > 1:
+        samples = samples.mean(axis=1)
+    samples = np.asarray(samples, dtype=np.float32)
+
+    with _SPEAKER_LOCK:
+        if _SPEAKER_ENCODER is None:
+            try:
+                from resemblyzer import VoiceEncoder  # type: ignore
+
+                _SPEAKER_ENCODER = VoiceEncoder("cpu")
+                _SPEAKER_BACKEND = "resemblyzer"
+            except Exception:
+                try:
+                    from speechbrain.inference.speaker import EncoderClassifier  # type: ignore
+
+                    _SPEAKER_ENCODER = EncoderClassifier.from_hparams(
+                        source="speechbrain/spkrec-ecapa-voxceleb",
+                        run_opts={"device": "cpu", "local_files_only": True},
+                    )
+                    _SPEAKER_BACKEND = "speechbrain"
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Consent speaker verification model unavailable: {exc.__class__.__name__}"
+                    ) from exc
+        encoder = _SPEAKER_ENCODER
+        backend_name = _SPEAKER_BACKEND
+
+    if backend_name == "resemblyzer":
+        from resemblyzer import preprocess_wav  # type: ignore
+
+        wav_proc = preprocess_wav(samples, source_sr=int(sr))
+        emb = np.asarray(encoder.embed_utterance(wav_proc), dtype=np.float32)
+    else:
+        import torch  # type: ignore
+
+        tensor = torch.tensor(samples, dtype=torch.float32).unsqueeze(0)
+        emb = encoder.encode_batch(tensor).squeeze().detach().cpu().numpy().astype(np.float32)
+
+    norm = float(np.linalg.norm(emb))
+    if norm <= 0.0:
+        raise RuntimeError("Empty speaker embedding returned by verifier.")
+    return (emb / norm).tolist()
+
+
+def _verify_speaker_sync(wav_16k: bytes, ref_wav_16k: bytes | None) -> float:
+    """Run fail-closed speaker verification (requires real speaker model even for single-clip enrollment)."""
     import numpy as np
 
-    def _spectral_fingerprint(raw_wav: bytes) -> np.ndarray:
-        with wave.open(io.BytesIO(raw_wav), "rb") as wf:
-            frames = wf.readframes(wf.getnframes())
-        arr = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
-        if arr.size < 64:
-            return np.zeros(32, dtype=np.float32)
-        fft = np.abs(np.fft.rfft(arr[: min(len(arr), 16000 * 5)]))
-        bins = np.array_split(fft, 32)
-        vec = np.asarray([float(np.mean(b)) for b in bins], dtype=np.float32)
-        norm = float(np.linalg.norm(vec))
-        return vec / norm if norm > 0 else vec
-
-    if ref_bytes is None:
-        # Single recording serves as both consent and reference
+    emb_consent = np.asarray(_verify_speaker_embed_sync(wav_16k), dtype=np.float32)
+    norm_c = float(np.linalg.norm(emb_consent))
+    if norm_c <= 0.0:
+        raise RuntimeError("Invalid consent speaker embedding.")
+    if ref_wav_16k is None:
         return 1.0
-    v1 = _spectral_fingerprint(wav_bytes)
-    v2 = _spectral_fingerprint(ref_bytes)
-    denom = float(np.linalg.norm(v1) * np.linalg.norm(v2))
-    return float(np.dot(v1, v2) / denom) if denom > 0 else 0.0
+    emb_ref = np.asarray(_verify_speaker_embed_sync(ref_wav_16k), dtype=np.float32)
+    norm_r = float(np.linalg.norm(emb_ref))
+    if norm_r <= 0.0:
+        raise RuntimeError("Invalid reference speaker embedding.")
+    return float(np.dot(emb_consent, emb_ref) / (norm_c * norm_r))
 
 
 def _validate_upload_extension(filename: str | None) -> str:
@@ -663,18 +655,16 @@ async def enroll(
         "voice enrollment",
     )
     mgr = _get_challenge_manager()
-    with mgr._lock:
-        challenge = mgr._challenges.get(challenge_id)
-    now = time.time()
     lang = _normalize_lang(language)
-    if (
-        not challenge
-        or challenge["owner_id"] != tenant
-        or challenge["tenant"] != tenant
-        or challenge["language"] != lang
-    ):
+    status, challenge = mgr.validate_challenge(
+        challenge_id=challenge_id,
+        owner_id=tenant,
+        tenant=tenant,
+        language=lang,
+    )
+    if status == "invalid" or challenge is None:
         raise HTTPException(422, "Invalid or mismatched consent challenge.")
-    if now > float(challenge["expires_at"]):
+    if status == "expired":
         raise HTTPException(422, "Consent challenge expired. Request a new phrase.")
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="indic_enroll_"))
@@ -691,13 +681,7 @@ async def enroll(
         except Exception as exc:
             raise HTTPException(503, f"Consent ASR verification unavailable: {exc.__class__.__name__}") from exc
 
-        if not consent_phrase_matches(heard, challenge["phrase"]):
-            raise HTTPException(
-                422,
-                f"Recording did not match issued consent phrase and OTP (heard: {heard[:80]!r}).",
-            )
-
-        ref_wav_16k = wav_16k
+        ref_wav_16k: bytes | None = None
         if ref_audio is not None:
             ref_raw = await read_bounded(ref_audio, LIMIT)
             ref_wav_16k, _ref_sec = _to_wav_16k_mono(
@@ -705,14 +689,28 @@ async def enroll(
                 filename=ref_audio.filename,
                 work_dir=tmp_dir,
             )
-            cos = _speaker_cosine_self_check(wav_16k, ref_wav_16k)
-            if cos < 0.65:
-                raise HTTPException(
-                    422,
-                    f"Speaker mismatch between consent and reference sample (score={cos:.2f}).",
-                )
-        else:
-            cos = 1.0
+
+        try:
+            cos = await asyncio.to_thread(_verify_speaker_sync, wav_16k, ref_wav_16k)
+        except Exception as exc:
+            raise HTTPException(
+                503,
+                f"Consent speaker verification unavailable: {exc.__class__.__name__}",
+            ) from exc
+
+        if not consent_phrase_matches(heard, challenge["phrase"]):
+            raise HTTPException(
+                422,
+                f"Recording did not match issued consent phrase and OTP (heard: {heard[:80]!r}).",
+            )
+
+        if cos < mgr.config.min_speaker_cosine:
+            raise HTTPException(
+                422,
+                f"Speaker mismatch between consent and reference sample (score={cos:.2f}).",
+            )
+
+        stored_ref_wav = ref_wav_16k if ref_wav_16k is not None else wav_16k
 
         exp_words = challenge["phrase"].split()
         got_words = (heard or "").split()
@@ -734,15 +732,14 @@ async def enroll(
             enrolled = await voice_core_client.enroll_indic_voice(
                 owner_id=tenant,
                 name=name.strip(),
-                sample_wav_bytes=ref_wav_16k,
+                sample_wav_bytes=stored_ref_wav,
                 consent_wav_bytes=wav_16k,
                 consent_json_dict=consent_payload,
             )
         except Exception as exc:
             raise HTTPException(503, f"Could not store consented voice in voice-core: {exc}") from exc
 
-        with mgr._lock:
-            mgr._challenges.pop(challenge_id, None)
+        mgr.consume_challenge(challenge_id)
 
         return enrolled
     finally:
