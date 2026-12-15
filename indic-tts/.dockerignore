@@ -1,0 +1,16 @@
+.env
+.env.*
+data/
+checkpoints/
+notebooks/
+__pycache__/
+*.pyc
+*.pt
+*.pth
+*.safetensors
+*.wav
+*.ogg
+*.mp3
+.git
+.pytest_cache
+

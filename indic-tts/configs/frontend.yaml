@@ -1,0 +1,155 @@
+# Config-driven Phase 2 Text Frontend Configuration for IndicVoice
+# Adding a new language requires only adding an entry under `languages` (zero code changes).
+
+default_mode: "grapheme"   # 'grapheme' (default) | 'phoneme' (optional espeak-ng subprocess)
+use_indic_numerals_normalization: true
+
+special_tokens:
+  - "<pad>"
+  - "<bos>"
+  - "<eos>"
+  - "<unk>"
+  - "<sep>"
+
+# Punctuation & Latin characters included deterministically in the grapheme vocabulary
+# so vocabulary generation NEVER depends on downloaded corpus files.
+shared_punctuation:
+  - " "
+  - "।"
+  - "॥"
+  - "."
+  - ","
+  - "?"
+  - "!"
+  - ":"
+  - ";"
+  - "-"
+  - "'"
+  - "\""
+  - "("
+  - ")"
+  - "/"
+
+include_ascii_letters: true
+include_ascii_digits: false   # Numbers expand into target-language words before tokenization
+
+languages:
+  hi:
+    name: "Hindi"
+    lang_token: "<lang:hi>"
+    espeak_voice: "hi"
+    unicode_blocks:
+      - [0x0900, 0x097F]      # Devanagari
+    native_digits_zero_cp: 0x0966
+    currency:
+      INR: "रुपये"
+      INR_SINGULAR: "रुपया"
+      USD: "डॉलर"
+    percent_word: "प्रतिशत"
+    decimal_word: "दशमलव"
+    units:
+      kg: "किलोग्राम"
+      g: "ग्राम"
+      gm: "ग्राम"
+      mg: "मिलीग्राम"
+      km: "किलोमीटर"
+      m: "मीटर"
+      cm: "सेंटीमीटर"
+      ml: "मिलीलीटर"
+      l: "लीटर"
+      hrs: "घंटे"
+      hr: "घंटा"
+      min: "मिनट"
+      sec: "सेकंड"
+      "°C": "डिग्री सेल्सियस"
+      C: "डिग्री सेल्सियस"
+
+  mr:
+    name: "Marathi"
+    lang_token: "<lang:mr>"
+    espeak_voice: "mr"
+    unicode_blocks:
+      - [0x0900, 0x097F]      # Devanagari
+    native_digits_zero_cp: 0x0966
+    currency:
+      INR: "रुपये"
+      INR_SINGULAR: "रुपया"
+      USD: "डॉलर"
+    percent_word: "टक्के"
+    decimal_word: "दशांश"
+    units:
+      kg: "किलोग्रॅम"
+      g: "ग्रॅम"
+      gm: "ग्रॅम"
+      mg: "मिलीग्रॅम"
+      km: "किलोमीटर"
+      m: "मीटर"
+      cm: "सेंटीमीटर"
+      ml: "मिलीलीटर"
+      l: "लिटर"
+      hrs: "तास"
+      hr: "तास"
+      min: "मिनिटे"
+      sec: "सेकंद"
+      "°C": "अंश सेल्सिअस"
+      C: "अंश सेल्सिअस"
+
+  ta:
+    name: "Tamil"
+    lang_token: "<lang:ta>"
+    espeak_voice: "ta"
+    unicode_blocks:
+      - [0x0B80, 0x0BFF]      # Tamil
+    native_digits_zero_cp: 0x0BE6
+    currency:
+      INR: "ரூபாய்"
+      INR_SINGULAR: "ரூபாய்"
+      USD: "டாலர்"
+    percent_word: "சதவீதம்"
+    decimal_word: "புள்ளி"
+    units:
+      kg: "கிலோகிராம்"
+      g: "கிராம்"
+      gm: "கிராம்"
+      mg: "மில்லிகிராம்"
+      km: "கிலோமீட்டர்"
+      m: "மீட்டர்"
+      cm: "சென்டிமீட்டர்"
+      ml: "மில்லிலிட்டர்"
+      l: "லிட்டர்"
+      hrs: "மணி நேரம்"
+      hr: "மணி நேரம்"
+      min: "நிமிடம்"
+      sec: "வினாடி"
+      "°C": "டிகிரி செல்சியஸ்"
+      C: "டிகிரி செல்சியஸ்"
+
+  te:
+    name: "Telugu"
+    lang_token: "<lang:te>"
+    espeak_voice: "te"
+    unicode_blocks:
+      - [0x0C00, 0x0C7F]      # Telugu
+    native_digits_zero_cp: 0x0C66
+    currency:
+      INR: "రూపాయలు"
+      INR_SINGULAR: "రూపాయి"
+      USD: "డాలర్"
+    percent_word: "శాతం"
+    decimal_word: "దశాంశం"
+    units:
+      kg: "కిలోగ్రామ్"
+      g: "గ్రామ్"
+      gm: "గ్రామ్"
+      mg: "మిల్లీగ్రామ్"
+      km: "కిలోమీటర్"
+      m: "మీటర్"
+      cm: "సెంటీమీటర్"
+      ml: "మిల్లీలీటర్"
+      l: "లీటర్"
+      hrs: "గంటలు"
+      hr: "గంట"
+      min: "నిమిషాలు"
+      sec: "సెకన్లు"
+      "°C": "డిగ్రీ సెల్సియస్"
+      C: "డిగ్రీ సెల్సియస్"

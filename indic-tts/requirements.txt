@@ -1,0 +1,16 @@
+# Pinned Phase 1 dependencies for IndicVoice data pipeline & offline tests.
+# Core audio/test packages match verified versions in backend/venv.
+numpy==2.4.6
+scipy==1.17.1
+soundfile==0.14.0
+pydub==0.25.1
+faster-whisper==1.2.1
+PyYAML==6.0.3
+imageio-ffmpeg==0.7.0
+pytest==8.3.4
+
+# Dataset download helpers (install into your training/prep venv when downloading corpora):
+huggingface-hub==1.33.0
+pyarrow==26.0.1
+tensorboard==2.22.0
+

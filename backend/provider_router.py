@@ -73,6 +73,8 @@ def _is_candidate_configured(kind: str, model_id: str, entry: dict[str, Any]) ->
 
     if model_id in (studio.TTS, studio.ASR):
         return False
+    if kind == "tts" and model_id == "indicvoice":
+        return _selected_provider("tts") == "indicvoice" and is_provider_configured(entry)
     if kind == "stt" and model_id == "groq":
         return is_provider_configured(entry) or bool(brain._secret("GROQ_API_KEY", brain.GROQ_KEY))
     if kind == "stt" and model_id == "local":

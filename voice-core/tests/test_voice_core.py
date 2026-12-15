@@ -1786,6 +1786,111 @@ async def test_production_mode_tenant_isolation_without_test_fallback():
             assert res_bad.status_code == 401
 
 
+@pytest.mark.asyncio
+async def test_consent_verified_and_wer_score_require_trusted_service(monkeypatch):
+    """Only trusted VoiceFlow backend service identity may supply consent_verified or wer_score."""
+    from unittest.mock import patch
+
+    monkeypatch.setattr(settings, "VOICEFLOW_SERVICE_TOKEN", "vf_trusted_service_tok_32chars_00")
+    sample_wav = _dummy_wav_bytes(1.0)
+    consent_wav = _dummy_wav_bytes(1.0)
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        files = {
+            "sample_audio": ("sample.wav", sample_wav, "audio/wav"),
+            "consent_audio": ("consent.wav", consent_wav, "audio/wav"),
+        }
+
+        # 1. Valid tenant API key WITHOUT X-VoiceFlow-Service-Token setting consent_verified=true -> 403
+        r_no_svc = await client.post(
+            "/v1/voices",
+            headers=AUTH_HEADERS,
+            files=files,
+            data={
+                "owner_id": "attacker_1",
+                "name": "Forged Consent",
+                "consent_json": json.dumps({"text": "यह मेरी आवाज़ है", "consent_verified": True}),
+            },
+        )
+        assert r_no_svc.status_code == 403
+
+        # 2. Valid tenant API key with WRONG X-VoiceFlow-Service-Token setting wer_score -> 403
+        r_bad_svc = await client.post(
+            "/v1/voices",
+            headers={**AUTH_HEADERS, "X-VoiceFlow-Service-Token": "wrong-service-token"},
+            files=files,
+            data={
+                "owner_id": "attacker_2",
+                "name": "Forged WER",
+                "consent_json": json.dumps({"text": "यह मेरी आवाज़ है", "wer_score": 0.01}),
+            },
+        )
+        assert r_bad_svc.status_code == 403
+
+        # 3. Direct indicvoice enrollment without service identity -> 403
+        r_indic_untrusted = await client.post(
+            "/v1/voices",
+            headers=AUTH_HEADERS,
+            files=files,
+            data={
+                "owner_id": "attacker_3",
+                "name": "Untrusted Indic",
+                "provider": "indicvoice",
+                "consent_json": json.dumps({"text": "यह मेरी आवाज़ है"}),
+            },
+        )
+        assert r_indic_untrusted.status_code == 403
+
+        # 4. Trusted backend service identity IS allowed to set consent_verified & wer_score + inspect GET/provider-call
+        svc_headers = {**AUTH_HEADERS, "X-VoiceFlow-Service-Token": "vf_trusted_service_tok_32chars_00"}
+        r_ok = await client.post(
+            "/v1/voices",
+            headers=svc_headers,
+            files=files,
+            data={
+                "owner_id": "owner_trusted",
+                "name": "Trusted Indic",
+                "provider": "indicvoice",
+                "consent_json": json.dumps({"text": "यह मेरी आवाज़ है", "consent_verified": True, "wer_score": 0.02}),
+            },
+        )
+        assert r_ok.status_code == 200
+        vid = r_ok.json()["voice_id"]
+
+        # GET /v1/voices/{id} & POST /v1/voices/{id}/provider-call enforce tenant auth & cross-tenant 403
+        assert (await client.get(f"/v1/voices/{vid}")).status_code == 401
+        r_get = await client.get(f"/v1/voices/{vid}", headers=AUTH_HEADERS)
+        assert r_get.status_code == 200
+        assert r_get.json()["consent_active"] is True
+
+        r_pc = await client.post(
+            f"/v1/voices/{vid}/provider-call",
+            headers=AUTH_HEADERS,
+            json={"call_type": "tts", "provider_name": "indicvoice", "latency_ms": 120, "input_units": 12, "success": True},
+        )
+        assert r_pc.status_code == 200
+        assert r_pc.json()["recorded"] is True
+
+        # Cross-tenant caller on GET & provider-call -> 403
+        from app.cli import async_create_tenant
+        other_t = await async_create_tenant(name="Other Tenant", tenant_id="other_tenant_neg")
+        other_hdrs = {"Authorization": f"Bearer {other_t['api_key']}"}
+        assert (await client.get(f"/v1/voices/{vid}", headers=other_hdrs)).status_code == 403
+        assert (await client.post(
+            f"/v1/voices/{vid}/provider-call",
+            headers=other_hdrs,
+            json={"call_type": "tts", "provider_name": "indicvoice", "latency_ms": 10, "input_units": 5, "success": True},
+        )).status_code == 403
+
+        # Revoke/delete cleans up and flips consent_active to False
+        assert (await client.delete(f"/v1/voices/{vid}", headers=AUTH_HEADERS)).status_code == 200
+        r_after = await client.get(f"/v1/voices/{vid}", headers=AUTH_HEADERS)
+        assert r_after.status_code == 200
+        assert r_after.json()["consent_active"] is False
+
+
+
 
 
 
