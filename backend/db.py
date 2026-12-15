@@ -1050,16 +1050,39 @@ def import_whatsapp_history(threads: list[dict]) -> int:
                 row["conv"] = conv_id
             # Older app sends lacked receipts. Attach an ID only for a single
             # successful matching message in the same WhatsApp timestamp second.
-            if conn.execute("SELECT 1 FROM messages WHERE conversation_id=? AND wa_id IS NULL LIMIT 1",
-                            (conv_id,)).fetchone():
-                conn.executemany(
-                    """UPDATE messages SET wa_id = :wa_id
-                       WHERE id = (SELECT MIN(id) FROM messages WHERE conversation_id = :conv AND wa_id IS NULL
-                           AND failed = 0 AND kind = :kind AND body = :body AND body != '[Purged: Retention policy]'
-                           AND (sender = :sender OR (sender = 'us' AND :sender = 'owner'))
-                           AND strftime('%s', created_at) = strftime('%s', :at) HAVING COUNT(*) = 1)
-                       AND NOT EXISTS (SELECT 1 FROM messages WHERE wa_id = :wa_id)""", rows,
-                )
+            null_rows = conn.execute(
+                """SELECT id, sender, kind, body, created_at
+                   FROM messages
+                   WHERE conversation_id = ? AND wa_id IS NULL AND failed = 0
+                     AND body != '[Purged: Retention policy]'""",
+                (conv_id,),
+            ).fetchall()
+            if null_rows:
+                by_sig: dict[tuple[str, str, str, int], list[int]] = {}
+                for nr in null_rows:
+                    try:
+                        nr_sec = int(_parse(nr["created_at"]).astimezone(timezone.utc).timestamp())
+                    except Exception:
+                        continue
+                    norm_sender = "owner" if nr["sender"] in ("us", "owner") else "them"
+                    sig = (norm_sender, nr["kind"], nr["body"], nr_sec)
+                    by_sig.setdefault(sig, []).append(nr["id"])
+                updates: list[tuple[str, int]] = []
+                for row in rows:
+                    try:
+                        row_sec = int(_parse(row["at"]).astimezone(timezone.utc).timestamp())
+                    except Exception:
+                        continue
+                    matches = by_sig.get((row["sender"], row["kind"], row["body"], row_sec), [])
+                    if len(matches) == 1:
+                        updates.append((row["wa_id"], matches[0]))
+                if updates:
+                    conn.executemany(
+                        """UPDATE messages SET wa_id = ?
+                           WHERE id = ? AND wa_id IS NULL
+                             AND NOT EXISTS (SELECT 1 FROM messages WHERE wa_id = ?)""",
+                        [(wa, mid, wa) for wa, mid in updates],
+                    )
             count = conn.executemany(
                 """INSERT INTO messages (conversation_id, sender, kind, body, wa_id, created_at, reply_status, imported, read)
                    VALUES (:conv,:sender,:kind,:body,:wa_id,:at,:status,1,1) ON CONFLICT(wa_id) DO NOTHING""", rows,

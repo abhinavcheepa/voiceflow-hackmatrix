@@ -1,0 +1,14 @@
+{
+  "id": "<YOUR_KAGGLE_USERNAME>/indicvoice-01-codec-encode",
+  "title": "IndicVoice 01 Codec Encode",
+  "code_file": "../../01_codec_encode.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_tpu": "false",
+  "enable_internet": "true",
+  "dataset_sources": ["<YOUR_KAGGLE_USERNAME>/indicvoice-hi-processed"],
+  "competition_sources": [],
+  "kernel_sources": []
+}

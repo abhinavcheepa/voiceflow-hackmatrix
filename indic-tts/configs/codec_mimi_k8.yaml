@@ -1,0 +1,25 @@
+# Locked Phase 3 Audio Codec Configuration (Approved by Owner)
+# Codec: Kyutai Mimi 24 kHz (CC-BY-4.0), K = 8 uniform RVQ codebooks @ 12.5 Hz
+
+codec:
+  name: "mimi"
+  repo_id: "kyutai/mimi"
+  licence: "CC-BY-4.0"
+  sample_rate: 24000
+  frame_rate_hz: 12.5
+  num_codebooks: 8
+  codebook_size: 2048
+  tokens_per_second: 100.0
+  layout: "uniform"
+
+encoding:
+  shard_size: 500
+  token_dtype: "int16"
+  splits:
+    - "train"
+    - "val"
+    - "test"
+  verify_shards: 50
+  seed: 42
+  smoke_max_utterances: 20
+  smoke_shard_size: 10

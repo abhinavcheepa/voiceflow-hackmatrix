@@ -1,0 +1,27 @@
+# Runtime & Memory Defaults for 12–16 GB Cloud GPUs (T4 / P100 / L4)
+# Referenced by Phase 3-5 notebooks and Phase 4 training configuration.
+
+runtime:
+  # 'auto' -> bf16 if torch.cuda.is_bf16_supported() else fp16 + GradScaler
+  precision: "auto"
+  seed: 42
+  num_workers: 2
+  pin_memory: true
+
+memory_16gb:
+  micro_batch_size: 8
+  grad_accum_steps: 4          # effective batch = 32 utterances
+  max_audio_seconds: 15.0
+  gradient_checkpointing: true
+
+checkpointing:
+  save_every_minutes: 15
+  save_on_validation: true
+  keep_last_n: 3
+  keep_best: true
+  resume: "auto"               # discovers newest checkpoint in persistent run dir
+
+smoke:
+  steps: 50
+  max_samples: 64
+  eval_every_steps: 25

@@ -1,0 +1,45 @@
+# Phase 6 Evaluation & Release Gate Thresholds (`stable` vs `experimental`)
+#
+# Justification against Open ASR (faster-whisper `small`) Baseline WER on Real Recordings:
+#   - On clean 24 kHz real Indic recordings, faster-whisper `small` exhibits nonzero
+#     baseline WER (~0.10-0.14 on Hindi Devanagari due to nukta/chandrabindu/halant spelling
+#     variants, ~0.16 on Marathi, and ~0.22-0.24 on agglutinative Dravidian scripts ta/te).
+#   - Allowing a +0.10 WER margin above real-recording ASR WER (`max_wer_margin_over_real`)
+#     catches genuine synthesis intelligibility regressions while avoiding false failures
+#     caused solely by Whisper script-orthography quirks.
+#   - Speaker similarity (`OpenSpeakerEmbedder` ECAPA-TDNN / Resemblyzer cosine) on real
+#     same-speaker utterance pairs averages ~0.72-0.85 mono-lingually and ~0.65-0.75
+#     cross-lingually, motivating the 0.68 / 0.62 gates below.
+
+mos:
+  min_listeners: 10
+  min_sentences_per_language: 20
+
+gates:
+  min_evaluated_utterances: 20
+  max_wer_margin_over_real: 0.10
+  min_speaker_cosine: 0.68
+  min_cross_lingual_speaker_cosine: 0.62
+
+languages:
+  hi:
+    baseline_real_asr_wer: 0.12
+    max_wer: 0.22
+    min_speaker_cosine: 0.68
+    min_cross_lingual_speaker_cosine: 0.62
+  mr:
+    baseline_real_asr_wer: 0.16
+    max_wer: 0.26
+    min_speaker_cosine: 0.68
+    min_cross_lingual_speaker_cosine: 0.62
+  ta:
+    baseline_real_asr_wer: 0.22
+    max_wer: 0.32
+    min_speaker_cosine: 0.66
+    min_cross_lingual_speaker_cosine: 0.60
+  te:
+    baseline_real_asr_wer: 0.24
+    max_wer: 0.34
+    min_speaker_cosine: 0.66
+    min_cross_lingual_speaker_cosine: 0.60
+

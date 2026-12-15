@@ -103,7 +103,7 @@ ALLOW_EXTERNAL_TTS = _allow_external_tts()
 
 # VOICE_PROVIDER must be explicitly configured; no silent default is permitted.
 # When unset in production (or set to "none"), VoiceFlow operates in text-only mode.
-VALID_PROVIDERS = frozenset({"", "edge", "cartesia", "sarvam", "magpie", "voicestudio", "none", "disabled", "text-only"})
+VALID_PROVIDERS = frozenset({"", "edge", "cartesia", "sarvam", "magpie", "voicestudio", "indicvoice", "none", "disabled", "text-only"})
 VOICE_PROVIDER = _current_provider()
 PROVIDER = VOICE_PROVIDER
 if PROVIDER not in VALID_PROVIDERS:
@@ -121,6 +121,7 @@ VOICE_SOURCE_KEY = "voice_source"  # "library" | "cloned"
 # words, the converter turns them into the owner's timbre.
 CLONE_PREFIX = "clone:"
 OMNI_PREFIX = "omni:"
+INDIC_PREFIX = "indic:"
 _OMNI_TENANT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 VOICE_GENDER_KEY = "voice_gender"  # "female" | "male"
 RATE_KEY = "voice_rate"
@@ -288,6 +289,8 @@ def voice_id() -> str:
     provider = _current_provider()
     if provider == studio.TTS:
         return db.get_setting("studio_voice_id") or "default"
+    if provider == "indicvoice":
+        return db.get_setting(VOICE_ID_KEY) or "default"
     chosen = db.get_setting(VOICE_ID_KEY) or os.getenv("VOICE_ID", "")
     if provider == SARVAM_MODEL:
         if chosen and (chosen.lower() in SARVAM_SPEAKERS or chosen.startswith((CLONE_PREFIX, OMNI_PREFIX))):
@@ -404,7 +407,7 @@ def select(voice_id: str, name: str) -> None:
             raise ValueError(reason or "OmniVoice voice does not exist or has been revoked.")
     db.set_setting(VOICE_ID_KEY, voice_id)
     db.set_setting(VOICE_NAME_KEY, name)
-    db.set_setting(VOICE_SOURCE_KEY, "cloned" if voice_id.startswith((CLONE_PREFIX, OMNI_PREFIX)) else "library")
+    db.set_setting(VOICE_SOURCE_KEY, "cloned" if voice_id.startswith((CLONE_PREFIX, OMNI_PREFIX, INDIC_PREFIX)) else "library")
     db.set_setting(VOICE_GENDER_KEY, "")  # re-derive for the new voice
     db.set_setting(VOICE_GENDER_KEY, gender(voice_id))
 
@@ -760,6 +763,8 @@ def _default_voice_for(provider: str, locale: str, vid: str = "") -> str:
         return (os.getenv("NVIDIA_MAGPIE_VOICE") or "Magpie-Multilingual.EN-US.Mia").strip()
     if provider == studio.TTS:
         return db.get_setting("studio_voice_id") or "default"
+    if provider == "indicvoice":
+        return db.get_setting(VOICE_ID_KEY) or "default"
     return "default"
 
 
@@ -807,7 +812,57 @@ async def _speak_with(
             raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Cartesia TTS connects to external cloud endpoints.")
         log.info("Reply synthesized using Cartesia voice: %s (locale: %s)", vid, locale)
         return await _timed_tts("cartesia", locale, _cartesia_speak(text, vid, locale))
+    if provider == "indicvoice":
+        return await _indic_speak(provider, text, vid, locale, prosody, "call", allow_fallback=allow_fallback)
     raise RuntimeError(f"Unreachable TTS provider: {provider!r}")
+
+
+async def _indic_speak(
+    provider: str,
+    text: str,
+    vid: str,
+    locale: str,
+    prosody: dict | None,
+    channel: str,
+    allow_fallback: bool = True,
+) -> bytes:
+    import cloning
+    import indicvoice_client
+
+    async def _fallback_base() -> bytes:
+        fb_provider = (
+            provider
+            if provider not in ("", "indicvoice", "none", "disabled", "text-only")
+            else (SARVAM_MODEL if os.getenv("SARVAM_API_KEY", "").strip() else EDGE_MODEL)
+        )
+        fb_vid = _default_voice_for(fb_provider, locale, vid)
+        return await _speak_with(fb_provider, text, fb_vid, locale, prosody, allow_fallback=True)
+
+    parsed_tenant, _ = indicvoice_client.parse_indic_voice_id(vid)
+    try:
+        wav = await _timed_tts(
+            "indicvoice",
+            locale,
+            indicvoice_client.synthesize(
+                text=text,
+                language=locale,
+                voice_id=vid,
+                tenant_id=parsed_tenant,
+                channel=channel,
+            ),
+        )
+    except indicvoice_client.IndicVoiceConsentError as err:
+        if "revoked" in err.reason.lower():
+            on_voice_removed(vid)
+        log.warning("IndicVoice consent failure (%s); NOT falling back silently", err.reason)
+        raise
+    except (indicvoice_client.IndicVoiceUnavailableError, asyncio.TimeoutError) as err:
+        log.warning("IndicVoice unavailable (%s); falling back to current/base provider", err)
+        if not allow_fallback:
+            raise
+        return await _fallback_base()
+
+    return cloning._wav_to_mp3(wav, strict=False)
 
 
 async def _omni_speak(
@@ -926,7 +981,16 @@ async def synthesize(text: str, language: str | None = None,
     if not active_provider or active_provider in ("none", "disabled", "text-only"):
         raise RuntimeError("TTS is disabled by configuration (VOICE_PROVIDER is unset or set to none/text-only). Operating in text-only mode.")
 
-    # OmniVoice, clone voices, and VoiceStudio skip the router (single path).
+    # OmniVoice, IndicVoice, clone voices, and VoiceStudio skip the router (single path).
+    if active_provider != studio.TTS and (active_provider == "indicvoice" or vid.startswith(INDIC_PREFIX)):
+        try:
+            audio = await _indic_speak(active_provider, text, vid, locale, effective_prosody, channel)
+            circuit_breaker.record_success()
+            return audio
+        except Exception:
+            circuit_breaker.record_failure()
+            raise
+
     if active_provider != studio.TTS and vid.startswith(OMNI_PREFIX):
         try:
             audio = await _omni_speak(active_provider, text, vid, locale, effective_prosody, channel)

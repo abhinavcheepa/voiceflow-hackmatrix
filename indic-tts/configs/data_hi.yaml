@@ -1,0 +1,109 @@
+# IndicVoice Phase 1 Data Pipeline Configuration
+# Config-driven schema: adding mr / ta / te in Phase 1b requires ONLY editing
+# `active_languages` (and adding source overrides if needed) without modifying code.
+
+seed: 42
+active_languages:
+  - hi
+
+audio:
+  target_sample_rate: 24000
+  channels: 1
+  sample_width_bytes: 2        # 16-bit signed PCM WAV
+  peak_normalize_dbfs: -1.0    # soft peak ceiling only when clipping would otherwise occur; preserves dynamic range
+  min_duration_sec: 3.0
+  max_duration_sec: 20.0
+
+vad:
+  frame_ms: 30
+  hop_ms: 10
+  energy_threshold_db: -38.0   # relative to clip peak speech RMS or absolute floor
+  abs_noise_floor_dbfs: -50.0
+  pad_ms: 120                  # keep 120 ms natural onset/offset padding around active speech
+  min_silence_split_ms: 250    # preferred pause duration when splitting segments > 20s
+
+filters:
+  min_chars_per_sec: 4.0       # catches empty/garbage transcripts or over-long silence
+  max_chars_per_sec: 28.0      # catches truncated audio or sped-up / noisy multi-speaker clips
+  min_snr_db: 12.0             # estimated speech-to-noise-floor ratio
+  max_clip_ratio: 0.002        # max fraction of samples >= 0.999 full scale
+  max_peak_abs: 0.9999
+  min_target_script_ratio: 0.65  # Unicode script check (language ID heuristic without external binary)
+  allow_latin_ratio_for_indic: 0.25  # permits brief loanwords/units like "AI", "kg", "1500"
+  min_asr_confidence: 0.70     # threshold when transcribing missing transcripts with open ASR
+  dedupe_by_normalized_text: true
+  dedupe_by_audio_sha256: true
+
+asr_fallback:
+  enabled: true
+  model_size: small
+  device: cpu
+  compute_type: int8
+  beam_size: 5
+
+splits:
+  train: 0.90
+  val: 0.05
+  test: 0.05
+  speaker_disjoint: true
+
+# Approved commercial-permissive sources ONLY.
+# Any dataset with CC-BY-SA, CC-BY-NC, or UNVERIFIED license is rejected by pipeline validation.
+sources:
+  indicvoices_r:
+    display_name: "AI4Bharat IndicVoices-R"
+    hf_repo_id: "ai4bharat/indicvoices_r"
+    licence: "CC-BY-4.0"
+    quality_tier: "high"
+    enabled: true
+    gated: true
+  common_voice:
+    display_name: "Mozilla Common Voice"
+    licence: "CC0-1.0"
+    quality_tier: "medium"
+    enabled: true
+    gated: false
+
+approved_licences:
+  - "CC-BY-4.0"
+  - "CC0-1.0"
+
+# Language specifications — Phase 1 activates only `hi`.
+# `mr`, `ta`, `te` are pre-declared here so enabling them later is a YAML-only change.
+language_specs:
+  hi:
+    name: "Hindi"
+    iso_639_1: "hi"
+    script_name: "Devanagari"
+    unicode_ranges:
+      - [0x0900, 0x097F]
+    whisper_language: "hi"
+    indicvoices_config: "Hindi"
+    common_voice_code: "hi"
+  mr:
+    name: "Marathi"
+    iso_639_1: "mr"
+    script_name: "Devanagari"
+    unicode_ranges:
+      - [0x0900, 0x097F]
+    whisper_language: "mr"
+    indicvoices_config: "Marathi"
+    common_voice_code: "mr"
+  ta:
+    name: "Tamil"
+    iso_639_1: "ta"
+    script_name: "Tamil"
+    unicode_ranges:
+      - [0x0B80, 0x0BFF]
+    whisper_language: "ta"
+    indicvoices_config: "Tamil"
+    common_voice_code: "ta"
+  te:
+    name: "Telugu"
+    iso_639_1: "te"
+    script_name: "Telugu"
+    unicode_ranges:
+      - [0x0C00, 0x0C7F]
+    whisper_language: "te"
+    indicvoices_config: "Telugu"
+    common_voice_code: "te"
