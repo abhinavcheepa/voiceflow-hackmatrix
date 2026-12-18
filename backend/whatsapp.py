@@ -343,7 +343,7 @@ async def handle(message: dict) -> None:
             db.opt_out(sender, reason=f"keyword: {incoming[:50]}")
             if dec.allowed:
                 receipt = await send_text(sender, opt_out.ACK_OPTOUT_TEXT)
-                db.add_message(sender, "us", "text", opt_out.ACK_OPTOUT_TEXT, name=name, language=language, wa_id=receipt_id(receipt))
+                db.add_message(sender, "us", "text", opt_out.ACK_OPTOUT_TEXT, name=name, language=language, wa_id=receipt_id(receipt), origin="ai")
                 db.log_decision(sender, "opt_out_ack", "allowed", "opt-out ACK sent to allowlisted sender")
                 log.info("[whatsapp:trace] send result: opt-out confirmation sent to %s", db.mask_phone(sender))
             else:
@@ -363,7 +363,7 @@ async def handle(message: dict) -> None:
             resub_dec = db.may_auto_reply(phone=sender, is_group=is_group_or_broadcast)
             if resub_dec.allowed:
                 receipt = await send_text(sender, opt_out.ACK_RESUBSCRIBE_TEXT)
-                db.add_message(sender, "us", "text", opt_out.ACK_RESUBSCRIBE_TEXT, name=name, language=language, wa_id=receipt_id(receipt))
+                db.add_message(sender, "us", "text", opt_out.ACK_RESUBSCRIBE_TEXT, name=name, language=language, wa_id=receipt_id(receipt), origin="ai")
                 db.log_decision(sender, "resubscribe_ack", "allowed", "resubscribe ACK sent to allowlisted sender")
                 log.info("[whatsapp:trace] send result: resubscribe confirmation sent to %s", db.mask_phone(sender))
             else:
@@ -410,7 +410,7 @@ async def handle(message: dict) -> None:
         # Logged on the thread so the owner sees the gap, with status chip instead of raw error text
         log.warning("[whatsapp:trace] send result: auto-reply failed for %s: %s", db.mask_phone(sender), describe(e))
         db.add_message(sender, "us", "text", "[Reply failed to send]",
-                       name=name, failed=True, reply_status="failed")
+                       name=name, failed=True, reply_status="failed", origin="ai")
 
 
 def describe(e: Exception) -> str:
@@ -447,7 +447,7 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
         if message_id:
             db.requeue_reply(message_id)  # the sweep answers it once the limit clears
             return
-        db.add_message(sender, "us", "text", f"[auto-reply rate-limited: {rate_err}]", name=name, failed=True, reply_status="failed")
+        db.add_message(sender, "us", "text", f"[auto-reply rate-limited: {rate_err}]", name=name, failed=True, reply_status="failed", origin="ai")
         return
 
     # Typing delay (default minimal 0.0-1.0s to avoid latency spikes; env-configurable)
@@ -478,9 +478,25 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
     tools_ctx = {"phone": sender, "name": name, "channel": "whatsapp", "agent_id": agent.get("id")}
     if tier in ("T2_GENERAL_FALLBACK", "T3_BUSINESS_REFUSAL", "T3_BUSINESS_REFUSAL_OFFLINE"):
         tools_ctx = None
+    tone_context = ""
+    try:
+        import tone_adapter
+        conv_tenant = "default"
+        norm_sender = db.normalize_phone(sender)
+        if norm_sender:
+            with db.connect() as conn:
+                trow = conn.execute(
+                    "SELECT COALESCE(tenant_id, 'default') AS tenant_id FROM conversations WHERE phone = ?",
+                    (norm_sender,),
+                ).fetchone()
+                if trow and trow["tenant_id"]:
+                    conv_tenant = trow["tenant_id"]
+        tone_context = tone_adapter.style_prompt_block(sender, tenant_id=conv_tenant)
+    except Exception:
+        tone_context = ""
     answer = await brain.reply(
         sender, incoming, customer=name, kb_context=kb_context,
-        prompt=brain.system_prompt(name, agent, brief["goal"]),
+        prompt=brain.system_prompt(name, agent, brief["goal"], tone_context=tone_context),
         tools_ctx=tools_ctx,
         agent_id=agent.get("id"),
     )
@@ -511,23 +527,23 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
             # Store the words, not the bytes — the dashboard shows the text
             # under the voice-note bubble.
             db.add_message(sender, "us", "voice", answer,
-                           seconds=_estimate_seconds(answer), name=name, language=language, reply_status="sent", wa_id=receipt_id(receipt))
+                           seconds=_estimate_seconds(answer), name=name, language=language, reply_status="sent", wa_id=receipt_id(receipt), origin="ai")
         except Exception as e:  # noqa: BLE001 - if TTS fails offline, fall back to text so customer receives reply
             log.warning("TTS failed for %s (%s); falling back to text reply", db.mask_phone(sender), e)
             try:
                 receipt = await send_text(sender, answer)
-                db.add_message(sender, "us", "text", answer, name=name, language=language, reply_status="sent", wa_id=receipt_id(receipt))
+                db.add_message(sender, "us", "text", answer, name=name, language=language, reply_status="sent", wa_id=receipt_id(receipt), origin="ai")
             except Exception as send_err:
                 log.warning("Send text failed for %s: %s", db.mask_phone(sender), send_err)
-                db.add_message(sender, "us", "text", answer, name=name, language=language, failed=True, reply_status="failed")
+                db.add_message(sender, "us", "text", answer, name=name, language=language, failed=True, reply_status="failed", origin="ai")
                 raise
     else:
         try:
             receipt = await send_text(sender, answer)
-            db.add_message(sender, "us", "text", answer, name=name, language=language, reply_status="sent", wa_id=receipt_id(receipt))
+            db.add_message(sender, "us", "text", answer, name=name, language=language, reply_status="sent", wa_id=receipt_id(receipt), origin="ai")
         except Exception as send_err:
             log.warning("Send text failed for %s: %s", db.mask_phone(sender), send_err)
-            db.add_message(sender, "us", "text", answer, name=name, language=language, failed=True, reply_status="failed")
+            db.add_message(sender, "us", "text", answer, name=name, language=language, failed=True, reply_status="failed", origin="ai")
             raise
 
     events.broadcast("message_update", {"phone": sender, "direction": "us", "name": name})

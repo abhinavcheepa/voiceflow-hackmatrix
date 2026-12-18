@@ -736,6 +736,32 @@ app.post("/sync", async (req, res) => {
   }
 });
 
+/** Deeper single-chat history pull (bounded <= 40 messages, direct chats only). */
+app.post("/sync-chat", async (req, res) => {
+  if (state.status !== "connected") return res.status(503).json({ error: "Link WhatsApp to sync chats." });
+  const rawPhone = String(req.body?.phone || "").trim();
+  if (!rawPhone || rawPhone.includes("@")) {
+    return res.status(400).json({ error: "Direct individual phone number is required" });
+  }
+  const parsedLimit = Number(req.body?.limit ?? 40);
+  const msgLimit = Math.min(40, Math.max(1, Number.isFinite(parsedLimit) ? Math.trunc(parsedLimit) : 40));
+  try {
+    const chatId = await resolveChatId(rawPhone);
+    const chat = await client.getChatById(chatId);
+    if (!chat) return res.status(404).json({ error: "Chat not found" });
+    const msgs = await chat.fetchMessages({ limit: msgLimit });
+    res.json({
+      threads: [{
+        ...await threadAddress(client, chat),
+        messages: msgs.map(historyMessage).filter(Boolean),
+      }],
+    });
+  } catch (e) {
+    log("sync-chat failed:", e);
+    res.status(502).json({ error: e.message, stack: String(e.stack || "").slice(0, 800) });
+  }
+});
+
 /** Diagnostic: what does WhatsApp actually give us for a given id? */
 app.get("/debug/contact/:id", async (req, res) => {
   try {

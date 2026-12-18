@@ -1081,22 +1081,33 @@ async def whatsapp_web_incoming(
     return {"ok": True}
 
 
-async def _store_chat_history(threads: list[dict]) -> dict:
+async def _store_chat_history(threads: list[dict], tasks: BackgroundTasks | None = None) -> dict:
     try:
-        count = await asyncio.to_thread(db.import_whatsapp_history, threads)
+        count, touched_phones = await asyncio.to_thread(db.import_whatsapp_history_detailed, threads)
     except (KeyError, TypeError, ValueError) as err:
         raise HTTPException(422, "Invalid WhatsApp history batch") from err
     if count:
         events.broadcast("message_update", {"history": True, "messages": count})
+    if touched_phones and tasks is not None:
+        try:
+            import tone_adapter
+            if tone_adapter.is_globally_enabled():
+                tasks.add_task(tone_adapter.maybe_refresh_for_phones, touched_phones)
+        except Exception as exc:
+            log.warning("tone history refresh schedule error: %s", type(exc).__name__)
     return {"threads": len(threads), "messages": count}
 
 
 @app.post("/api/whatsapp/web/history")
-async def whatsapp_web_history(threads: list[dict] = Body(embed=True), x_bridge_token: str | None = Header(default=None)) -> dict:
+async def whatsapp_web_history(
+    tasks: BackgroundTasks,
+    threads: list[dict] = Body(embed=True),
+    x_bridge_token: str | None = Header(default=None),
+) -> dict:
     _verify_bridge_token(x_bridge_token)
     if whatsapp.PROVIDER != "web":
         raise HTTPException(400, "WhatsApp Web history requires the web provider")
-    return await _store_chat_history(threads)
+    return await _store_chat_history(threads, tasks=tasks)
 
 
 @app.get("/api/whatsapp/status")
@@ -1293,7 +1304,7 @@ def auto_reply_thread(phone: str, enabled: bool = Body(..., embed=True), tenant_
 
 
 @app.post("/api/whatsapp/sync")
-async def whatsapp_sync(request: Request, chats: int = Body(20, embed=True, gt=0), messages: int = Body(10, embed=True, gt=0),
+async def whatsapp_sync(request: Request, tasks: BackgroundTasks, chats: int = Body(20, embed=True, gt=0), messages: int = Body(10, embed=True, gt=0),
                         full: bool = Body(False, embed=True)) -> dict:
     """Pull existing WhatsApp chats into the dashboard.
 
@@ -1313,7 +1324,7 @@ async def whatsapp_sync(request: Request, chats: int = Body(20, embed=True, gt=0
         if e.response.status_code == 503:
             raise HTTPException(503, e.response.json().get("error", "Chat import unavailable"))
         raise
-    return await _store_chat_history(threads)
+    return await _store_chat_history(threads, tasks=tasks)
 
 
 @app.post("/api/whatsapp/logout")
@@ -1325,15 +1336,219 @@ async def whatsapp_logout(tenant_id: str = Depends(auth.require_principal)) -> d
 
 
 @app.post("/api/whatsapp/send")
-async def whatsapp_send(to: str = Body(...), text: str = Body(...), tenant_id: str = Depends(auth.require_principal)) -> dict:
+async def whatsapp_send(
+    tasks: BackgroundTasks,
+    to: str = Body(...),
+    text: str = Body(...),
+    tenant_id: str = Depends(auth.require_principal),
+) -> dict:
     """Manual send from the dashboard — the owner taking over a thread."""
     try:
         result = await whatsapp.send_text(to, text)
     except RuntimeError as e:
         raise HTTPException(503, str(e))
-    db.add_message(to, "us", "text", text, wa_id=whatsapp.receipt_id(result))
+    db.add_message(to, "us", "text", text, wa_id=whatsapp.receipt_id(result), origin="human_dashboard")
     events.broadcast("message_update", {"phone": to, "direction": "us"})
+    try:
+        import tone_adapter
+        if tone_adapter.is_globally_enabled():
+            tasks.add_task(tone_adapter.maybe_refresh_for_phones, [to], tenant_id)
+    except Exception as exc:
+        log.warning("tone send refresh schedule error: %s", type(exc).__name__)
     return result
+
+
+@app.get("/api/whatsapp/tone-settings")
+def get_whatsapp_tone_settings(tenant_id: str = Depends(auth.require_principal)) -> dict:
+    import tone_adapter
+    return {
+        "enabled": tone_adapter.is_globally_enabled(),
+        "min_owner_messages": tone_adapter._min_owner_messages(),
+        "max_per_day": tone_adapter._max_per_day(),
+        "daily_used": tone_adapter._daily_count(),
+    }
+
+
+@app.put("/api/whatsapp/tone-settings")
+def update_whatsapp_tone_settings(
+    payload: dict = Body(...),
+    tenant_id: str = Depends(auth.require_principal),
+) -> dict:
+    import tone_adapter
+    if "enabled" in payload:
+        db.set_setting(tone_adapter.ADAPTIVE_TONE_SETTING, "on" if bool(payload["enabled"]) else "off")
+    if "min_owner_messages" in payload and payload["min_owner_messages"] is not None:
+        try:
+            n = max(1, min(50, int(payload["min_owner_messages"])))
+        except (TypeError, ValueError):
+            raise HTTPException(422, "min_owner_messages must be an integer")
+        db.set_setting(tone_adapter.MIN_MSGS_SETTING, str(n))
+    tone_adapter.invalidate_style_cache()
+    events.broadcast("status_change", {"adaptive_tone_enabled": tone_adapter.is_globally_enabled()})
+    return {
+        "enabled": tone_adapter.is_globally_enabled(),
+        "min_owner_messages": tone_adapter._min_owner_messages(),
+        "max_per_day": tone_adapter._max_per_day(),
+        "daily_used": tone_adapter._daily_count(),
+    }
+
+
+@app.get("/api/whatsapp/styles")
+def list_whatsapp_styles(tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    import tone_adapter
+    return tone_adapter.list_contact_styles(tenant_id=tenant_id)
+
+
+@app.get("/api/whatsapp/styles/{phone}")
+def get_whatsapp_contact_style(phone: str, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    import tone_adapter
+    norm = db.normalize_phone(phone)
+    if not norm or "@" in norm:
+        raise HTTPException(422, "Invalid direct phone number")
+    _, owner_cnt, _ = tone_adapter.fetch_owner_training_pairs(norm, tenant_id=tenant_id)
+    return {
+        "phone": norm,
+        "tenant_id": tenant_id,
+        "globally_enabled": tone_adapter.is_globally_enabled(),
+        "min_owner_messages": tone_adapter._min_owner_messages(),
+        "owner_message_count": owner_cnt,
+        "profile": tone_adapter.get_contact_style(norm, tenant_id=tenant_id),
+    }
+
+
+@app.put("/api/whatsapp/styles/{phone}")
+def update_whatsapp_contact_style(
+    phone: str,
+    payload: dict = Body(...),
+    tenant_id: str = Depends(auth.require_principal),
+) -> dict:
+    import tone_adapter
+    norm = db.normalize_phone(phone)
+    if not norm or "@" in norm:
+        raise HTTPException(422, "Invalid direct phone number")
+    saved = tone_adapter.update_contact_style_controls(
+        norm,
+        tenant_id=tenant_id,
+        enabled=payload.get("enabled") if "enabled" in payload else None,
+        locked=payload.get("locked") if "locked" in payload else None,
+        manual_override=payload.get("manual_override") if "manual_override" in payload else None,
+        formality=payload.get("formality") if "formality" in payload else None,
+        style_summary=payload.get("style_summary") if "style_summary" in payload else None,
+        address_form=payload.get("address_form") if "address_form" in payload else None,
+    )
+    return {"ok": True, "profile": saved}
+
+
+@app.delete("/api/whatsapp/styles/{phone}")
+def delete_whatsapp_contact_style(phone: str, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    import tone_adapter
+    norm = db.normalize_phone(phone)
+    if not norm or "@" in norm:
+        raise HTTPException(422, "Invalid direct phone number")
+    return {"ok": True, "deleted": tone_adapter.delete_contact_style(norm, tenant_id=tenant_id)}
+
+
+async def _maybe_deep_sync_contact(phone: str, limit: int = 40) -> dict:
+    """Pull up to `limit` historical messages for one direct contact, rate-limited to 1/hour."""
+    norm = db.normalize_phone(phone)
+    if not norm or "@" in norm or whatsapp.PROVIDER != "web" or db.is_opted_out(norm):
+        return {"synced": False, "reason": "ineligible"}
+    key = f"tone_deep_sync_at:{norm}"
+    now_ts = int(time.time())
+    try:
+        prev_ts = int(db.get_setting(key, "0") or "0")
+    except (TypeError, ValueError):
+        prev_ts = 0
+    if prev_ts > 0 and (now_ts - prev_ts) < 3600:
+        return {"synced": False, "reason": "rate_limited"}
+    try:
+        threads = await whatsapp_web.sync_chat(norm, limit=min(40, max(1, int(limit))))
+    except Exception as exc:
+        log.warning("single-chat deep sync failed for *%s: %s", norm[-4:], type(exc).__name__)
+        return {"synced": False, "reason": "bridge_unavailable"}
+    db.set_setting(key, str(now_ts))
+    if not threads:
+        return {"synced": True, "messages": 0}
+    try:
+        count, _ = await asyncio.to_thread(db.import_whatsapp_history_detailed, threads)
+    except Exception as exc:
+        log.warning("single-chat deep sync import failed for *%s: %s", norm[-4:], type(exc).__name__)
+        return {"synced": False, "reason": "import_failed"}
+    if count:
+        events.broadcast("message_update", {"history": True, "messages": count})
+    return {"synced": True, "messages": count}
+
+
+@app.post("/api/whatsapp/styles/{phone}/refresh")
+async def refresh_whatsapp_contact_style(
+    phone: str,
+    tenant_id: str = Depends(auth.require_principal),
+) -> dict:
+    import tone_adapter
+    norm = db.normalize_phone(phone)
+    if not norm or "@" in norm:
+        raise HTTPException(422, "Tone learning applies to direct individual chats only")
+    need = tone_adapter._min_owner_messages()
+    _, owner_cnt, _ = await asyncio.to_thread(
+        tone_adapter.fetch_owner_training_pairs, norm, tenant_id=tenant_id
+    )
+    deep_sync = None
+    if owner_cnt < need:
+        deep_sync = await _maybe_deep_sync_contact(norm, limit=40)
+        if deep_sync.get("synced"):
+            _, owner_cnt, _ = await asyncio.to_thread(
+                tone_adapter.fetch_owner_training_pairs, norm, tenant_id=tenant_id
+            )
+    try:
+        saved = await tone_adapter.refresh_contact_style(norm, tenant_id=tenant_id, force=True)
+    except tone_adapter.ToneBudgetError as exc:
+        raise HTTPException(429, str(exc))
+    except Exception as exc:
+        log.warning("tone refresh failed for *%s: %s", norm[-4:], type(exc).__name__)
+        raise HTTPException(503, f"Could not analyze contact tone: {type(exc).__name__}")
+    if not saved:
+        return {
+            "ok": False,
+            "detail": f"Need at least {need} eligible messages written by you in this chat (currently {owner_cnt}).",
+            "owner_message_count": owner_cnt,
+            "deep_sync": deep_sync,
+            "profile": tone_adapter.get_contact_style(norm, tenant_id=tenant_id),
+        }
+    return {"ok": True, "owner_message_count": owner_cnt, "deep_sync": deep_sync, "profile": saved}
+
+
+@app.post("/api/whatsapp/styles/{phone}/approve")
+def approve_whatsapp_contact_style(
+    phone: str,
+    tenant_id: str = Depends(auth.require_principal),
+) -> dict:
+    import tone_adapter
+    norm = db.normalize_phone(phone)
+    if not norm or "@" in norm:
+        raise HTTPException(422, "Invalid direct phone number")
+    saved = tone_adapter.approve_contact_style(norm, tenant_id=tenant_id)
+    if not saved:
+        raise HTTPException(404, "No tone profile found for this contact")
+    return {"ok": True, "profile": saved}
+
+
+@app.post("/api/whatsapp/styles/{phone}/preview")
+async def preview_whatsapp_contact_style(
+    phone: str,
+    payload: dict = Body(...),
+    tenant_id: str = Depends(auth.require_principal),
+) -> dict:
+    import tone_adapter
+    norm = db.normalize_phone(phone)
+    msg = (payload.get("message") or "").strip()
+    if not norm or "@" in norm:
+        raise HTTPException(422, "Invalid direct phone number")
+    if not msg:
+        raise HTTPException(422, "Preview message is required")
+    try:
+        return await tone_adapter.preview_contact_reply(norm, msg, tenant_id=tenant_id)
+    except Exception as exc:
+        raise HTTPException(503, f"Preview failed: {type(exc).__name__}")
 
 
 @app.get("/api/business/profile")

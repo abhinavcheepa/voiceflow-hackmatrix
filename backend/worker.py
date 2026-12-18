@@ -106,7 +106,7 @@ async def _process_job(job: dict) -> None:
                 return
 
             receipt = await whatsapp.send_text(payload["phone"], payload["text"])
-            db.add_message(payload["phone"], "us", "text", payload["text"], wa_id=whatsapp.receipt_id(receipt))
+            db.add_message(payload["phone"], "us", "text", payload["text"], wa_id=whatsapp.receipt_id(receipt), origin="ai")
 
         elif job_type == "reminder":
             import push
