@@ -97,6 +97,22 @@ async def start_sync() -> dict:
         return r.json()
 
 
+async def sync_chat(phone: str, limit: int = 40) -> list[dict]:
+    """Pull up to `limit` (<= 40) messages for a single direct WhatsApp contact."""
+    clean_phone = (phone or "").strip()
+    if not clean_phone or "@" in clean_phone:
+        raise ValueError("Direct individual phone number is required")
+    clamped = max(1, min(int(limit), 40))
+    async with httpx.AsyncClient(timeout=60) as client:
+        r = await client.post(
+            f"{get_bridge_url()}/sync-chat",
+            headers=_headers(),
+            json={"phone": clean_phone, "limit": clamped},
+        )
+        r.raise_for_status()
+        return r.json().get("threads", [])
+
+
 async def logout() -> None:
     async with httpx.AsyncClient(timeout=15) as client:
         await client.post(f"{get_bridge_url()}/logout", headers=_headers())
