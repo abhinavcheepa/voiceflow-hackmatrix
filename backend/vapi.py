@@ -106,6 +106,7 @@ def tools() -> list[dict]:
                     "type": "object",
                     "properties": {
                         "name": {"type": "string", "description": "Caller's name"},
+                        "item": {"type": "string", "description": "What is being booked or ordered"},
                         "slot": {"type": "string", "description": "Requested time, date or item"},
                     },
                     "required": ["slot"],

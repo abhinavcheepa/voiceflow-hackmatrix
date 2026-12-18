@@ -444,6 +444,9 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
     rate_err = rate_limiter.check(sender)
     if rate_err:
         log.warning("rate limit throttled reply to %s: %s", db.mask_phone(sender), rate_err)
+        if message_id:
+            db.requeue_reply(message_id)  # the sweep answers it once the limit clears
+            return
         db.add_message(sender, "us", "text", f"[auto-reply rate-limited: {rate_err}]", name=name, failed=True, reply_status="failed")
         return
 

@@ -184,7 +184,7 @@ def auth_bootstrap_status(tenant_id: str = "default") -> dict:
 
 @app.post("/api/auth/bootstrap", status_code=201)
 def auth_bootstrap(payload: BootstrapRequest, request: Request, response: Response) -> dict:
-    if auth._configured_api_token():
+    if auth._configured_api_token() or db.has_any_owner_credential():
         auth.require_auth(request)
     passphrase = (payload.passphrase or "").strip()
     if len(passphrase) < 12:
@@ -324,6 +324,7 @@ async def startup() -> None:
         if b_tok and len(b_tok) < 32:
             raise RuntimeError("FATAL: WA_BRIDGE_TOKEN is too weak (< 32 characters)! Backend refuses to start with an insecure token (fail-closed).")
     db.init()
+    db.fail_interrupted_targets()
     try:
         startup_purged = db.purge_old_non_allowed_messages()
         if startup_purged:
@@ -1871,7 +1872,7 @@ async def _run_campaign(campaign_id: int) -> None:
     Sequential on purpose: a parallel dialer on an unverified trunk is how you
     get rate-limited or flagged for spam on the first run.
     """
-    while (target := db.next_pending_target(campaign_id)):
+    while True:
         if not worker.automation_enabled():
             log.info("campaign %d paused: automation disabled globally", campaign_id)
             db.set_campaign_status(campaign_id, "paused")
@@ -1882,6 +1883,8 @@ async def _run_campaign(campaign_id: int) -> None:
         ).get("status") != "running":
             return  # stopped from the dashboard
 
+        if not (target := db.claim_next_target(campaign_id)):
+            break
         # ISSUE-15: Check suppression table before dialing
         if db.is_opted_out(target["phone"]):
             log.info("campaign %d: skipping target %s (suppressed/opted-out)", campaign_id, target["phone"])
@@ -2488,15 +2491,28 @@ def _save_report(msg: dict) -> None:
 
 def _run_tools(msg: dict) -> list[dict]:
     """Assistant-callable functions. Only what the demo needs, added on demand."""
+    import json as _json
+    import tools
+
+    phone = _caller(msg.get("call") or {})
     results = []
     for tc in msg.get("toolCallList", []):
         name = tc.get("name") or tc.get("function", {}).get("name", "")
         args = tc.get("arguments") or tc.get("function", {}).get("arguments") or {}
+        if isinstance(args, str):
+            try:
+                args = _json.loads(args)
+            except ValueError:
+                args = {}
         if name == "book_appointment":
             results.append({
                 "name": name,
                 "toolCallId": tc.get("id"),
-                "result": f"Booked for {args.get('slot', 'the requested slot')}.",
+                "result": tools.run(name, {
+                    "item": args.get("item") or "Appointment",
+                    "name": args.get("name"),
+                    "when": args.get("slot"),
+                }, {"channel": "call", "phone": None if phone == "unknown" else phone}),
             })
         else:
             results.append({"name": name, "toolCallId": tc.get("id"),

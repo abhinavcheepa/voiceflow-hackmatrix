@@ -118,7 +118,7 @@ flowchart LR
     H["🎙️ Caller / Owner Speech<br/>(STT Transcript)"] --> CTX{"Check Session Context<br/>tools_ctx (webcall.py)"}
 
     CTX -->|"tools_ctx is None<br/>(Untrusted)"| INJ["🚫 Structural Injection Guard<br/>Reject ALL tool_calls"]
-    CTX -->|"Customer Call<br/>owner = False"| CUST["👤 Customer Schemas<br/>• search_knowledge (KB + RAG)<br/>• book_appointment<br/>• escalate_to_human<br/>• check_stock / bills<br/>• transfer_to_agent (if squad)"]
+    CTX -->|"Customer Call<br/>owner = False"| CUST["👤 Customer Schemas<br/>• search_knowledge (KB + RAG)<br/>• book_appointment<br/>• escalate_to_human<br/>• check_stock<br/>• transfer_to_agent (if squad)"]
     CTX -->|"My Assistant<br/>owner = True (PIN verified)"| OWN["👑 Owner Copilot Schemas<br/>(owner_schemas_for_turn pruning)<br/>• send_whatsapp · send_bill<br/>• start_whatsapp_chat<br/>• auto_reply_settings<br/>• find_contact · recent_activity<br/>• create_bill / update_bill / add_stock_entry"]
 
     CUST & OWN --> LLM["🤖 brain._chat_once()<br/>LLM chooses tool + JSON args"]

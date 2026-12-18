@@ -1560,7 +1560,7 @@ _clean_reply = sanitize_output
 def _tool_schemas() -> list[dict]:
     import tools
 
-    return tools.SCHEMAS
+    return tools.schemas(None)
 
 
 def _chat_body(provider: dict, messages: list[dict], with_tools: bool | list[dict], is_owner: bool = False) -> dict:
@@ -1654,6 +1654,22 @@ async def _chat_once(messages: list[dict], with_tools: bool | list[dict], is_own
     last_turn_stats["llm_status"] = f"FAIL: {last[:40]}"
     log.error("LLM turn failed: %s", last)
     raise RuntimeError(f"All chat providers failed — {last}")
+
+
+async def _run_tool_calls(calls: list[dict], messages: list[dict], tools_ctx: dict) -> None:
+    """Run each requested tool and append its result for the model to speak from."""
+    import tools as tools_mod
+
+    for tc in calls:
+        fn = tc.get("function", {})
+        try:
+            args = json.loads(fn.get("arguments") or "{}")
+        except (ValueError, TypeError):
+            args = {}
+        result = tools_mod.run(fn.get("name", ""), args, tools_ctx)
+        if inspect.isawaitable(result):
+            result = await result
+        messages.append({"role": "tool", "tool_call_id": tc.get("id"), "content": result})
 
 
 # Agentic retrieval: the pre-fetched REFERENCE is a fast first guess, not the
@@ -1762,16 +1778,7 @@ async def reply(phone: str, message: str, history: list[dict] | None = None,
 
             # Run each requested tool and hand the results back for a spoken reply.
             messages.append(msg)  # the assistant message must precede its tool results
-            for tc in calls:
-                fn = tc.get("function", {})
-                try:
-                    args = json.loads(fn.get("arguments") or "{}")
-                except (ValueError, TypeError):
-                    args = {}
-                result = tools_mod.run(fn.get("name", ""), args, tools_ctx if tools_ctx is not None else {})
-                if inspect.isawaitable(result):
-                    result = await result
-                messages.append({"role": "tool", "tool_call_id": tc.get("id"), "content": result})
+            await _run_tool_calls(calls, messages, tools_ctx)
             # Leave the last round for a natural-language answer.
             if _round >= rounds - 2:
                 use_tools = False
@@ -1785,9 +1792,12 @@ async def reply(phone: str, message: str, history: list[dict] | None = None,
 _DEFAULT_REPLY_FN = reply
 
 
-async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False):
+async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False,
+                                 with_tools: bool | list[dict] = False,
+                                 tool_calls: list[dict] | None = None):
     """Stream sentence chunks from the primary or fallback LLM provider.
-    Yields clean sentence chunks suitable for sentence-chunked TTS.
+    Yields clean sentence chunks suitable for sentence-chunked TTS. Tools the
+    model asks for are appended to `tool_calls` once the stream is complete.
     """
     providers = chat_providers()
     last = "no chat provider configured"
@@ -1798,7 +1808,7 @@ async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False):
             continue
         url = f"{p['base']}/chat/completions"
         headers = {"Authorization": f"Bearer {p['key']}", "Content-Type": "application/json"}
-        body = _chat_body(p, messages, with_tools=False, is_owner=is_owner)
+        body = _chat_body(p, messages, with_tools=with_tools, is_owner=is_owner)
         body["stream"] = True
 
         try:
@@ -1810,6 +1820,7 @@ async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False):
 
                 buffer = ""
                 chunk_count = 0
+                calls: dict[int, dict] = {}  # a call's arguments arrive in fragments
                 abbrev_re = re.compile(r"\b(?:rs|dr|prof|mr|mrs|ms|vs|approx|min|sec|st|e\.g|i\.e)$|\d$", re.I)
 
                 async for line in response.aiter_lines():
@@ -1820,7 +1831,18 @@ async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False):
                         break
                     try:
                         parsed = json.loads(data_str)
-                        delta = parsed["choices"][0].get("delta", {}).get("content", "")
+                        choice = parsed["choices"][0].get("delta") or {}
+                        for tc in choice.get("tool_calls") or []:
+                            idx = tc.get("index")
+                            if idx is None:  # some providers send whole calls, unnumbered
+                                idx = len(calls) if tc.get("id") else max(len(calls) - 1, 0)
+                            call = calls.setdefault(idx, {"id": None, "type": "function",
+                                                        "function": {"name": "", "arguments": ""}})
+                            call["id"] = tc.get("id") or call["id"]
+                            fn = tc.get("function") or {}
+                            call["function"]["name"] += fn.get("name") or ""
+                            call["function"]["arguments"] += fn.get("arguments") or ""
+                        delta = choice.get("content", "")
                         if not delta:
                             continue
                         buffer += delta
@@ -1846,13 +1868,17 @@ async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False):
                     # Never yield an emoji-only or non-speech chunk
                     if rem_clean and re.search(r"[\w\u0900-\u097F]", rem_clean):
                         yield rem_clean
+                if tool_calls is not None:
+                    tool_calls.extend(calls[idx] for idx in sorted(calls))
                 return
         except Exception as e:
             last = f"{p['model']}: {type(e).__name__}: {e}"
             log.warning("Stream provider %s failed: %s", p["model"], last)
 
     # Fallback to non-streaming reply if streaming failed
-    text = await _chat_once(messages, with_tools=False, is_owner=is_owner)
+    text = await _chat_once(messages, with_tools=with_tools, is_owner=is_owner)
+    if tool_calls is not None:
+        tool_calls.extend(text.get("tool_calls") or [])
     content = sanitize_output(fix_gender((text.get("content") or "").strip(), gender), is_owner=is_owner)
     if content:
         yield content
@@ -1890,6 +1916,8 @@ async def reply_stream(phone: str, message: str, history: list[dict] | None = No
         system = f"{system_prompt(customer)}\n\n{gender_rule(gender)}\n\n{identity_rule()}"
     if kb_context:
         system = f"{system}\n\n{kb_context}"
+    if tools_ctx is not None:
+        system = f"{system}\n\n{LOOKUP_RULE}"
 
     try:
         import adaptive
@@ -1906,8 +1934,38 @@ async def reply_stream(phone: str, message: str, history: list[dict] | None = No
     ]
 
     is_owner = bool((tools_ctx or {}).get("owner"))
-    async for sentence in _stream_chat_sentences(messages, is_owner=is_owner):
-        yield sentence
+    import tools as tools_mod
+    use_tools = tools_mod.schemas(tools_ctx) if tools_ctx is not None else False
+    rounds = 4 if use_tools else 1
+    last_sigs = None
+    said_anything = False
+    for round_no in range(rounds):
+        calls: list[dict] = []
+        spoken = []
+        async for sentence in _stream_chat_sentences(messages, is_owner=is_owner,
+                                                     with_tools=use_tools, tool_calls=calls):
+            spoken.append(sentence)
+            said_anything = True
+            yield sentence
+        if not calls or tools_ctx is None or not use_tools:
+            if round_no and not said_anything:
+                # The call loop speaks its fallback line rather than leaving silence.
+                raise RuntimeError("model gave no spoken answer after its tools ran")
+            return
+        messages.append({"role": "assistant", "content": " ".join(spoken) or None, "tool_calls": calls})
+        sigs = [(c["function"]["name"], c["function"]["arguments"]) for c in calls]
+        if sigs == last_sigs:
+            # Asked for the same thing twice: don't run (or book) it again.
+            for c in calls:
+                messages.append({"role": "tool", "tool_call_id": c.get("id"),
+                                 "content": "Already done. Answer the caller now."})
+            use_tools = False
+        else:
+            await _run_tool_calls(calls, messages, tools_ctx)
+        last_sigs = sigs
+        # Leave the last round for a spoken answer.
+        if round_no >= rounds - 2:
+            use_tools = False
 
 
 # Script detection by Unicode block — good enough to label a conversation on the

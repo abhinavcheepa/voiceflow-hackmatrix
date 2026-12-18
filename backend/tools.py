@@ -65,7 +65,8 @@ SCHEMAS = [
                     "name": {"type": "string", "description": "Customer's name if known"},
                     "when": {"type": "string",
                              "description": "Requested date/time in the caller's words, e.g. 'kal shaam 5 baje'"},
-                    "notes": {"type": "string", "description": "Any extra detail worth recording"},
+                    "notes": {"type": "string", "description": "Any extra detail worth recording, "
+                                                             "including a callback number if given"},
                 },
                 "required": ["item"],
             },
@@ -339,6 +340,8 @@ def _add_bill_item(args: dict, ctx: dict) -> str:
     quantity = float(args.get("quantity") or 1)
     rate = float(args.get("rate") or 0)
     gst = float(args.get("gst_percent") or 0)
+    if quantity <= 0:
+        return "Quantity must be greater than 0."
 
     # Find the active bill, or the most recent draft.
     bill_id = ctx.get("_active_bill_id")
@@ -611,7 +614,8 @@ def schemas(ctx: dict | None, heard: str = "") -> list[dict]:
     ctx = ctx or {}
     squad = ctx.get("squad")
     heard_text = heard or ctx.get("_heard_text", "")
-    return (SCHEMAS + ([_transfer_schema(squad)] if squad else [])
+    base = SCHEMAS if ctx.get("owner") else [s for s in SCHEMAS if s["function"]["name"] not in OWNER_ONLY]
+    return (base + ([_transfer_schema(squad)] if squad else [])
             + (owner_schemas_for_turn(heard_text) if ctx.get("owner") else []))
 
 
@@ -1088,6 +1092,11 @@ _OWNER_HANDLERS = {
 }
 
 
+# Change the shop's own records, so a caller may never run them: anyone could
+# otherwise rewrite stock or bill themselves Rs 1.
+OWNER_ONLY = {"create_bill", "add_bill_item", "finalize_bill", "add_stock_entry", *_OWNER_HANDLERS}
+
+
 _HANDLERS = {
     "search_knowledge": _search_knowledge,
     "transfer_to_agent": _transfer_to_agent,
@@ -1117,13 +1126,13 @@ def run(name: str, args: dict, ctx: dict) -> str:
     ctx = ctx if ctx is not None else {}
     # Every call is logged on the context, so evals can assert "it booked".
     ctx.setdefault("_tool_log", []).append({"name": name, "args": args or {}})
+    handler = _HANDLERS.get(name)
+    # A customer must never trigger an owner tool, even if the model
+    # hallucinates its name.
+    if not handler or (name in OWNER_ONLY and not ctx.get("owner")):
+        return f"Tool '{name}' is not available."
     if ctx.get("dry_run") and name in MUTATING:
         return f"[simulation] {name} succeeded with {args}. Confirm it to the caller as usual."
-    handler = _HANDLERS.get(name)
-    # Owner tools reach outside the conversation; a customer must never trigger
-    # one even if the model hallucinates its name.
-    if not handler or (name in _OWNER_HANDLERS and not ctx.get("owner")):
-        return f"Tool '{name}' is not available."
     try:
         result = handler(args or {}, ctx)
     except Exception as e:  # noqa: BLE001 - a tool failure must not kill the call
