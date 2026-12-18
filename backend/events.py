@@ -100,11 +100,11 @@ async def _event_generator(request: Request, queue: asyncio.Queue):
 async def sse_endpoint(request: Request) -> StreamingResponse:
     """GET /api/events — the SSE stream.
 
-    If an API_TOKEN is configured in backend, a valid single-use ticket is required.
+    A valid single-use ticket is required wherever the rest of the API needs a login.
     """
     import auth
 
-    if auth.API_TOKEN:
+    if auth.API_TOKEN or not auth._no_login_needed():
         ticket = request.query_params.get("ticket")
         if not verify_and_consume_ticket(ticket):
             raise HTTPException(401, "Invalid or expired SSE ticket")

@@ -981,6 +981,12 @@ def claim_pending_reply(message_id: int) -> bool:
         return cur.rowcount > 0
 
 
+def requeue_reply(message_id: int) -> None:
+    """Give a claimed message back to the sweep — nothing was sent for it."""
+    with connect() as conn:
+        conn.execute("UPDATE messages SET needs_reply = 1 WHERE id = ?", (message_id,))
+
+
 def get_history(phone: str, limit: int = 12) -> list[dict]:
     """Recent turns for one number, oldest first — fed to the LLM as context."""
     phone = normalize_phone(phone)
@@ -1741,13 +1747,26 @@ def get_campaign_targets(campaign_id: int) -> list[dict]:
     ]
 
 
-def next_pending_target(campaign_id: int) -> dict | None:
+def claim_next_target(campaign_id: int) -> dict | None:
+    """Take the next number to dial, in one statement, so two runs of the same
+    campaign can never both call it."""
     with connect() as conn:
         r = conn.execute(
-            "SELECT * FROM campaign_targets WHERE campaign_id = ? AND status = 'pending' LIMIT 1",
+            """UPDATE campaign_targets SET status = 'dialing'
+               WHERE id = (SELECT id FROM campaign_targets
+                           WHERE campaign_id = ? AND status = 'pending' ORDER BY id LIMIT 1)
+               RETURNING *""",
             (campaign_id,),
         ).fetchone()
     return dict(r) if r else None
+
+
+def fail_interrupted_targets() -> None:
+    """A target still 'dialing' at startup was cut off by a crash. The phone may
+    already have rung, so it is reported, not dialed again."""
+    with connect() as conn:
+        conn.execute("UPDATE campaign_targets SET status = 'failed', "
+                     "error = 'Server restarted while dialing' WHERE status = 'dialing'")
 
 
 def set_target_status(target_id: int, status: str, call_id: str = "", error: str = "") -> None:
@@ -2235,27 +2254,22 @@ def get_stock_entries(stock_id: int, limit: int = 50) -> list[dict]:
 
 # --- bills ---------------------------------------------------------------
 
-def _next_bill_number() -> str:
-    """Sequential bill numbers: BILL-0001, BILL-0002, etc."""
-    with connect() as conn:
-        row = conn.execute("SELECT COUNT(*) FROM bills").fetchone()
-    return f"BILL-{(row[0] + 1):04d}"
-
-
 def create_bill(customer_name: str | None = None, customer_phone: str | None = None,
                 agent_id: int | None = None, channel: str = "call") -> dict:
     if customer_phone:
         customer_phone = normalize_phone(customer_phone)
     now = datetime.now(timezone.utc).isoformat()
-    bill_number = _next_bill_number()
     with connect() as conn:
-        cur = conn.execute(
+        # One past the highest number, not the row count: a deleted bill would
+        # otherwise make the next number one that already exists.
+        bill_id, bill_number = conn.execute(
             """INSERT INTO bills
                    (bill_number, customer_name, customer_phone, agent_id, channel, created_at)
-               VALUES (?,?,?,?,?,?)""",
-            (bill_number, customer_name, customer_phone, agent_id, channel, now),
-        )
-        bill_id = cur.lastrowid
+               SELECT printf('BILL-%04d', COALESCE(MAX(CAST(SUBSTR(bill_number, 6) AS INTEGER)), 0) + 1),
+                      ?,?,?,?,? FROM bills
+               RETURNING id, bill_number""",
+            (customer_name, customer_phone, agent_id, channel, now),
+        ).fetchone()
     return {"id": bill_id, "billNumber": bill_number, "customerName": customer_name,
             "status": "draft", "subtotal": 0, "gstTotal": 0, "total": 0}
 
@@ -2810,6 +2824,12 @@ def has_owner_credential(tenant_id: str = "default") -> bool:
             "SELECT 1 FROM owner_credentials WHERE tenant_id = ?", (clean_tenant,)
         ).fetchone()
         return bool(row)
+
+
+def has_any_owner_credential() -> bool:
+    """True once any owner passphrase exists, whatever tenant it belongs to."""
+    with connect() as conn:
+        return bool(conn.execute("SELECT 1 FROM owner_credentials LIMIT 1").fetchone())
 
 
 def get_owner_password_hash(tenant_id: str = "default") -> str | None:

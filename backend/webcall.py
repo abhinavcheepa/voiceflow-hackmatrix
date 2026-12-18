@@ -689,8 +689,6 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
         b_name = session.agent.get("business_name") or BUSINESS_NAME
         preroute = identity_guard.check_identity_preroute(heard, business_name=b_name, language=session.language)
         if preroute:
-            session.add("user", heard)
-            session.add("assistant", preroute)
             await speak(ws, session, preroute, stt_ms=stt_ms)
             return
 
@@ -719,10 +717,12 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
                 agent_info = db.get_agent(agent_id) if hasattr(db, "get_agent") else None
                 agent_facts = (agent_info.get("facts") if isinstance(agent_info, dict) else []) or []
                 if rag.is_business_query(retrieval_query, facts=agent_facts):
-                    tools_ctx = None
+                    # Tools stay on: "kal 5 baje book karo" lands here too, and
+                    # a customer's tools can only search, book or escalate.
                     kb_context = (
-                        "RULE R1: The caller asked a specific business detail not found in reference documents. "
-                        "Politely state that you will confirm with the owner and never invent facts."
+                        "RULE R1: If the caller asked for a business detail, it was not found in reference documents. "
+                        "Unless a tool gives the answer, politely state that you will confirm with the owner "
+                        "and never invent facts."
                     )
         prompt = session.prompt
         if session.assistant and (p := tools_ctx.get("_pending")):
@@ -738,6 +738,11 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
                                                prompt=prompt, kb_context=kb_context,
                                                tools_ctx=tools_ctx, agent_id=agent_id)
             await speak_stream(ws, session, sentence_gen, stt_ms=stt_ms)
+            # Handoff: the old agent has said "connecting you"; the new one picks up
+            # with the same history, so the caller never repeats themselves.
+            if (target := tools_ctx.get("_handoff")) and session.switch_agent(target):
+                await ws.send_json({"type": "handoff", "agent": session.agent.get("name")})
+                await speak(ws, session, session.greeting)
             return
 
         answer = await brain.reply("", heard, history=history_turns,
@@ -780,9 +785,3 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
         answer = f"{done[-1]} {answer}"
 
     await speak(ws, session, answer, stt_ms=stt_ms)
-
-    # Handoff: the old agent has said "connecting you"; the new one picks up
-    # with the same history, so the caller never repeats themselves.
-    if (target := tools_ctx.get("_handoff")) and session.switch_agent(target):
-        await ws.send_json({"type": "handoff", "agent": session.agent.get("name")})
-        await speak(ws, session, session.greeting)

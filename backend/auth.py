@@ -41,6 +41,11 @@ def _is_dev_open() -> bool:
     return (ENV or "").strip().lower() == "development" and not IS_PROD
 
 
+def _no_login_needed() -> bool:
+    """Development without an API_TOKEN is open only until an owner passphrase exists."""
+    return _is_dev_open() and not db.has_any_owner_credential()
+
+
 if not _is_dev_open() and not API_TOKEN:
     log.warning("CRITICAL: ENV=%s (non-development) but API_TOKEN is empty! All protected routes will reject requests.", ENV)
 
@@ -281,10 +286,10 @@ def verify_media_signature(request: Request, path: str) -> str | None:
 
 def check_auth(request: Request) -> bool:
     configured = _configured_api_token()
-    if not configured:
+    if not configured and not db.has_any_owner_credential():
         return True
     token = _extract_token(request)
-    if token and hmac.compare_digest(token, configured):
+    if token and configured and hmac.compare_digest(token, configured):
         return True
     # The dashboard exchanges the owner's credential for a revocable session.
     # Tenant-specific sessions retain their existing non-owner privileges.
@@ -310,7 +315,7 @@ def require_principal(request: Request) -> str:
     if cookie_tenant is not None:
         return cookie_tenant
     if not configured:
-        if _is_dev_open():
+        if _no_login_needed():
             return get_tenant_id(request)
         raise HTTPException(status_code=401, detail="Production server requires API_TOKEN")
     raise HTTPException(status_code=401, detail="Missing or invalid API token")
@@ -378,8 +383,9 @@ class TokenAuthMiddleware(BaseHTTPMiddleware):
 
         configured = _configured_api_token()
 
-        # Unless ENV is explicitly 'development', fail closed when API_TOKEN is unset (allow bootstrapped owner session only)
-        if not _is_dev_open() and not configured and path.startswith("/api"):
+        # Without an API_TOKEN, only a bootstrapped owner session gets in (or anyone,
+        # in explicit development before an owner exists)
+        if not configured and path.startswith("/api") and not _no_login_needed():
             if cookie_record is not None:
                 return await call_next(request)
             if token and verify_session_token(token) is not None:
