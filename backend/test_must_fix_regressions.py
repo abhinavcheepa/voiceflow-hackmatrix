@@ -173,7 +173,7 @@ def test_rate_limited_reply_is_sent_by_the_sweep(monkeypatch):
 def test_owner_passphrase_closes_dev_mode():
     owner, stranger = TestClient(main.app), TestClient(main.app)
     assert stranger.get("/api/bills").status_code == 200  # development, no owner yet
-    assert owner.post("/api/auth/bootstrap", json={"passphrase": PASS}).status_code == 201
+    assert owner.post("/api/auth/bootstrap", json={"username": "owner", "passphrase": PASS}).status_code == 201
     assert stranger.post("/api/auth/bootstrap", json={"passphrase": PASS, "tenant_id": "evil"}).status_code == 401
     assert not db.has_owner_credential("evil")
     for path in ("/api/bills", "/api/analytics", "/api/events"):

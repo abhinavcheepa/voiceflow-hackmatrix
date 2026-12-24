@@ -151,7 +151,7 @@ def test_caddy_peer_docker_ip_cannot_grant_owner_without_session_token(monkeypat
         headers=headers_caddy
     )
     assert res_no_token.status_code == 403
-    assert "session token" in res_no_token.json()["detail"].lower()
+    assert "owner login" in res_no_token.json()["detail"].lower()
 
     # 2. Requesting mode=assistant with invalid token -> 403 Forbidden
     res_bad_token = client.post(
@@ -208,7 +208,7 @@ def test_loopback_owner_shortcut_requires_loopback_host_header(monkeypatch):
     # Peer is 127.0.0.1 (local client), no XFF, but Host header is spoofed/rebinding
     res = client.post("/api/web-call/ticket?mode=assistant", headers={"Host": "example.com"})
     assert res.status_code == 403
-    assert "session token" in res.json()["detail"].lower()
+    assert "owner login" in res.json()["detail"].lower()
 
 
 def test_total_storage_cap_exceeded_returns_507(monkeypatch, auth_headers):
@@ -267,7 +267,7 @@ def test_production_loopback_excludes_testclient_and_testserver(monkeypatch):
     with patch("webcall_gate.get_real_client_ip", return_value="127.0.0.1"):
         res = client.post("/api/web-call/ticket?mode=assistant")
         assert res.status_code == 403
-        assert "session token" in res.json()["detail"].lower()
+        assert "owner login" in res.json()["detail"].lower()
 
         # True loopback Host 127.0.0.1 is accepted
         res_ok = client.post("/api/web-call/ticket?mode=assistant", headers={"Host": "127.0.0.1"})

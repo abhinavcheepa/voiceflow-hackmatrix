@@ -53,7 +53,9 @@ def omni_live_env(tmp_path, monkeypatch):
     monkeypatch.setattr(whatsapp, "rate_limiter", whatsapp.WhatsAppRateLimiter())
     omnivoice_preview.last_result.update({"ok": None, "error": None, "elapsed_ms": None, "at": None})
 
-    tenant = "tenant_a"
+    # The live tests authenticate with the shared API_TOKEN owner (resolves to the
+    # default workspace), so the voice must live under the default tenant too.
+    tenant = "default"
     vid = str(uuid4())
     folder = omnivoice_preview._private_dir(tenant)
     (folder / f"{vid}.wav").write_bytes(_make_wav())
@@ -213,10 +215,7 @@ async def test_omnivoice_timeout_falls_back_with_reason(omni_live_env, monkeypat
 def test_select_rejects_revoked_and_missing_and_revoke_clears_and_benchmark(omni_live_env, monkeypatch):
     uid = omni_live_env["uuid"]
     omni_id = omni_live_env["omni_id"]
-    headers = {
-        "Authorization": "Bearer omni-live-test-token-32-chars-min",
-        "X-Tenant-ID": omni_live_env["tenant"],
-    }
+    headers = {"Authorization": "Bearer omni-live-test-token-32-chars-min"}
     client = TestClient(main.app)
 
     # Usable voice succeeds in select() and persists

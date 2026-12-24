@@ -71,8 +71,10 @@ def test_omnivoice_requires_auth_in_all_envs(omni_client, monkeypatch, env_name)
 
 
 def test_omnivoice_tenant_isolation_and_auth(omni_client, monkeypatch, tmp_path):
-    headers_a = {"Authorization": "Bearer omni-test-token-32-chars-minimum", "X-Tenant-ID": "tenant_a"}
-    headers_b = {"Authorization": "Bearer omni-test-token-32-chars-minimum", "X-Tenant-ID": "tenant_b"}
+    # Real per-business sessions (not the shared API_TOKEN): require_strict_principal
+    # resolves each to its own tenant, so OmniVoice storage stays isolated per business.
+    headers_a = {"Authorization": f"Bearer {auth.issue_session('tenant_a')[0]}"}
+    headers_b = {"Authorization": f"Bearer {auth.issue_session('tenant_b')[0]}"}
 
     r = omni_client.get("/api/voice/omnivoice", headers=headers_a)
     assert r.status_code == 200
@@ -411,5 +413,7 @@ def test_hindi_compound_digits_and_multilingual_external_stt_fallback(omni_clien
     lib_resp = omni_client.get("/api/voice/library", headers=headers)
     assert lib_resp.status_code == 200, lib_resp.text
     ids_a = {item["id"] for item in lib_resp.json()}
-    assert any(i.startswith("omni:tenant_a:") for i in ids_a)
+    # This test authenticates with the shared API_TOKEN owner, which resolves to the
+    # default workspace; cross-tenant isolation is covered by the session-based test above.
+    assert any(i.startswith("omni:default:") for i in ids_a)
     assert not any(i.startswith("omni:tenant_b:") for i in ids_a)

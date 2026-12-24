@@ -109,6 +109,17 @@ def isolate_auth_and_voice_state(monkeypatch):
     for flag in ("ALLOW_EXTERNAL_STT", "ALLOW_EXTERNAL_LLM", "ALLOW_EXTERNAL_TTS", "ALLOW_EXTERNAL_TELEPHONY"):
         monkeypatch.delenv(flag, raising=False)
         monkeypatch.setattr(outbound_http, flag, False)
+    # _current_provider() reads a 'voice_provider' override from the DB before the
+    # VOICE_PROVIDER env default; test_models_hub (and the provider endpoints) persist
+    # one into the shared session DB, so clear it so each test starts from the env default.
+    # test_models_hub persists a 'voice_provider' override into the shared session DB;
+    # _current_provider() reads it before the env default, so clear it between tests to
+    # stop the provider leaking into later voice tests.
+    import db
+    try:
+        db.set_setting("voice_provider", "")
+    except Exception:
+        pass
     yield
     voice.circuit_breaker = orig_cb
     vapi.outbound_rate_limiter.reset()

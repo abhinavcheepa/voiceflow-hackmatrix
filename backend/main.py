@@ -1220,7 +1220,10 @@ def call_detail(call_id: str, tenant_id: str = Depends(auth.require_principal)) 
 
 def _call_file(call_id: str, ext: str, tenant_id: str) -> str:
     owner = db.get_call_owner(call_id)
-    if owner is not None and owner != tenant_id:
+    # Fail closed: the request is already routed to this tenant's own DB file, so a
+    # call missing from it (owner is None) belongs to another business — never serve
+    # its file from the shared recordings dir just because the file happens to exist.
+    if owner != tenant_id:
         raise HTTPException(404, "No such recording")
     try:
         p = recording.path(call_id, ext)
@@ -2247,7 +2250,9 @@ def play_cloned_audio(filename: str, tenant_id: str = Depends(auth.require_media
     if not filename or "/" in filename or "\\" in filename or ".." in filename or Path(filename).name != filename:
         raise HTTPException(400, "Invalid filename")
     owner = db.get_cloned_audio_owner(filename)
-    if owner is not None and owner != tenant_id:
+    # Fail closed: a file missing from this tenant's own DB (owner is None) belongs to
+    # another business — never serve it from the shared clones dir just because it exists.
+    if owner != tenant_id:
         raise HTTPException(404, "Audio file not found")
     base_dir = cloning.CLONED_AUDIO_DIR.resolve()
     path = (base_dir / filename).resolve()

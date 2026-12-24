@@ -19,7 +19,7 @@ def test_canonical_wa_bridge_token_accepted(monkeypatch):
     monkeypatch.delenv("BRIDGE_SECRET", raising=False)
 
     payload = {"id": "msg_001", "from": "919999900001", "type": "text", "text": "hello"}
-    res = client.post("/api/whatsapp/web/incoming", json=payload, headers={"X-Bridge-Token": token})
+    res = client.post("/api/whatsapp/web/incoming", json=payload, headers={"X-Bridge-Token": token, "X-Tenant-Id": "default"})
     assert res.status_code == 200
     assert res.json() == {"ok": True}
 
@@ -30,7 +30,7 @@ def test_deprecated_bridge_secret_accepted_with_warning(monkeypatch, caplog):
     monkeypatch.setenv("BRIDGE_SECRET", secret)
 
     payload = {"id": "msg_002", "from": "919999900001", "type": "text", "text": "hello"}
-    res = client.post("/api/whatsapp/web/incoming", json=payload, headers={"X-Bridge-Token": secret})
+    res = client.post("/api/whatsapp/web/incoming", json=payload, headers={"X-Bridge-Token": secret, "X-Tenant-Id": "default"})
     assert res.status_code == 200
     assert res.json() == {"ok": True}
 

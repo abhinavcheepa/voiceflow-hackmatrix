@@ -158,6 +158,7 @@ class FakeWS:
         if headers:
             h.update(headers)
         self.headers = h
+        self.cookies = {}
         self._first = first
 
     async def receive_json(self):
