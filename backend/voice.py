@@ -91,6 +91,14 @@ def _allow_external_tts() -> bool:
 
 
 def _current_provider() -> str:
+    # Per-tenant DB override lets each business pick its provider from the UI;
+    # falls back to the VOICE_PROVIDER env default when unset.
+    try:
+        saved = (db.get_setting("voice_provider") or "").strip().lower()
+        if saved and saved in VALID_PROVIDERS:
+            return saved
+    except Exception:
+        pass
     env_val = os.getenv("VOICE_PROVIDER", "").strip().lower()
     if "VOICE_PROVIDER" in globals() and env_val != VOICE_PROVIDER:
         return env_val
@@ -328,11 +336,13 @@ def _omni_status(vid: str) -> tuple[bool, str | None]:
 
 def profile() -> dict:
     vid = voice_id()
+    prov = _current_provider()
     omni_ready, omni_last_err = _omni_status(vid)
-    if PROVIDER == studio.TTS:
+    providers = ["edge", "sarvam", "cartesia", "voicestudio"]
+    if prov == studio.TTS:
         return {"voiceId": vid, "name": db.get_setting("studio_voice_name") or "Engine default",
                 "source": "studio", "ready": True, "cloned": False, "configured": True,
-                "provider": PROVIDER, "canClone": True, "cloneMissing": None, "gender": gender(),
+                "provider": prov, "providers": providers, "canClone": True, "cloneMissing": None, "gender": gender(),
                 "omniReady": omni_ready, "omniLastError": omni_last_err, **tuning()}
     source = db.get_setting(VOICE_SOURCE_KEY)
     return {
@@ -342,10 +352,11 @@ def profile() -> dict:
         "ready": bool(vid),
         "cloned": source == "cloned",
         "configured": configured(),
-        "provider": PROVIDER,
-        "canClone": bool(API_KEY) if PROVIDER == "cartesia" else _clone_missing() is None,
+        "provider": prov,
+        "providers": providers,
+        "canClone": bool(API_KEY) if prov == "cartesia" else _clone_missing() is None,
         # Why local cloning can't run yet (what to install), or None.
-        "cloneMissing": None if PROVIDER == "cartesia" else _clone_missing(),
+        "cloneMissing": None if prov == "cartesia" else _clone_missing(),
         "cloneLastError": _clone_last_error(),
         "omniReady": omni_ready,
         "omniLastError": omni_last_err,
@@ -1173,6 +1184,19 @@ async def _edge_speak(text: str, vid: str, locale: str, prosody: dict | None = N
     raise RuntimeError(f"Edge TTS returned no audio after {len(attempts)} tries — {last}")
 
 
+# One pooled HTTP client for cloud TTS, created lazily inside the event loop, so
+# each synth reuses a kept-alive connection instead of a fresh TLS handshake
+# (~100-300ms per call). Not explicitly closed: the pool lives for the process.
+_tts_client: "httpx.AsyncClient | None" = None
+
+
+def _tts_http() -> "httpx.AsyncClient":
+    global _tts_client
+    if _tts_client is None or _tts_client.is_closed:
+        _tts_client = httpx.AsyncClient(timeout=TTS_TIMEOUT)
+    return _tts_client
+
+
 async def _sarvam_speak(text: str, vid: str, locale: str, prosody: dict | None = None) -> bytes:
     """Synthesize fluent Hindi/Indic speech via Sarvam AI Bulbul v3 (MP3)."""
     if not _allow_external_tts():
@@ -1202,19 +1226,18 @@ async def _sarvam_speak(text: str, vid: str, locale: str, prosody: dict | None =
     last: Exception | None = None
     for attempt in range(2):
         try:
-            async with httpx.AsyncClient(timeout=TTS_TIMEOUT) as client:
-                r = await client.post(url, json=payload, headers=headers)
-                if r.status_code != 200:
-                    raise RuntimeError(f"Sarvam TTS error: HTTP {r.status_code} {r.text[:160]}")
-                audios = r.json().get("audios") or []
-                if not audios:
-                    raise RuntimeError("Sarvam TTS returned empty audio list")
-                audio_bytes = base64.b64decode(audios[0])
-                if len(text) <= 180:
-                    if len(_PHRASE_CACHE) >= _MAX_PHRASE_CACHE:
-                        _PHRASE_CACHE.pop(next(iter(_PHRASE_CACHE)))
-                    _PHRASE_CACHE[cache_key] = audio_bytes
-                return audio_bytes
+            r = await _tts_http().post(url, json=payload, headers=headers)
+            if r.status_code != 200:
+                raise RuntimeError(f"Sarvam TTS error: HTTP {r.status_code} {r.text[:160]}")
+            audios = r.json().get("audios") or []
+            if not audios:
+                raise RuntimeError("Sarvam TTS returned empty audio list")
+            audio_bytes = base64.b64decode(audios[0])
+            if len(text) <= 180:
+                if len(_PHRASE_CACHE) >= _MAX_PHRASE_CACHE:
+                    _PHRASE_CACHE.pop(next(iter(_PHRASE_CACHE)))
+                _PHRASE_CACHE[cache_key] = audio_bytes
+            return audio_bytes
         except httpx.TimeoutException as e:
             last = e
             log.warning("Sarvam TTS timed out after %ss (attempt %s/2)", TTS_TIMEOUT, attempt + 1)

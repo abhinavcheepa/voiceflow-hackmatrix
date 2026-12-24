@@ -17,3 +17,4 @@ pydub==0.25.1         # WAV/MP3 audio normalization and export (backend/cloning.
 pywebpush>=2.0.0      # Web Push notifications (VAPID)
 argon2-cffi>=23.1.0   # Argon2id password/passphrase hashing (F153)
 cryptography>=42.0.0  # Fernet encryption for UI-stored provider keys (K1)
+sqlcipher3>=0.7.0  # at-rest DB encryption (SQLCipher); optional, only used when DB_ENCRYPTION_KEY is set

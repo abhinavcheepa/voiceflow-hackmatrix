@@ -1,0 +1,34 @@
+# Secrets & databases — NEVER commit
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.bak
+voiceflow.db.*
+
+# Customer audio & voice-clone data (sensitive)
+recordings/
+clones/
+
+# Heavy local-AI not used by the cloud deploy (web-calls use Sarvam/Groq APIs)
+openvoice/
+voice-core/
+indic-tts/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+venv/
+.venv/
+
+# Node / build caches
+node_modules/
+
+# Logs / scratch output
+*.log
+output/
+eval_outputs/
+
+# Note: webui/ (the built web UI) IS committed — the app serves it.

@@ -18,6 +18,8 @@ import logging
 import os
 import hmac
 
+import db
+
 log = logging.getLogger("voiceflow.whatsapp_web")
 
 def get_bridge_url() -> str:
@@ -39,8 +41,13 @@ def configured() -> bool:
 
 
 def _headers() -> dict:
+    # X-Tenant-Id tells the bridge manager which business's WhatsApp worker to
+    # use; it is always present. The token is the bridge's shared secret.
     tok = get_bridge_token()
-    return {"X-Bridge-Token": tok} if tok else {}
+    h = {"X-Tenant-Id": db.current_tenant()}
+    if tok:
+        h["X-Bridge-Token"] = tok
+    return h
 
 
 async def status() -> dict:
@@ -116,6 +123,29 @@ async def sync_chat(phone: str, limit: int = 40) -> list[dict]:
 async def logout() -> None:
     async with httpx.AsyncClient(timeout=15) as client:
         await client.post(f"{get_bridge_url()}/logout", headers=_headers())
+
+
+async def start_link() -> dict:
+    """Ask the bridge manager to spawn this tenant's WhatsApp worker (QR flow).
+    The worker's QR/pairing code then shows up on the next status() poll."""
+    async with httpx.AsyncClient(timeout=10) as client:
+        r = await client.post(f"{get_bridge_url()}/start", headers=_headers())
+        r.raise_for_status()
+        return r.json()
+
+
+async def request_pairing_code(phone: str) -> dict:
+    """Ask the bridge for an 8-char code to link WhatsApp by phone number
+    (the alternative to scanning the QR). Returns {pairingCode} or {pending}."""
+    clean = "".join(ch for ch in (phone or "") if ch.isdigit())
+    if not (8 <= len(clean) <= 15):
+        raise ValueError("Country code ke saath sahi number chahiye")
+    async with httpx.AsyncClient(timeout=30) as client:
+        r = await client.post(
+            f"{get_bridge_url()}/pair", headers=_headers(), json={"phone": clean}
+        )
+        r.raise_for_status()
+        return r.json()
 
 
 def parse(payload: dict) -> dict:
