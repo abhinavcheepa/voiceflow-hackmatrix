@@ -423,6 +423,64 @@ def describe(e: Exception) -> str:
     return f"{type(e).__name__}: {text}" if text else type(e).__name__
 
 
+async def _voice_reply_streamed(sender, name, incoming, language, agent, brief,
+                                kb_context, tone_context, tools_ctx):
+    """Stream the reply as voice: the first sentence goes out as a voice note
+    immediately, the remaining sentences follow as one more note — the customer
+    hears a reply sooner instead of waiting for the whole answer to synthesize.
+    Returns the full text when at least one note was sent, else None (caller uses
+    the full path). Raises only when nothing was sent yet, so falling back is
+    always safe and never double-sends."""
+    agent_vid = (agent.get("voice_id") or agent.get("voiceId") or "").strip()
+    effective_vid = agent_vid or voice.voice_id()
+    # Omni / voice-core keep their own routing in the full path; stream only the
+    # plain text->audio providers (sarvam / edge / cartesia).
+    if effective_vid.startswith(voice.OMNI_PREFIX):
+        return None
+    prompt = brain.system_prompt(name, agent, brief["goal"], tone_context=tone_context)
+    full: list[str] = []
+    pending: list[str] = []
+    first_sent = False
+    last_receipt = None
+
+    async def _send(text: str):
+        nonlocal last_receipt
+        text = text.strip()
+        if not text:
+            return
+        audio = await voice.synthesize(text, language, channel="whatsapp")
+        last_receipt = await send_voice(sender, audio)
+
+    try:
+        async for sentence in brain.reply_stream(
+            sender, incoming, customer=name, kb_context=kb_context,
+            prompt=prompt, tools_ctx=tools_ctx, agent_id=agent.get("id"),
+        ):
+            s = (sentence or "").strip()
+            if not s:
+                continue
+            full.append(s)
+            if not first_sent:
+                await _send(s)
+                first_sent = True
+            else:
+                pending.append(s)
+        if pending:
+            await _send(" ".join(pending))
+    except Exception as e:  # noqa: BLE001
+        if not first_sent:
+            raise  # nothing sent — safe for the caller to fall back
+        log.warning("[whatsapp] voice stream error after first note (%s); keeping partial", e)
+
+    if not first_sent:
+        return None
+    answer = " ".join(full).strip()
+    db.add_message(sender, "us", "voice", answer, seconds=_estimate_seconds(answer),
+                   name=name, language=language, reply_status="sent",
+                   wa_id=receipt_id(last_receipt), origin="ai")
+    return answer
+
+
 async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
                    language: str, message_id: int | None = None) -> None:
     """Generate, send and record one reply.
@@ -452,7 +510,7 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
 
     # Typing delay (default minimal 0.0-1.0s to avoid latency spikes; env-configurable)
     delay_min = float(os.getenv("TYPING_DELAY_MIN", "0.0"))
-    delay_max = float(os.getenv("TYPING_DELAY_MAX", "1.0"))
+    delay_max = float(os.getenv("TYPING_DELAY_MAX", "0.0"))
     if delay_max > 0 and delay_max >= delay_min:
         delay = random.uniform(delay_min, delay_max)
         if delay > 0:
@@ -494,6 +552,24 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
         tone_context = tone_adapter.style_prompt_block(sender, tenant_id=conv_tenant)
     except Exception:
         tone_context = ""
+    # Streamed voice: first sentence reaches the customer as a voice note ASAP,
+    # the rest follow — faster perceived reply. Off with VOICE_STREAM=0; any
+    # pre-send error falls through to the full path below (no double-send).
+    if is_voice and os.getenv("VOICE_STREAM", "1") != "0":
+        try:
+            streamed = await _voice_reply_streamed(
+                sender, name, incoming, language, agent, brief, kb_context, tone_context, tools_ctx)
+        except Exception as e:  # noqa: BLE001
+            log.warning("[whatsapp] streamed voice reply failed pre-send (%s); full path", e)
+            streamed = None
+        if streamed is not None:
+            events.broadcast("message_update", {"phone": sender, "direction": "us", "name": name})
+            rate_limiter.record_send(sender)
+            log.info("[whatsapp:trace] streamed voice reply sent to %s", db.mask_phone(sender))
+            if message_id:
+                db.clear_needs_reply(message_id)
+            return
+
     answer = await brain.reply(
         sender, incoming, customer=name, kb_context=kb_context,
         prompt=brain.system_prompt(name, agent, brief["goal"], tone_context=tone_context),

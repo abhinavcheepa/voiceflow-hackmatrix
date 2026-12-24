@@ -1,0 +1,25 @@
+# Render Blueprint for VoiceFlow (single service: API + built web UI).
+# After creating the service from this file, add your secrets in the Render
+# dashboard:  Environment  ->  "Add from .env"  (paste your local backend/.env).
+# DB_PATH below points the encrypted SQLite DB at the persistent disk, so it
+# survives restarts and deploys.
+services:
+  - type: web
+    name: voiceflow
+    runtime: python
+    region: singapore          # closest Render region to India
+    plan: starter              # required for a persistent disk
+    branch: main
+    buildCommand: pip install -r requirements.txt
+    startCommand: python serve.py
+    disk:
+      name: voiceflow-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.9"         # sqlcipher3 ships a cp311 Linux wheel
+      - key: DB_PATH
+        value: /data/voiceflow.db
+      - key: WA_BRIDGE_URL
+        value: http://127.0.0.1:9   # WhatsApp bridge off (safe mode)

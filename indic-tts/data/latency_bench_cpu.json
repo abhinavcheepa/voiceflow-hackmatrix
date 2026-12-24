@@ -1,0 +1,33 @@
+{
+  "device": "cpu",
+  "hardware": "CPU",
+  "model_params": 106166273,
+  "codec": "dummy_mimi_timing",
+  "runs_per_setting": 1,
+  "benchmarks": [
+    {
+      "steps": 8,
+      "cfg_scale": 2.0,
+      "median_ttfa_ms": 3217.42,
+      "median_rtf": 0.7416,
+      "median_audio_sec": 8.0,
+      "meets_3s_budget": false
+    },
+    {
+      "steps": 16,
+      "cfg_scale": 2.0,
+      "median_ttfa_ms": 6390.63,
+      "median_rtf": 1.528,
+      "median_audio_sec": 8.0,
+      "meets_3s_budget": false
+    },
+    {
+      "steps": 24,
+      "cfg_scale": 2.0,
+      "median_ttfa_ms": 9860.69,
+      "median_rtf": 2.4558,
+      "median_audio_sec": 8.0,
+      "meets_3s_budget": false
+    }
+  ]
+}
