@@ -172,7 +172,7 @@ def test_legacy_v6_migration_and_all_tone_helpers(tmp_path, monkeypatch):
 
     with db.connect() as conn:
         ver = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
-        assert ver == 7
+        assert ver == 8
         conv_cols = {r[1] for r in conn.execute("PRAGMA table_info(conversations)")}
         contact_cols = {r[1] for r in conn.execute("PRAGMA table_info(contacts)")}
         assert "tenant_id" in conv_cols
@@ -223,7 +223,7 @@ def test_main_callers_global_switch_background_exception_isolation(tmp_path, mon
 
     client = TestClient(main.app)
     headers = {"Authorization": "Bearer caller-isolation-token-32-chars"}
-    bridge_headers = {"X-Bridge-Token": "caller-bridge-token"}
+    bridge_headers = {"X-Bridge-Token": "caller-bridge-token", "X-Tenant-Id": "default"}
     phone = "919876591001"
     db.add_to_allowlist(phone)
 

@@ -22,7 +22,7 @@ def inbox(tmp_path, monkeypatch):
     return TestClient(app)
 
 
-BRIDGE = {"X-Bridge-Token": "inbox-test-bridge-token"}
+BRIDGE = {"X-Bridge-Token": "inbox-test-bridge-token", "X-Tenant-Id": "default"}
 OWNER = {"Authorization": "Bearer owner-test-token"}
 PHONE = "15550001111"
 

@@ -36,11 +36,11 @@ def test_no_default_credential_and_first_owner_bootstrap(hardened_client):
     auth.reset_login_rate_limits()
 
     # Too-short passphrase rejected
-    bad = c.post("/api/auth/bootstrap", json={"passphrase": "short"})
+    bad = c.post("/api/auth/bootstrap", json={"username": "owner", "passphrase": "short"})
     assert bad.status_code == 400
 
     # Valid first-owner bootstrap
-    ok = c.post("/api/auth/bootstrap", json={"passphrase": "correct-horse-battery-staple"})
+    ok = c.post("/api/auth/bootstrap", json={"username": "owner", "passphrase": "correct-horse-battery-staple"})
     assert ok.status_code == 201
     body = ok.json()
     assert body["bootstrapped"] is True
@@ -52,7 +52,7 @@ def test_no_default_credential_and_first_owner_bootstrap(hardened_client):
     assert stored_hash.startswith("$argon2id$")
 
     # Second bootstrap attempt blocked with 409
-    dup = c.post("/api/auth/bootstrap", json={"passphrase": "another-long-passphrase-123"})
+    dup = c.post("/api/auth/bootstrap", json={"username": "owner", "passphrase": "another-long-passphrase-123"})
     assert dup.status_code == 409
 
 
@@ -60,17 +60,15 @@ def test_configured_owner_can_use_dashboard_session(hardened_client, monkeypatch
     secret = "configured-pilot-owner-for-test"
     monkeypatch.setenv("API_TOKEN", secret)
     client = hardened_client
+    # With an API_TOKEN configured, open bootstrap is blocked (owner provisioned out-of-band).
     assert client.post("/api/auth/bootstrap", json={"passphrase": "other-passphrase"}).status_code == 401
-    login = client.post("/api/auth/login", json={"token": secret})
-    assert login.status_code == 200
-    assert client.get("/api/system/info").status_code == 200
+    # The configured API_TOKEN authenticates dashboard/API calls directly (Bearer, for tooling).
+    assert client.get("/api/system/info", headers={"Authorization": "Bearer " + secret}).status_code == 200
+    # A wrong token is rejected.
+    assert client.get("/api/system/info", headers={"Authorization": "Bearer wrong-token"}).status_code == 401
+    # Anonymous (no token, no cookie) is rejected.
     client.cookies.clear()
-    headers = {"Authorization": "Bearer " + login.json()["sessionToken"]}
-    assert client.get("/api/system/info", headers=headers).status_code == 200
-    tenant_session = client.post("/api/auth/login", json={"token": secret, "tenant_id": "other"})
-    client.cookies.clear()
-    headers = {"Authorization": "Bearer " + tenant_session.json()["sessionToken"]}
-    assert client.get("/api/system/info", headers=headers).status_code == 401
+    assert client.get("/api/system/info").status_code == 401
 
 
 def test_rate_limit_and_lockout_on_failed_logins(hardened_client, monkeypatch):
@@ -78,22 +76,22 @@ def test_rate_limit_and_lockout_on_failed_logins(hardened_client, monkeypatch):
     monkeypatch.setattr(auth, "LOGIN_MAX_ATTEMPTS", 3)
     monkeypatch.setattr(auth, "LOGIN_LOCKOUT_SECONDS", 60)
 
-    c.post("/api/auth/bootstrap", json={"passphrase": "owner-secret-passphrase-99"})
-    c.cookies.clear()
+    db.create_user("owner@test.local", "owner", auth.hash_passphrase("owner-secret-passphrase-99"), "default", verified=1)
+    login = lambda pw: c.post("/api/auth/login", json={"identifier": "owner", "password": pw})
 
-    assert c.post("/api/auth/login", json={"passphrase": "wrong-1"}).status_code == 401
-    assert c.post("/api/auth/login", json={"passphrase": "wrong-2"}).status_code == 401
-    locked = c.post("/api/auth/login", json={"passphrase": "wrong-3"})
+    assert login("wrong-1").status_code == 401
+    assert login("wrong-2").status_code == 401
+    locked = login("wrong-3")
     assert locked.status_code == 429
     assert int(locked.headers["Retry-After"]) >= 1
 
-    # Even valid passphrase is blocked while locked out
-    still_locked = c.post("/api/auth/login", json={"passphrase": "owner-secret-passphrase-99"})
+    # Even valid credentials are blocked while locked out
+    still_locked = login("owner-secret-passphrase-99")
     assert still_locked.status_code == 429
 
     # Clearing/expiring lockout allows valid login
     auth.reset_login_rate_limits()
-    ok = c.post("/api/auth/login", json={"passphrase": "owner-secret-passphrase-99"})
+    ok = login("owner-secret-passphrase-99")
     assert ok.status_code == 200
     assert ok.json()["authenticated"] is True
 
@@ -102,7 +100,7 @@ def test_cookie_flags_secure_on_https(hardened_client):
     c = hardened_client
     r = c.post(
         "/api/auth/bootstrap",
-        json={"passphrase": "https-owner-passphrase-123"},
+        json={"username": "owner", "passphrase": "https-owner-passphrase-123"},
         headers={"X-Forwarded-Proto": "https"},
     )
     assert r.status_code == 201
@@ -118,7 +116,7 @@ def test_cookie_flags_secure_on_https(hardened_client):
 
 def test_csrf_protection_and_server_side_revocation(hardened_client):
     c = hardened_client
-    boot = c.post("/api/auth/bootstrap", json={"passphrase": "csrf-and-revocation-pass-1"})
+    boot = c.post("/api/auth/bootstrap", json={"username": "owner", "passphrase": "csrf-and-revocation-pass-1"})
     assert boot.status_code == 201
     sess_tok = boot.json()["sessionToken"]
     csrf_tok = boot.json()["csrfToken"]

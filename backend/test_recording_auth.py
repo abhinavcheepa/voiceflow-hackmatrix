@@ -30,19 +30,28 @@ def isolated_media(monkeypatch, tmp_path):
     monkeypatch.setattr(cloning, "CLONED_AUDIO_DIR", clone_dir)
 
     db_module.init()
+    # The owner here is the default business: its data lives in the default DB file,
+    # tagged tenant_id='default' (what require_principal resolves every owner to).
     with db_module.connect() as conn:
         conn.execute("DELETE FROM calls WHERE id = 'CALL-T1'")
         conn.execute("DELETE FROM cloned_audios WHERE filename = 'sample_a.mp3'")
         conn.execute(
             """INSERT INTO calls (id, name, phone, language, intent, duration_sec, outcome, status, recording_url, record_url, tenant_id, started_at)
                VALUES ('CALL-T1', 'Alice', '919999900001', 'Hindi', 'Support', 12, 'Answered', 'ended',
-                       '/api/calls/CALL-T1/recording', '/api/calls/CALL-T1/record.txt', 'tenant_a', '2026-11-29T00:00:00Z')"""
+                       '/api/calls/CALL-T1/recording', '/api/calls/CALL-T1/record.txt', 'default', '2026-11-29T00:00:00Z')"""
         )
 
     (rec_dir / "CALL-T1.mp3").write_bytes(b"ID3-TEST-MP3")
-    (rec_dir / "CALL-T1.txt").write_text("Transcript for tenant_a", encoding="utf-8")
+    (rec_dir / "CALL-T1.txt").write_text("Transcript for the owner", encoding="utf-8")
     (clone_dir / "sample_a.mp3").write_bytes(b"ID3-CLONE-MP3")
-    db_module.save_cloned_audio("clone1", "hello", "sample_a.mp3", str(clone_dir / "sample_a.mp3"), 13, tenant_id="tenant_a")
+    db_module.save_cloned_audio("clone1", "hello", "sample_a.mp3", str(clone_dir / "sample_a.mp3"), 13, tenant_id="default")
+
+    # A *different* business: a real non-default tenant session, so the middleware
+    # routes its requests to tenant_b's own (empty) DB file. Bearer API_TOKEN would
+    # collapse to the default workspace and defeat the isolation check.
+    db_module.ensure_tenant_db("tenant_b")
+    tok_b, _csrf_b, _ttl_b = auth.issue_session("tenant_b")
+    HEADERS_B.clear(); HEADERS_B["Authorization"] = f"Bearer {tok_b}"
     return TestClient(main_mod.app)
 
 
@@ -72,7 +81,9 @@ def test_dashboard_signed_urls_work_and_reject_expired_or_tampered(isolated_medi
     client = isolated_media
     r = client.get("/api/calls", headers=HEADERS_A)
     assert r.status_code == 200
-    items = r.json()
+    # The session-wide test DB is shared, so other tests' calls may be present too;
+    # only our seeded CALL-T1 matters here.
+    items = [it for it in r.json() if it["id"] == "CALL-T1"]
     assert len(items) == 1
     rec_url = items[0]["recordingUrl"]
     txt_url = items[0]["recordUrl"]
@@ -81,7 +92,7 @@ def test_dashboard_signed_urls_work_and_reject_expired_or_tampered(isolated_medi
     assert client.get(rec_url).status_code == 200
     assert client.get(txt_url).status_code == 200
 
-    clones = client.get("/api/voice/cloned-audios", headers=HEADERS_A).json()
+    clones = [c for c in client.get("/api/voice/cloned-audios", headers=HEADERS_A).json() if "sample_a.mp3" in c["playUrl"]]
     assert len(clones) == 1
     assert client.get(clones[0]["playUrl"]).status_code == 200
 

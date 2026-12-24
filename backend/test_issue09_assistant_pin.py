@@ -276,7 +276,7 @@ def test_websocket_rejects_raw_pin_and_requires_session_token(monkeypatch):
         ws.send_json({"type": "auth", "pin": "ValidPasscode123"})
         res = ws.receive_json()
         assert res.get("type") == "error"
-        assert "WebSocket requires a session token" in res.get("text")
+        assert "owner login" in res.get("text")
 
     # 2. Authenticating via POST /api/assistant/auth first, then passing session token succeeds
     auth_res = client.post("/api/assistant/auth", json={"pin": "ValidPasscode123"})

@@ -418,17 +418,22 @@ def require_principal(request: Request) -> str:
 
 
 def require_strict_principal(request: Request) -> str:
-    """Require an authenticated principal in ALL environments (never open without credentials)."""
+    """Require an authenticated principal in ALL environments (never open without credentials).
+    Returns the caller's tenant: the legacy API_TOKEN owner is "default"; a dashboard
+    session carries its own business's tenant, so per-tenant storage (e.g. OmniVoice
+    voices) stays isolated between businesses."""
     token = _extract_token(request)
     configured = _configured_api_token()
     if token:
         if configured and hmac.compare_digest(token, configured):
             return "default"
-        if verify_session_token(token) is not None:
-            return "default"
+        session_tenant = verify_session_token(token)
+        if session_tenant is not None:
+            return session_tenant
         raise HTTPException(status_code=401, detail="Missing or invalid API token")
-    if verify_session_token(request.cookies.get(SESSION_COOKIE_NAME)) is not None:
-        return "default"
+    session_tenant = verify_session_token(request.cookies.get(SESSION_COOKIE_NAME))
+    if session_tenant is not None:
+        return session_tenant
     raise HTTPException(status_code=401, detail="Authentication required")
 
 
@@ -500,13 +505,16 @@ class TokenAuthMiddleware(BaseHTTPMiddleware):
         ) and verify_media_signature(request, request.url.path) is not None:
             return await self._run(record, request, call_next)
 
-        # Everything else under /api requires a valid session. No dev-open, no
-        # anonymous access — each request is served strictly from its own tenant DB.
+        # Everything else under /api requires a valid session, EXCEPT the dev-only
+        # open mode (development, no API_TOKEN, no owner credential yet) that
+        # require_principal also honors. Production stays strictly closed.
         if path.startswith("/api"):
             configured = _configured_api_token()
             if token and configured and hmac.compare_digest(token, configured):
                 return await call_next(request)  # legacy API_TOKEN, kept for tooling
             if record is None:
+                if not configured and _no_login_needed():
+                    return await self._run(record, request, call_next)  # dev-open: dev only, no owner credential
                 return JSONResponse({"detail": "Authentication required"}, status_code=401)
             return await self._run(record, request, call_next)
 

@@ -161,8 +161,12 @@ def test_routes_auth_tenant_isolation_budget_approve_and_preview(t3_env, monkeyp
     client = TestClient(main.app)
     phone = "919876541009"
     db.add_to_allowlist(phone)
-    headers_a = {"Authorization": "Bearer t3-wiring-token-32-chars-minimum", "X-Tenant-ID": "tenant_a"}
-    headers_b = {"Authorization": "Bearer t3-wiring-token-32-chars-minimum", "X-Tenant-ID": "tenant_b"}
+    headers_a = {"Authorization": "Bearer t3-wiring-token-32-chars-minimum"}
+    # A different business: a real non-default tenant session, routed to tenant_b's own
+    # (empty) DB file, so the isolation checks below actually cross a tenant boundary.
+    db.ensure_tenant_db("tenant_b")
+    _tok_b, _csrf_b, _ttl_b = auth.issue_session("tenant_b")
+    headers_b = {"Authorization": f"Bearer {_tok_b}"}
 
     # Strict 401 without token across all new endpoints
     assert client.get("/api/whatsapp/tone-settings").status_code == 401
@@ -187,8 +191,6 @@ def test_routes_auth_tenant_isolation_budget_approve_and_preview(t3_env, monkeyp
             at=(base + timedelta(minutes=i + 1)).isoformat(),
             origin="human_phone",
         )
-    with db.connect() as conn:
-        conn.execute("UPDATE conversations SET tenant_id = 'tenant_a' WHERE phone = ?", (phone,))
 
     agent = db.save_agent(None, name="FrontDesk", prompt="Shop", greeting="Hi", facts="Price is Rs 999.", is_default=True)
     doc = db.add_kb_document(agent["id"], "catalog.txt", ["Table lamp price is Rs 999 with 1 year warranty."])
@@ -248,7 +250,7 @@ def test_routes_auth_tenant_isolation_budget_approve_and_preview(t3_env, monkeyp
     app_res = client.post(f"/api/whatsapp/styles/{phone}/approve", headers=headers_a)
     assert app_res.status_code == 200
     assert app_res.json()["profile"]["status"] == "approved"
-    assert "haan bhai done h" in tone_adapter.style_prompt_block(phone, tenant_id="tenant_a")
+    assert "haan bhai done h" in tone_adapter.style_prompt_block(phone, tenant_id="default")
 
     # Daily budget exceeded returns HTTP 429 on /refresh
     monkeypatch.setenv("ADAPTIVE_TONE_MAX_PER_DAY", "0")
@@ -260,4 +262,4 @@ def test_routes_auth_tenant_isolation_budget_approve_and_preview(t3_env, monkeyp
 
     # Delete removes profile cleanly
     assert client.delete(f"/api/whatsapp/styles/{phone}", headers=headers_a).json()["deleted"] is True
-    assert tone_adapter.style_prompt_block(phone, tenant_id="tenant_a") == ""
+    assert tone_adapter.style_prompt_block(phone, tenant_id="default") == ""
