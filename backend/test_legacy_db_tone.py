@@ -172,7 +172,7 @@ def test_legacy_v6_migration_and_all_tone_helpers(tmp_path, monkeypatch):
 
     with db.connect() as conn:
         ver = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
-        assert ver == 9
+        assert ver == 10
         conv_cols = {r[1] for r in conn.execute("PRAGMA table_info(conversations)")}
         contact_cols = {r[1] for r in conn.execute("PRAGMA table_info(contacts)")}
         assert "tenant_id" in conv_cols

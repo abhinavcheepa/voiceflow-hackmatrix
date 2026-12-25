@@ -542,7 +542,8 @@ def _search_knowledge(args: dict, ctx: dict) -> str:
 
     sections = []
     for name in names:
-        if name in _PERSONAL and not ctx.get("phone"):
+        # A phone call's number can be faked, so it is good for a booking but not for reading out records.
+        if name in _PERSONAL and (not ctx.get("phone") or ctx.get("channel") == "call"):
             if source != "all":
                 sections.append(f"[{name}] caller is not identified on this channel — ask them.")
             continue

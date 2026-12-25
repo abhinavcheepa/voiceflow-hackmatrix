@@ -135,11 +135,11 @@ def _normalize_audio_to_wav(data: bytes) -> bytes:
         return data
 
 
-def enroll(clips: list[bytes]) -> str:
+def enroll(clips: list[bytes], owner_prefix: str = "") -> str:
     """Enrol one or more audio clips as a new cloned voice profile."""
     if not clips:
         raise ValueError("No audio clips provided for voice cloning")
-    cid = hashlib.sha256(b"".join(clips)).hexdigest()[:16]
+    cid = owner_prefix + hashlib.sha256(b"".join(clips)).hexdigest()[:16]
     import tempfile
     tmp_paths: list[str] = []
     try:

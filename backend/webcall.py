@@ -159,8 +159,9 @@ class Session:
     """One browser call. History lives here, not in the WhatsApp tables."""
 
     def __init__(self, agent_id: int | None = None, caller_key: str | None = None,
-                 assistant: bool = False) -> None:
-        self.id = f"WEB-{uuid.uuid4().hex[:8].upper()}"
+                 assistant: bool = False, phone: str = "") -> None:
+        self.id = f"{'TEL' if phone else 'WEB'}-{uuid.uuid4().hex[:8].upper()}"
+        self.phone = phone  # the caller's number on a real phone call, "" in the browser
         self.history: list[dict] = []
         # The full call, never trimmed: (seconds-in, speaker, text). `history`
         # is cut to six entries for the token budget, so the transcript, the
@@ -306,7 +307,7 @@ class Session:
         db.upsert_call(
             self.id,
             id=self.id,
-            phone="Web call",
+            phone=self.phone or "Web call",
             status="active",
             agent_id=self.agent.get("id"),
             caller_key=self.caller_key,
@@ -326,7 +327,7 @@ class Session:
             status="ended",
             duration_sec=round(time.time() - self.started),
             language=self.language,
-            intent="Assistant" if self.assistant else "Web call",
+            intent="Assistant" if self.assistant else "Phone call" if self.phone else "Web call",
             outcome="Answered" if self.turns else "Missed",
             transcript=self.transcript(),
         )
@@ -505,6 +506,8 @@ async def speak(ws, session: Session, text: str, stt_ms: int = 0) -> None:
         return
     tts_ms = 0
     sentences = [s.strip() for s in re.split(r"(?<=[.!?।])\s+", text) if s.strip()] or [text]
+    if session.phone:
+        sentences = [text]  # it plays while it is being made, so cutting it up only adds gaps
     session._interrupted_turn = False
     try:
         t_tts_0 = time.perf_counter()
@@ -512,6 +515,9 @@ async def speak(ws, session: Session, text: str, stt_ms: int = 0) -> None:
             if getattr(session, "_interrupted_turn", False):
                 log.info("Session %s interrupted during speak(); aborting remaining chunks.", session.id)
                 break
+            if session.phone:
+                await ws.say(chunk)
+                continue
             audio = await voice.synthesize(chunk, session.voice_language, channel="call")
             if not audio:
                 continue
@@ -556,6 +562,9 @@ async def speak_stream(ws, session: Session, sentence_gen, stt_ms: int = 0) -> s
         chunk_idx += 1
 
         try:
+            if session.phone:
+                await ws.say(sentence)
+                continue
             audio_bytes = await voice.synthesize(sentence, session.voice_language, channel="call")
             if not audio_bytes:
                 continue
@@ -682,6 +691,8 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
                 tools_ctx.pop("_pending", None)  # cancelled; the model just acknowledges or applies edit
     else:
         tools_ctx = {"channel": "call", "agent_id": agent_id, "squad": session.squad()}
+        if session.phone[:1].isdigit():  # not a withheld number
+            tools_ctx["phone"] = session.phone
 
     session.active_turn_task = asyncio.current_task()
     try:

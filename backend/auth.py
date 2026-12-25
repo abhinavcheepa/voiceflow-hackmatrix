@@ -57,6 +57,7 @@ _OPEN_PATHS = frozenset({
     "/health/ready",
     "/api/events",                # Verified via one-time ticket inside events.sse_endpoint
     "/api/vapi/webhook",          # Verified via X-Vapi-Secret
+    "/api/phone/answer",          # Verified via Plivo's signature
     "/api/whatsapp/webhook",      # Verified via Meta verify token / signature
     "/api/whatsapp/web/incoming", # Verified via X-Bridge-Token
     "/api/whatsapp/web/history",  # Verified via the same bridge token
