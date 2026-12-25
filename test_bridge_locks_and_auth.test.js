@@ -1,4 +1,5 @@
 import test from "node:test";
+import { spawn } from "node:child_process";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -12,15 +13,18 @@ test("W3. cleanStaleLocks keeps lock held by live process (live-holder fake)", (
   fs.mkdirSync(sessionDir, { recursive: true });
 
   const lockFile = path.join(sessionDir, "SingletonLock");
-  // Live-holder: write current node process PID
-  fs.writeFileSync(lockFile, `hostname-${process.pid}`);
+  // Live-holder: a running process with this profile on its command line, as Chrome has
+  const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", sessionDir]);
+  fs.writeFileSync(lockFile, `hostname-${holder.pid}`);
 
   const logs = [];
   cleanStaleLocks(tmpDir, (msg) => logs.push(msg));
 
   // Assert lock was NOT deleted
   assert.equal(fs.existsSync(lockFile), true, "Lock held by active process must NOT be deleted");
-  assert.equal(logs.some((l) => l.includes("Active process") && l.includes(String(process.pid))), true);
+  assert.equal(logs.some((l) => l.includes("Active process") && l.includes(String(holder.pid))), true);
+
+  holder.kill();
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
@@ -43,6 +47,19 @@ test("W3. cleanStaleLocks deletes lock held by dead process (dead-holder fake)",
   assert.equal(fs.existsSync(lockFile), false, "Stale lock must be deleted");
   assert.equal(logs.some((l) => l.includes("Removed stale lock") && l.includes(String(deadPid))), true);
 
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("cleanStaleLocks removes the lock an earlier container left", { skip: process.platform !== "linux" }, () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wa_lock_test_container_"));
+  fs.mkdirSync(path.join(tmpDir, "session"));
+  const lockFile = path.join(tmpDir, "session", "SingletonLock");
+  // Chrome's own form: a link to nowhere. Its number is in use again, but not by a browser on this profile.
+  fs.symlinkSync(`old-container-${process.pid}`, lockFile);
+
+  cleanStaleLocks(tmpDir, () => {});
+
+  assert.equal(fs.lstatSync(lockFile, { throwIfNoEntry: false }), undefined);
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 

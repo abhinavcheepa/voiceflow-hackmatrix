@@ -214,8 +214,14 @@ function shutdown(signal) {
   closing = true;
   log(`${signal} — stopping ${children.size} worker(s)…`);
   server.close();
-  for (const [, child] of children) { try { child.kill(); } catch {} }
-  setTimeout(() => process.exit(0), 1000);
+  // Leave only when every browser has closed: one cut off mid-write can lose its WhatsApp link.
+  const open = new Set([...children.values()].filter((c) => c.exitCode === null && c.signalCode === null));
+  if (!open.size) process.exit(0);
+  for (const child of open) {
+    child.on("exit", () => { open.delete(child); if (!open.size) process.exit(0); });
+    try { child.kill(); } catch {}
+  }
+  setTimeout(() => process.exit(0), 8000); // Docker cuts everything off after 10 s
 }
 for (const sig of ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"]) {
   process.on(sig, () => shutdown(sig));

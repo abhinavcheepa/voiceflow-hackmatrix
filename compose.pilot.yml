@@ -39,6 +39,7 @@ services:
   wa-bridge:
     build: ./wa-bridge
     restart: unless-stopped
+    init: true  # clears away finished Chrome processes
     logging: *logging
     network_mode: service:backend
     depends_on:
@@ -73,7 +74,6 @@ services:
       - "443:443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - ./dist:/srv/voiceflow:ro
       - tls_data:/data
       - tls_config:/config
     depends_on:

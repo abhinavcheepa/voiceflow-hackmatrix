@@ -29,7 +29,7 @@ jobs:
           PUPPETEER_SKIP_DOWNLOAD: "1"
         run: |
           npm ci
-          node --test test_bridge_auth.mjs chat_history.test.js test_recovery_cap.js
+          node --test test_bridge_auth.mjs chat_history.test.js test_recovery_cap.js ../test_bridge_locks_and_auth.test.js
 
   backend-tests:
     runs-on: ubuntu-latest
@@ -41,3 +41,34 @@ jobs:
           set -o pipefail
           docker run --rm --network=none -e CI voiceflow-hackmatrix-backend:latest python -m pytest --cov=auth --cov=db --cov=main --cov-report=term-missing -v | tee test.log ||
             { grep -E "^(FAILED|ERROR) test_" test.log | sed "s/^/::error::/"; exit 1; }
+
+  # The real scripts on a real Ubuntu machine: set the server up, then move a small shop's data to it.
+  server-setup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          echo "DB_ENCRYPTION_KEY=$(openssl rand -hex 32)" > .env
+          bash deploy/setup.sh localhost
+      - name: The site answers over HTTPS and stays closed without a login
+        run: |
+          expect() { got=$(curl -ks -o /dev/null -w '%{http_code}' "https://localhost$1"); echo "$1 $got"; test "$got" = "$2"; }
+          expect /health/ready 200
+          expect /app 200
+          expect /api/system/info 401
+          expect /api/auth/bootstrap/status 404
+          docker compose -f compose.pilot.yml exec -T backend curl -fsS http://127.0.0.1:8100/health
+      - name: Data moves over and opens with the same key
+        run: |
+          docker run --rm --user root --env-file .env -e DB_PATH=/old/voiceflow.db -v "$PWD/backend:/old" voiceflow-pilot-backend \
+            python -c "import db; db.init(); db.init_platform(); db.ensure_tenant_db('t_moved')"
+          mkdir -p backend/recordings ../home ../bin && echo hello > backend/recordings/one.wav
+          ln -s "$PWD" ../home/voiceflow
+          printf '#!/bin/bash\ncd "%s"; exec bash -c "${@: -1}"\n' "$(realpath ../home)" > ../bin/ssh && chmod +x ../bin/ssh
+          export PATH="$(realpath ../bin):$PATH"
+          bash deploy/move.sh server key recordings
+          bash deploy/move.sh server key databases | tee moved.txt
+          grep -q "^1 shops on the server" moved.txt
+          docker compose -f compose.pilot.yml exec -T backend sh -c 'cat /data/recordings/one.wav; ls /data/backups/before-move-*/voiceflow.db'
+      - if: failure()
+        run: docker compose -f compose.pilot.yml logs --tail 80
