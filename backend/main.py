@@ -603,7 +603,8 @@ async def run_startup_self_check() -> dict:
     if wa_provider == "web":
         try:
             ws_data = await whatsapp_web.status()
-            if ws_data.get("status") == "offline":
+            # "offline" without an error: the bridge answered, this account just has no WhatsApp linked.
+            if ws_data.get("status") == "offline" and ws_data.get("error"):
                 wa_status = "fail"
                 wa_detail = "bridge offline / unreachable"
             else:

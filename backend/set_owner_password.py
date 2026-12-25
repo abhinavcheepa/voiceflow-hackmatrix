@@ -21,9 +21,27 @@ def set_password(password: str) -> str:
     return row["username"]
 
 
+def ask() -> str:
+    """Ask in a small window that shows the typing: hidden typing saved a wrong password unnoticed."""
+    try:
+        import tkinter
+        from tkinter import messagebox, simpledialog
+        root = tkinter.Tk()
+    except Exception:  # a server has no screen
+        first = getpass("Naya password (likhte waqt nahi dikhega): ").strip()
+        if first != getpass("Wahi password dobara: ").strip():
+            raise SystemExit("Dono password alag hain. Kuch nahi badla, dobara chalayein.")
+        return first
+    root.withdraw()
+    root.after(300, lambda: [w.attributes("-topmost", True) for w in root.winfo_children()])
+    text = "Admin panel ka naya password likhein (kam se kam 8 akshar).\nJo likhenge wo yahan dikhega. Yaad rakhein, phir OK dabayein."
+    while (answer := simpledialog.askstring("VoiceGuru", text, parent=root)) is not None and len(answer.strip()) < 8:
+        messagebox.showwarning("VoiceGuru", "Password kam se kam 8 akshar ka rakhein.", parent=root)
+    root.destroy()
+    if answer is None:
+        raise SystemExit("Kuch nahi badla.")
+    return answer.strip()
+
+
 if __name__ == "__main__":
-    print("Likhte waqt password screen par nahi dikhega, ye normal hai.")
-    first = getpass("Naya password: ").strip()
-    if first != getpass("Wahi password dobara: ").strip():
-        raise SystemExit("Dono password alag hain. Kuch nahi badla, dobara chalayein.")
-    print(f"Ho gaya. Login ID: {set_password(first)}")
+    print(f"Ho gaya. Login ID: {set_password(ask())}")

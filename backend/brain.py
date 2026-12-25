@@ -119,7 +119,7 @@ def chat_providers() -> list[dict]:
     nv_enabled = (os.getenv("NVIDIA_ENABLED", "0").lower() in ("1", "true", "yes")) and not os.getenv("VF_TEST_MODE")
     if nv_enabled and "nvidia.com" not in primary_base:
         nv_base = (os.getenv("NVIDIA_BASE_URL") or "https://integrate.api.nvidia.com/v1").rstrip("/")
-        nv_model = os.getenv("NVIDIA_MODEL_LLM") or "nvidia/nemotron-3.5-lightning-30b-a3b"
+        nv_model = os.getenv("NVIDIA_MODEL_LLM") or "nvidia/nemotron-3.5-super-vl-120b-a12b"
         nv_k1 = (os.getenv("NVIDIA_KEY_LLM_1") or "").strip()
         nv_k2 = (os.getenv("NVIDIA_KEY_LLM_2") or "").strip()
         if nv_k1:
