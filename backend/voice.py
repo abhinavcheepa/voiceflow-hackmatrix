@@ -91,6 +91,14 @@ def _allow_external_tts() -> bool:
 
 
 def _current_provider() -> str:
+    # Per-tenant DB override lets each business pick its provider from the UI;
+    # falls back to the VOICE_PROVIDER env default when unset.
+    try:
+        saved = (db.get_setting("voice_provider") or "").strip().lower()
+        if saved and saved in VALID_PROVIDERS:
+            return saved
+    except Exception:
+        pass
     env_val = os.getenv("VOICE_PROVIDER", "").strip().lower()
     if "VOICE_PROVIDER" in globals() and env_val != VOICE_PROVIDER:
         return env_val
@@ -120,6 +128,7 @@ VOICE_SOURCE_KEY = "voice_source"  # "library" | "cloned"
 # A locally cloned voice (cloning.py) is stored as "clone:<id>" — Edge speaks the
 # words, the converter turns them into the owner's timbre.
 CLONE_PREFIX = "clone:"
+CLONE_OWNER_SEP = "__"  # "clone:<business>__<id>"; the main owner's have no business part
 OMNI_PREFIX = "omni:"
 INDIC_PREFIX = "indic:"
 _OMNI_TENANT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -284,6 +293,19 @@ def configured() -> bool:
     return bool(_cartesia_key())
 
 
+def _usable_here(vid: str) -> bool:
+    """A cloned voice is a real person's voice: only the business that recorded it may use it."""
+    if vid.startswith(CLONE_PREFIX):
+        owner, named, _ = vid[len(CLONE_PREFIX):].partition(CLONE_OWNER_SEP)
+        return (owner if named else "default") == db.current_tenant()
+    if vid.startswith(OMNI_PREFIX):
+        return vid[len(OMNI_PREFIX):].partition(":")[0] == db.current_tenant()
+    if vid.startswith(INDIC_PREFIX):
+        owner, named, _ = vid[len(INDIC_PREFIX):].partition(":")
+        return (owner if named else "default") == db.current_tenant()
+    return True
+
+
 def voice_id() -> str:
     """The chosen voice, or a sensible default so the agent is never mute."""
     provider = _current_provider()
@@ -292,6 +314,9 @@ def voice_id() -> str:
     if provider == "indicvoice":
         return db.get_setting(VOICE_ID_KEY) or "default"
     chosen = db.get_setting(VOICE_ID_KEY) or os.getenv("VOICE_ID", "")
+    if not _usable_here(chosen):
+        on_voice_removed(chosen)
+        chosen = ""
     if provider == SARVAM_MODEL:
         if chosen and (chosen.lower() in SARVAM_SPEAKERS or chosen.startswith((CLONE_PREFIX, OMNI_PREFIX))):
             return chosen if chosen.startswith((CLONE_PREFIX, OMNI_PREFIX)) else chosen.lower()
@@ -331,11 +356,13 @@ def _omni_status(vid: str) -> tuple[bool, str | None]:
 
 def profile() -> dict:
     vid = voice_id()
+    prov = _current_provider()
     omni_ready, omni_last_err = _omni_status(vid)
-    if PROVIDER == studio.TTS:
+    providers = ["edge", "sarvam", "cartesia", "voicestudio"]
+    if prov == studio.TTS:
         return {"voiceId": vid, "name": db.get_setting("studio_voice_name") or "Engine default",
                 "source": "studio", "ready": True, "cloned": False, "configured": True,
-                "provider": PROVIDER, "canClone": True, "cloneMissing": None, "gender": gender(),
+                "provider": prov, "providers": providers, "canClone": True, "cloneMissing": None, "gender": gender(),
                 "omniReady": omni_ready, "omniLastError": omni_last_err, **tuning()}
     source = db.get_setting(VOICE_SOURCE_KEY)
     return {
@@ -345,10 +372,11 @@ def profile() -> dict:
         "ready": bool(vid),
         "cloned": source == "cloned",
         "configured": configured(),
-        "provider": PROVIDER,
-        "canClone": bool(API_KEY) if PROVIDER == "cartesia" else _clone_missing() is None,
+        "provider": prov,
+        "providers": providers,
+        "canClone": bool(API_KEY) if prov == "cartesia" else _clone_missing() is None,
         # Why local cloning can't run yet (what to install), or None.
-        "cloneMissing": None if PROVIDER == "cartesia" else _clone_missing(),
+        "cloneMissing": None if prov == "cartesia" else _clone_missing(),
         "cloneLastError": _clone_last_error(),
         "omniReady": omni_ready,
         "omniLastError": omni_last_err,
@@ -399,6 +427,8 @@ def select(voice_id: str, name: str) -> None:
         db.set_setting("studio_voice_id", voice_id)
         db.set_setting("studio_voice_name", name)
         return
+    if not _usable_here(voice_id):
+        raise ValueError("This voice belongs to another account.")
     if voice_id.startswith(OMNI_PREFIX):
         tenant, raw_uuid = _parse_omni_id(voice_id)
         import omnivoice_preview
@@ -438,18 +468,53 @@ def _headers() -> dict:
 _library_cache: list[dict] = []
 
 
+def _local_clone_voices() -> list[dict]:
+    """List this business's ready OpenVoice and OmniVoice clones so VoicePicker can select them."""
+    clones: list[dict] = []
+    saved_vid = db.get_setting(VOICE_ID_KEY) or ""
+    saved_name = db.get_setting(VOICE_NAME_KEY) or ""
+
+    try:
+        import cloning
+
+        if cloning.missing() is None and cloning._CLONES_DIR.is_dir():
+            for pt in sorted(cloning._CLONES_DIR.glob("*.pt"), key=lambda p: p.stat().st_mtime, reverse=True):
+                vid = f"{CLONE_PREFIX}{pt.stem}"
+                if not _usable_here(vid):
+                    continue
+                friendly = saved_name if saved_vid == vid and saved_name else f"Cloned Voice ({pt.stem[:8]})"
+                clones.append({
+                    "id": vid,
+                    "name": friendly,
+                    "language": "hi",
+                    "description": "Cloned voice · OpenVoice v2 (WebCall, WhatsApp & Agents)",
+                })
+    except Exception:
+        pass
+
+    try:
+        import omnivoice_preview
+
+        clones.extend(omnivoice_preview.list_usable_voices(db.current_tenant()))
+    except Exception:
+        pass
+
+    return clones
+
+
 async def library(refresh: bool = False) -> list[dict]:
-    """Voices to choose from, Indian languages only."""
+    """Voices to choose from, Indian languages plus any saved cloned voices."""
     global _library_cache
     p = _current_provider()
     if p == studio.TTS:
         return await studio.voices()
+    local_clones = _local_clone_voices()
     if p == SARVAM_MODEL:
-        return _sarvam_library()
+        return local_clones + _sarvam_library()
     if _library_cache and not refresh:
-        return _library_cache
+        return local_clones + _library_cache
     _library_cache = await (_edge_library() if p == EDGE_MODEL else _cartesia_library())
-    return _library_cache
+    return local_clones + _library_cache
 
 
 def _sarvam_library() -> list[dict]:
@@ -927,6 +992,8 @@ async def synthesize(text: str, language: str | None = None,
     `as_voice` auditions a specific voice without changing the saved one.
     `provider` auditions a single TTS provider once (no router, no fallback).
     """
+    if as_voice and not _usable_here(as_voice):
+        raise RuntimeError("This voice belongs to another account.")
     if not circuit_breaker.can_attempt():
         raise RuntimeError("TTS circuit breaker is OPEN (text-only mode active)")
 
@@ -1204,6 +1271,20 @@ async def _edge_speak(text: str, vid: str, locale: str, prosody: dict | None = N
     raise RuntimeError(f"Edge TTS returned no audio after {len(attempts)} tries — {last}")
 
 
+# One pooled HTTP client for cloud TTS, created lazily inside the event loop, so
+# each synth reuses a kept-alive connection instead of a fresh TLS handshake
+# (~100-300ms per call). Not explicitly closed: the pool lives for the process.
+_tts_client: "httpx.AsyncClient | None" = None
+
+
+def _tts_http() -> "httpx.AsyncClient":
+    global _tts_client
+    if _tts_client is None or _tts_client.is_closed:
+        # httpx drops an idle connection after 5 s, which is every turn of a call.
+        _tts_client = httpx.AsyncClient(timeout=TTS_TIMEOUT, limits=httpx.Limits(keepalive_expiry=600))
+    return _tts_client
+
+
 async def _sarvam_speak(text: str, vid: str, locale: str, prosody: dict | None = None) -> bytes:
     """Synthesize fluent Hindi/Indic speech via Sarvam AI Bulbul v3 (MP3)."""
     if not _allow_external_tts():
@@ -1233,23 +1314,61 @@ async def _sarvam_speak(text: str, vid: str, locale: str, prosody: dict | None =
     last: Exception | None = None
     for attempt in range(2):
         try:
-            async with httpx.AsyncClient(timeout=TTS_TIMEOUT) as client:
-                r = await client.post(url, json=payload, headers=headers)
-                if r.status_code != 200:
-                    raise RuntimeError(f"Sarvam TTS error: HTTP {r.status_code} {r.text[:160]}")
-                audios = r.json().get("audios") or []
-                if not audios:
-                    raise RuntimeError("Sarvam TTS returned empty audio list")
-                audio_bytes = base64.b64decode(audios[0])
-                if len(text) <= 180:
-                    if len(_PHRASE_CACHE) >= _MAX_PHRASE_CACHE:
-                        _PHRASE_CACHE.pop(next(iter(_PHRASE_CACHE)))
-                    _PHRASE_CACHE[cache_key] = audio_bytes
-                return audio_bytes
+            r = await _tts_http().post(url, json=payload, headers=headers)
+            if r.status_code != 200:
+                raise RuntimeError(f"Sarvam TTS error: HTTP {r.status_code} {r.text[:160]}")
+            audios = r.json().get("audios") or []
+            if not audios:
+                raise RuntimeError("Sarvam TTS returned empty audio list")
+            audio_bytes = base64.b64decode(audios[0])
+            if len(text) <= 180:
+                if len(_PHRASE_CACHE) >= _MAX_PHRASE_CACHE:
+                    _PHRASE_CACHE.pop(next(iter(_PHRASE_CACHE)))
+                _PHRASE_CACHE[cache_key] = audio_bytes
+            return audio_bytes
         except httpx.TimeoutException as e:
             last = e
             log.warning("Sarvam TTS timed out after %ss (attempt %s/2)", TTS_TIMEOUT, attempt + 1)
     raise RuntimeError(f"Sarvam TTS did not respond within {TTS_TIMEOUT}s, twice") from last
+
+
+async def phone_stream(text: str, language: str | None = None):
+    """Speak on a phone line: 8 kHz mu-law, each piece as soon as it is ready.
+
+    The first piece comes about 2 s sooner than a whole mp3 from synthesize(). Only Sarvam's
+    ready-made voices can do this. Yields nothing for any other voice, or if it failed before
+    the first piece, and synthesize() is the way then.
+    """
+    text, vid = speakable(text), voice_id()
+    if (not re.search(r"[\w\u0900-\u097F]", text) or _current_provider() != SARVAM_MODEL
+            or vid.lower() not in SARVAM_SPEAKERS or not _sarvam_key() or not _allow_external_tts()):
+        return
+    import outbound_http
+
+    url = "https://api.sarvam.ai/text-to-speech/stream"
+    outbound_http.check_outbound_url_policy(url, purpose="tts")
+    locale = LANGUAGE_CODES.get(language or "", DEFAULT_LANGUAGE)
+    payload = {"text": text, "target_language_code": SARVAM_LOCALES.get(locale, "hi-IN"), "speaker": vid.lower(),
+               "model": "bulbul:v3", "output_audio_codec": "mulaw", "speech_sample_rate": 8000}
+    cache_key = ("sarvam-phone", payload["speaker"], payload["target_language_code"], text)
+    if cache_key in _PHRASE_CACHE:
+        yield _PHRASE_CACHE[cache_key]
+        return
+    sound = b""
+    try:
+        async with _tts_http().stream("POST", url, json=payload, timeout=4,  # a stuck line is worse than a retry
+                                      headers={"api-subscription-key": _sarvam_key()}) as r:
+            r.raise_for_status()
+            async for piece in r.aiter_bytes(1600):  # 200 ms
+                sound += piece
+                yield piece
+    except httpx.HTTPError as e:
+        log.warning("Sarvam phone speech stopped after %d bytes: %s", len(sound), type(e).__name__)
+        return
+    if sound and len(text) <= 180:
+        if len(_PHRASE_CACHE) >= _MAX_PHRASE_CACHE:
+            _PHRASE_CACHE.pop(next(iter(_PHRASE_CACHE)))
+        _PHRASE_CACHE[cache_key] = sound
 
 
 async def _cartesia_speak(text: str, vid: str, locale: str) -> bytes:
@@ -1353,8 +1472,10 @@ async def clone(name: str, samples: list[tuple[str, bytes, str]],
             raise RuntimeError(f"Local voice cloning is not installed: {reason}")
         # Every clip counts here — the embedding is averaged over all of them.
         old = db.get_setting(VOICE_ID_KEY)
-        clone_id = await asyncio.to_thread(cloning.enroll, [data for _, data, _ in samples])
-        if old.startswith(CLONE_PREFIX) and old[len(CLONE_PREFIX):] != clone_id:
+        owner = db.current_tenant()
+        clone_id = await asyncio.to_thread(cloning.enroll, [data for _, data, _ in samples],
+                                           "" if owner == "default" else owner + CLONE_OWNER_SEP)
+        if old.startswith(CLONE_PREFIX) and old[len(CLONE_PREFIX):] != clone_id and _usable_here(old):
             cloning.delete(old[len(CLONE_PREFIX):])
         vid = CLONE_PREFIX + clone_id
 
@@ -1377,7 +1498,8 @@ async def delete_clone() -> None:
     if vid.startswith(CLONE_PREFIX):
         import cloning
 
-        cloning.delete(vid[len(CLONE_PREFIX):])
+        if _usable_here(vid):
+            cloning.delete(vid[len(CLONE_PREFIX):])
         return
     # A library voice belongs to the provider, not us — never delete it upstream.
     if not vid or source != "cloned" or PROVIDER != "cartesia" or not API_KEY:

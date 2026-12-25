@@ -22,14 +22,12 @@ ASSISTANT_ID = os.getenv("VAPI_ASSISTANT_ID", "")
 WEBHOOK_SECRET = os.getenv("VAPI_WEBHOOK_SECRET", "")
 PUBLIC_URL = os.getenv("PUBLIC_URL", "")
 
-BUSINESS_NAME = os.getenv("BUSINESS_NAME", "VoiceFlow Demo")
-OWNER_NAME = os.getenv("OWNER_NAME", "the owner")
 # When set, the agent can hand a stuck call to a human on this number.
 OWNER_PHONE = os.getenv("OWNER_PHONE", "")
 MAX_CALL_SECONDS = int(os.getenv("MAX_CALL_SECONDS") or 1800)
 VOICE_PROVIDER = os.getenv("VOICE_PROVIDER", "cartesia")
 
-SYSTEM_PROMPT = f"""You are the voice of {BUSINESS_NAME}, answering calls on behalf of {OWNER_NAME}.
+SYSTEM_PROMPT = """You are the voice of {business}, answering calls on behalf of {owner}.
 
 Rules:
 - Detect the caller's language from their first words and reply in that same
@@ -106,6 +104,7 @@ def tools() -> list[dict]:
                     "type": "object",
                     "properties": {
                         "name": {"type": "string", "description": "Caller's name"},
+                        "item": {"type": "string", "description": "What is being booked or ordered"},
                         "slot": {"type": "string", "description": "Requested time, date or item"},
                     },
                     "required": ["slot"],
@@ -132,12 +131,13 @@ def assistant(agent_id: int | None = None) -> dict:
     is the base brief that every agent's own prompt is appended to.
     """
     agent = db.get_agent(agent_id) or {}
-    prompt = f"{SYSTEM_PROMPT}\n{agent.get('prompt', '')}".strip()
+    business, owner, _ = db.business_identity()
+    brief = SYSTEM_PROMPT.format(business=business or "this business", owner=owner or "the owner")
+    prompt = f"{brief}\n{agent.get('prompt', '')}".strip()
 
     config = {
-        "name": agent.get("name") or BUSINESS_NAME,
-        "firstMessage": agent.get("greeting")
-        or f"Namaste! {BUSINESS_NAME} me aapka swagat hai. Main aapki kya madad kar sakti hoon?",
+        "name": agent.get("name") or business or "Assistant",
+        "firstMessage": agent.get("greeting") or db.DEFAULT_AGENT["greeting"],
         "model": {
             "provider": "openai",
             "model": "gpt-4o-mini",

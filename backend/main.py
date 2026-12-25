@@ -69,14 +69,18 @@ from pydantic import BaseModel, ValidationError  # noqa: E402
 import asterisk_ari  # noqa: E402
 import brain  # noqa: E402
 import db  # noqa: E402
+import mailer  # noqa: E402
+import secrets  # noqa: E402
 import kb  # noqa: E402
 import opt_out  # noqa: E402
+import phone_call  # noqa: E402
 import rag  # noqa: E402
 import recording  # noqa: E402
 import vapi  # noqa: E402
 import voice  # noqa: E402
 import studio  # noqa: E402
 import omnivoice_preview  # noqa: E402
+import request_guard  # noqa: E402
 import indicvoice_client  # noqa: E402
 import webcall
 import webcall_gate  # noqa: E402
@@ -91,7 +95,14 @@ import events  # noqa: E402
 import push  # noqa: E402
 import worker  # noqa: E402
 
-app = FastAPI(title="VoiceFlow AI", version="0.1.0")
+# /docs and the OpenAPI schema list every endpoint; hide them in production.
+_DOCS_OFF = os.getenv("ENV", "").strip().lower() == "production"
+app = FastAPI(
+    title="VoiceFlow AI", version="0.1.0",
+    docs_url=None if _DOCS_OFF else "/docs",
+    redoc_url=None if _DOCS_OFF else "/redoc",
+    openapi_url=None if _DOCS_OFF else "/openapi.json",
+)
 app.include_router(studio.router)
 app.include_router(indicvoice_client.router)
 if not auth.IS_PROD:
@@ -134,6 +145,7 @@ async def surface_errors(request: Request, call_next):
 
 
 app.add_middleware(TokenAuthMiddleware)
+app.add_middleware(request_guard.RequestGuard)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:5174,http://127.0.0.1:5174").split(",") if o.strip()],
@@ -145,13 +157,53 @@ app.add_middleware(
 
 class LoginRequest(BaseModel):
     token: str = ""
-    passphrase: str = ""
+    identifier: str = ""      # email OR username
+    username: str = ""        # legacy
+    password: str = ""
+    passphrase: str = ""      # legacy
+    tenant_id: str = "default"
+
+
+class SignupRequest(BaseModel):
+    email: str = ""
+    username: str = ""
+    password: str = ""
+
+
+class VerifyOtpRequest(BaseModel):
+    email: str = ""
+    code: str = ""
+
+
+class ResendOtpRequest(BaseModel):
+    email: str = ""
+
+
+class PairRequest(BaseModel):
+    phone: str = ""
+
+
+class GoogleLoginRequest(BaseModel):
+    credential: str = ""
+    tenant_id: str = "default"
+
+
+class CustomerLoginRequest(BaseModel):
+    credential: str = ""
+    phone: str = ""
     tenant_id: str = "default"
 
 
 class BootstrapRequest(BaseModel):
+    username: str = ""
     passphrase: str
     tenant_id: str = "default"
+
+
+def _owner_only() -> None:
+    """For what every business shares. 403, not 401: a 401 would sign the dashboard out."""
+    if db.current_tenant() != "default":
+        raise HTTPException(403, "Owner only")
 
 
 def _set_session_cookies(response: Response, request: Request, tok: str, csrf_tok: str, ttl: int) -> None:
@@ -186,14 +238,18 @@ def auth_bootstrap_status(tenant_id: str = "default") -> dict:
 
 @app.post("/api/auth/bootstrap", status_code=201)
 def auth_bootstrap(payload: BootstrapRequest, request: Request, response: Response) -> dict:
-    if auth._configured_api_token():
+    if auth._configured_api_token() or db.has_any_owner_credential():
         auth.require_auth(request)
+    username = (payload.username or "").strip()
     passphrase = (payload.passphrase or "").strip()
-    if len(passphrase) < 12:
-        raise HTTPException(400, "Passphrase must be at least 12 characters")
+    if len(username) < 3:
+        raise HTTPException(400, "ID must be at least 3 characters")
+    if len(passphrase) < 8:
+        raise HTTPException(400, "Password must be at least 8 characters")
     if db.has_owner_credential(payload.tenant_id):
         raise HTTPException(409, "Owner credential is already bootstrapped")
-    pw_hash = auth.hash_passphrase(passphrase)
+    # shortcut: ID + password hashed together, no separate username column; add a username column if you ever need to show or change the ID on its own.
+    pw_hash = auth.hash_passphrase(f"{username}\x00{passphrase}")
     if not db.create_owner_credential(payload.tenant_id, pw_hash):
         raise HTTPException(409, "Owner credential is already bootstrapped")
     tok, csrf_tok, ttl = auth.issue_session(payload.tenant_id)
@@ -210,48 +266,301 @@ def auth_bootstrap(payload: BootstrapRequest, request: Request, response: Respon
 
 @app.post("/api/auth/login")
 def auth_login(payload: LoginRequest, request: Request, response: Response) -> dict:
-    rl_key = auth.login_rate_limit_key(request, payload.tenant_id)
+    rl_key = auth.login_rate_limit_key(request, "users")
     retry_after = auth.check_login_rate_limit(rl_key)
     if retry_after is not None:
         raise HTTPException(
-            429,
-            "Too many failed login attempts. Try again later.",
+            429, "Bahut baar galat koshish. Thodi der baad try karein.",
             headers={"Retry-After": str(retry_after)},
         )
 
-    secret = (payload.passphrase or payload.token or "").strip()
-    stored_hash = db.get_owner_password_hash(payload.tenant_id)
-    configured = auth._configured_api_token()
-
-    valid = False
-    if secret:
-        if stored_hash and auth.verify_passphrase(secret, stored_hash):
-            valid = True
-        elif configured and auth.hmac.compare_digest(secret, configured):
-            valid = True
+    identifier = (payload.identifier or payload.username or "").strip()
+    password = (payload.password or payload.passphrase or "").strip()
+    user = db.get_user_by_login(identifier) if identifier else None
+    valid = bool(user and password and auth.verify_passphrase(password, user["password_hash"]))
 
     if not valid:
         lockout = auth.record_login_failure(rl_key)
         if lockout is not None:
             raise HTTPException(
-                429,
-                "Too many failed login attempts. Try again later.",
+                429, "Bahut baar galat koshish. Thodi der baad try karein.",
                 headers={"Retry-After": str(lockout)},
             )
-        if not stored_hash and not configured:
-            raise HTTPException(401, "Owner credential not bootstrapped and API_TOKEN not configured")
-        raise HTTPException(401, "Invalid credentials")
+        # Deliberately vague (don't reveal which of the two is wrong).
+        raise HTTPException(401, detail={"field": "both", "message": "Email/username ya password galat hai"})
 
     auth.clear_login_failures(rl_key)
-    tok, csrf_tok, ttl = auth.issue_session(payload.tenant_id)
+    if not user.get("verified", 1):
+        # Phase 3: email not confirmed yet — send them back to the OTP screen.
+        raise HTTPException(403, detail={"field": "both", "message": "Pehle apni email verify karein.", "needsVerification": True, "email": user["email"]})
+    tenant = str(user["tenant_id"])
+    if tenant != "default":
+        db.ensure_tenant_db(tenant)  # make sure this business's own workspace file exists
+    tok, csrf_tok, ttl = auth.issue_session(tenant)
     _set_session_cookies(response, request, tok, csrf_tok, ttl)
     return {
         "authenticated": True,
         "sessionToken": tok,
         "csrfToken": csrf_tok,
         "expiresIn": ttl,
-        "tenantId": payload.tenant_id,
+        "tenantId": tenant,
+        "username": user["username"],
+        "email": user["email"],
     }
+
+
+SIGNUPS_PER_HOUR = 20  # per address: a whole office or class can share one
+_SIGNUPS: dict[str, list[float]] = {}
+
+
+@app.post("/api/auth/signup", status_code=201)
+def auth_signup(payload: SignupRequest, request: Request, response: Response) -> dict:
+    """Open signup: anyone can create a business account with its own isolated workspace."""
+    rl_key = "signup:" + (request.client.host if request.client else "unknown")
+    retry_after = auth.check_login_rate_limit(rl_key)
+    if retry_after is not None:
+        raise HTTPException(
+            429, "Bahut saare signup. Thodi der baad try karein.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    email = (payload.email or "").strip().lower()
+    username = (payload.username or "").strip()
+    password = (payload.password or "").strip()
+
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+        raise HTTPException(400, detail={"field": "email", "message": "Sahi email daalein"})
+    if len(username) < 3 or not re.match(r"^[A-Za-z0-9_]+$", username):
+        raise HTTPException(400, detail={"field": "username", "message": "Username 3+ akshar (sirf a-z, 0-9, _)"})
+    if len(password) < 8:
+        raise HTTPException(400, detail={"field": "password", "message": "Password kam se kam 8 characters"})
+    if db.email_exists(email):
+        auth.record_login_failure(rl_key)
+        raise HTTPException(409, detail={"field": "email", "message": "Ye email pehle se registered hai"})
+    if db.username_exists(username):
+        auth.record_login_failure(rl_key)
+        raise HTTPException(409, detail={"field": "username", "message": "Ye username pehle se liya gaya hai"})
+
+    ip = webcall_gate.get_real_client_ip(request)
+    recent = [t for t in _SIGNUPS.get(ip, []) if t > time.time() - 3600]
+    if len(recent) >= SIGNUPS_PER_HOUR:
+        raise HTTPException(429, "Bahut saare signup. Ek ghante baad try karein.", headers={"Retry-After": "3600"})
+    _SIGNUPS[ip] = [*recent, time.time()]
+
+    tenant = "t_" + os.urandom(8).hex()
+    db.ensure_tenant_db(tenant)  # brand-new empty workspace for this business
+    pw_hash = auth.hash_passphrase(password)
+
+    # Phase 3: when email OTP is configured, create the account UNVERIFIED and email a
+    # code — no session until it's confirmed. When OTP is not configured, the account
+    # is active immediately (so no one is ever locked out before setup).
+    otp_on = mailer.otp_enabled()
+    if not db.create_user(email, username, pw_hash, tenant, verified=0 if otp_on else 1):
+        raise HTTPException(409, detail={"field": "email", "message": "Account pehle se mojood hai"})
+
+    if otp_on:
+        code = f"{secrets.randbelow(1000000):06d}"
+        db.store_email_otp(email, auth.hash_passphrase(code), int(time.time()) + 600)
+        if not mailer.send_otp(email, code):
+            raise HTTPException(502, detail={"field": "email", "message": "Code bhejne mein dikkat. 'Resend' dabayein ya thodi der baad try karein."})
+        return {"pendingVerification": True, "email": email}
+
+    tok, csrf_tok, ttl = auth.issue_session(tenant)
+    _set_session_cookies(response, request, tok, csrf_tok, ttl)
+    return {
+        "authenticated": True,
+        "sessionToken": tok,
+        "csrfToken": csrf_tok,
+        "expiresIn": ttl,
+        "tenantId": tenant,
+        "username": username,
+        "email": email,
+    }
+
+
+@app.post("/api/auth/verify-otp")
+def auth_verify_otp(payload: VerifyOtpRequest, request: Request, response: Response) -> dict:
+    email = (payload.email or "").strip().lower()
+    code = (payload.code or "").strip()
+    rl_key = "otp:" + (request.client.host if request.client else "unknown")
+    if auth.check_login_rate_limit(rl_key) is not None:
+        raise HTTPException(429, "Bahut baar galat koshish. Thodi der baad try karein.")
+
+    rec = db.get_email_otp(email)
+    if not rec:
+        raise HTTPException(400, detail={"field": "code", "message": "Code nahi mila — naya code bhejein"})
+    if rec["expires_at"] < int(time.time()):
+        db.delete_email_otp(email)
+        raise HTTPException(400, detail={"field": "code", "message": "Code expire ho gaya. Naya bhejein."})
+    if rec["attempts"] >= 5:
+        raise HTTPException(429, detail={"field": "code", "message": "Bahut galat koshish. Naya code bhejein."})
+    if not auth.verify_passphrase(code, rec["code_hash"]):
+        db.bump_email_otp_attempt(email)
+        auth.record_login_failure(rl_key)
+        raise HTTPException(400, detail={"field": "code", "message": "Galat code"})
+
+    tenant = db.mark_user_verified_by_email(email)
+    db.delete_email_otp(email)
+    auth.clear_login_failures(rl_key)
+    if not tenant:
+        raise HTTPException(400, detail={"field": "code", "message": "Account nahi mila"})
+    if tenant != "default":
+        db.ensure_tenant_db(tenant)
+    tok, csrf_tok, ttl = auth.issue_session(tenant)
+    _set_session_cookies(response, request, tok, csrf_tok, ttl)
+    return {
+        "authenticated": True,
+        "sessionToken": tok,
+        "csrfToken": csrf_tok,
+        "expiresIn": ttl,
+        "tenantId": tenant,
+        "email": email,
+    }
+
+
+@app.post("/api/auth/resend-otp")
+def auth_resend_otp(payload: ResendOtpRequest, request: Request) -> dict:
+    email = (payload.email or "").strip().lower()
+    rl_key = "otpsend:" + (request.client.host if request.client else "unknown")
+    if auth.check_login_rate_limit(rl_key) is not None:
+        raise HTTPException(429, "Bahut baar. Thodi der baad try karein.")
+    auth.record_login_failure(rl_key)  # throttle resends per IP
+    user = db.get_user_by_login(email)
+    # Never reveal whether the email exists; only actually send for a real pending user.
+    if mailer.otp_enabled() and user and not user.get("verified", 1):
+        code = f"{secrets.randbelow(1000000):06d}"
+        db.store_email_otp(email, auth.hash_passphrase(code), int(time.time()) + 600)
+        mailer.send_otp(email, code)
+    return {"ok": True}
+
+
+def _google_claims(credential: str) -> dict | None:
+    """Return Google ID-token claims via the tokeninfo endpoint (which verifies the
+    signature), or None. shortcut: one HTTPS call per login; fine for low volume,
+    switch to local JWKS verification if login volume grows."""
+    if not credential:
+        return None
+    try:
+        import requests
+        r = requests.get("https://oauth2.googleapis.com/tokeninfo",
+                         params={"id_token": credential}, timeout=5)
+        if r.status_code == 200:
+            return r.json()
+    except requests.RequestException:
+        return None
+    return None
+
+
+@app.get("/api/auth/google/config")
+def auth_google_config() -> dict:
+    """Public: the Google client id for the sign-in button (empty = not set up)."""
+    return {"clientId": os.getenv("GOOGLE_CLIENT_ID", "").strip()}
+
+
+@app.post("/api/auth/google")
+def auth_google(payload: GoogleLoginRequest, request: Request, response: Response) -> dict:
+    client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    allow = auth.owner_emails()
+    if not client_id or not allow:
+        raise HTTPException(503, "Google login is not configured (set GOOGLE_CLIENT_ID and OWNER_EMAILS in backend/.env).")
+
+    rl_key = auth.login_rate_limit_key(request, payload.tenant_id)
+    retry_after = auth.check_login_rate_limit(rl_key)
+    if retry_after is not None:
+        raise HTTPException(429, "Too many failed login attempts. Try again later.",
+                            headers={"Retry-After": str(retry_after)})
+
+    claims = _google_claims((payload.credential or "").strip())
+    tenant = auth.google_owner_tenant(claims, client_id, allow) if claims else None
+    if tenant is None:
+        lockout = auth.record_login_failure(rl_key)
+        if lockout is not None:
+            raise HTTPException(429, "Too many failed login attempts. Try again later.",
+                                headers={"Retry-After": str(lockout)})
+        raise HTTPException(403, "This Google account is not an authorised owner.")
+
+    auth.clear_login_failures(rl_key)
+    tok, csrf_tok, ttl = auth.issue_session(tenant)
+    _set_session_cookies(response, request, tok, csrf_tok, ttl)
+    return {"authenticated": True, "sessionToken": tok, "csrfToken": csrf_tok,
+            "expiresIn": ttl, "tenantId": tenant}
+
+
+@app.post("/api/customer/login")
+def customer_login(payload: CustomerLoginRequest, request: Request, response: Response) -> dict:
+    """Customer Google login. Upserts the account; issues a customer session only
+    once the owner has approved the email<->phone link."""
+    client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    if not client_id:
+        raise HTTPException(503, "Customer login is not configured (set GOOGLE_CLIENT_ID in backend/.env).")
+
+    rl_key = auth.login_rate_limit_key(request, "customer")
+    retry_after = auth.check_login_rate_limit(rl_key)
+    if retry_after is not None:
+        raise HTTPException(429, "Too many attempts. Try again later.", headers={"Retry-After": str(retry_after)})
+
+    claims = _google_claims((payload.credential or "").strip())
+    identity = auth.google_customer_identity(claims, client_id) if claims else None
+    if identity is None:
+        lockout = auth.record_login_failure(rl_key)
+        if lockout is not None:
+            raise HTTPException(429, "Too many attempts. Try again later.", headers={"Retry-After": str(lockout)})
+        raise HTTPException(403, "Could not verify this Google account.")
+
+    auth.clear_login_failures(rl_key)
+    email, name = identity
+    account = db.customer_account_login(email, name, (payload.phone or "").strip() or None, payload.tenant_id)
+    if account is None:
+        raise HTTPException(500, "Could not create customer account.")
+
+    status = account["status"]
+    result = {
+        "status": status,
+        "needsPhone": not account.get("phone"),
+        "name": account.get("name") or name,
+        "email": email,
+        "authenticated": False,
+    }
+    # A session is issued only when the owner has already approved the phone link.
+    if status == "approved" and account.get("phone"):
+        tok, csrf_tok, ttl = auth.issue_session(payload.tenant_id, role="customer", phone=account["phone"])
+        _set_session_cookies(response, request, tok, csrf_tok, ttl)
+        result.update({"authenticated": True, "csrfToken": csrf_tok, "expiresIn": ttl})
+    return result
+
+
+@app.get("/api/customer/me")
+def customer_me(request: Request) -> dict:
+    """The logged-in customer's own info. The phone comes from the session, never a query param."""
+    phone = auth.require_customer(request)
+    return {"phone": phone, "overview": db.customer_overview(phone) or {}}
+
+
+@app.get("/api/customer-accounts")
+def list_customer_accounts(request: Request, status: str = "", tenant_id: str = "default") -> dict:
+    auth.require_principal(request)
+    return {"accounts": db.customer_accounts_list(status.strip() or None, tenant_id)}
+
+
+@app.post("/api/customer-accounts/{account_id}/approve")
+def approve_customer_account(account_id: int, request: Request, tenant_id: str = "default") -> dict:
+    auth.require_principal(request)
+    try:
+        acc = db.customer_account_set_status(account_id, "approved", tenant_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if acc is None:
+        raise HTTPException(404, "Customer account not found")
+    return acc
+
+
+@app.post("/api/customer-accounts/{account_id}/reject")
+def reject_customer_account(account_id: int, request: Request, tenant_id: str = "default") -> dict:
+    auth.require_principal(request)
+    acc = db.customer_account_set_status(account_id, "rejected", tenant_id)
+    if acc is None:
+        raise HTTPException(404, "Customer account not found")
+    return acc
 
 
 @app.post("/api/auth/logout")
@@ -326,6 +635,13 @@ async def startup() -> None:
         if b_tok and len(b_tok) < 32:
             raise RuntimeError("FATAL: WA_BRIDGE_TOKEN is too weak (< 32 characters)! Backend refuses to start with an insecure token (fail-closed).")
     db.init()
+    db.init_platform()  # central users + sessions store for multi-tenant login
+    for tenant in db.tenant_ids():  # a login lasts 30 days, too long to wait for a schema upgrade
+        try:
+            db.ensure_tenant_db(tenant)
+        except Exception as e:
+            log.warning("workspace %s could not be upgraded: %s", tenant, e)
+    db.fail_interrupted_targets()
     try:
         startup_purged = db.purge_old_non_allowed_messages()
         if startup_purged:
@@ -378,7 +694,7 @@ async def shutdown() -> None:
     await brain.close_http()
 
 
-@app.get("/api/system/info")
+@app.get("/api/system/info", dependencies=[Depends(_owner_only)])
 def get_system_info(request: Request) -> dict:
     """System diagnostics — requires owner Bearer token.
 
@@ -421,7 +737,7 @@ async def health_ready() -> dict:
 
 
 @app.get("/health")
-async def health() -> dict:
+def health() -> dict:  # not async: it reads the database for ~0.1 s, which would freeze live calls
     """Which integrations are live. The dashboard uses this to warn on setup gaps."""
     import recording
     self_chk = getattr(app.state, "self_check", None)
@@ -474,7 +790,7 @@ def _effective_tts_provider() -> str:
     return (getattr(voice, "PROVIDER", "") or "edge").strip().lower() or "edge"
 
 
-@app.get("/api/models/hub")
+@app.get("/api/models/hub", dependencies=[Depends(_owner_only)])
 def get_models_hub() -> dict:
     import secrets_store
     active_llm = brain.CHAT_MODEL
@@ -574,7 +890,7 @@ def get_models_routing() -> dict:
     return provider_router.routing_summary()
 
 
-@app.put("/api/models/routing")
+@app.put("/api/models/routing", dependencies=[Depends(_owner_only)])
 def put_models_routing(request: Request, payload: dict = Body(...)) -> dict:
     _require_key_management_allowed(request)
     import provider_router
@@ -586,7 +902,7 @@ def put_models_routing(request: Request, payload: dict = Body(...)) -> dict:
     return provider_router.routing_summary()
 
 
-@app.post("/api/models/switch")
+@app.post("/api/models/switch", dependencies=[Depends(_owner_only)])
 def switch_model(request: Request, payload: dict = Body(...)) -> dict:
     # 1. Bearer token auth check
     if auth.API_TOKEN and not auth.check_auth(request):
@@ -676,7 +992,7 @@ def _require_key_management_allowed(request: Request) -> None:
     auth.require_strict_principal(request)
 
 
-@app.put("/api/models/{model_id:path}/key")
+@app.put("/api/models/{model_id:path}/key", dependencies=[Depends(_owner_only)])
 def set_model_key(model_id: str, request: Request, payload: dict = Body(...)) -> dict:
     import secrets_store
     _require_key_management_allowed(request)
@@ -697,7 +1013,7 @@ def set_model_key(model_id: str, request: Request, payload: dict = Body(...)) ->
     return {"ok": True, "keyEnv": key_env, "keyStatus": secrets_store.status(key_env)}
 
 
-@app.delete("/api/models/{model_id:path}/key")
+@app.delete("/api/models/{model_id:path}/key", dependencies=[Depends(_owner_only)])
 def delete_model_key(model_id: str, request: Request) -> dict:
     import secrets_store
     _require_key_management_allowed(request)
@@ -711,7 +1027,7 @@ def delete_model_key(model_id: str, request: Request) -> dict:
     return {"ok": True, "keyEnv": key_env, "keyStatus": secrets_store.status(key_env)}
 
 
-@app.post("/api/models/{model_id:path}/test")
+@app.post("/api/models/{model_id:path}/test", dependencies=[Depends(_owner_only)])
 async def test_model_provider(model_id: str, request: Request) -> dict:
     _require_key_management_allowed(request)
     entry = PROVIDER_REGISTRY.get(model_id)
@@ -794,7 +1110,7 @@ async def test_model_provider(model_id: str, request: Request) -> dict:
         return {"ok": False, "latencyMs": latency_ms, "error": safe_err}
 
 
-@app.post("/api/models/benchmark")
+@app.post("/api/models/benchmark", dependencies=[Depends(_owner_only)])
 async def run_models_benchmark(request: Request) -> dict:
     """Measure latency across configured TTS providers and save summary."""
     _require_key_management_allowed(request)
@@ -870,13 +1186,14 @@ def system_status() -> dict:
     return {
         "automation": worker.automation_enabled(),
         "whatsappAutoReply": db.auto_reply_global(),
+        "isMainOwner": db.current_tenant() == "default",
         "worker": worker.state(),
         "pendingJobs": db.get_pending_jobs_count(),
         "recentJobs": db.get_recent_jobs(10),
     }
 
 
-@app.get("/api/doctor")
+@app.get("/api/doctor", dependencies=[Depends(_owner_only)])
 async def get_doctor_diagnostics(request: Request) -> dict:
     """Run full diagnostic doctor checks and return results for the dashboard System Check card."""
     auth.require_auth(request)
@@ -911,8 +1228,9 @@ def stats() -> dict:
 
 
 @app.get("/api/calls")
-def calls(limit: int = 50, tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
-    items = db.get_calls(limit, tenant_id=tenant_id)
+def calls(limit: int = Query(50, ge=1), q: str = "", outcome: str = "",
+          tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    items = db.get_calls(limit, tenant_id=tenant_id, q=q, outcome=outcome)
     for item in items:
         if item.get("recordingUrl") and item["recordingUrl"].startswith("/api/"):
             item["recordingUrl"] = auth.sign_media_url(item["recordingUrl"], tenant_id=tenant_id)
@@ -935,7 +1253,10 @@ def call_detail(call_id: str, tenant_id: str = Depends(auth.require_principal)) 
 
 def _call_file(call_id: str, ext: str, tenant_id: str) -> str:
     owner = db.get_call_owner(call_id)
-    if owner is not None and owner != tenant_id:
+    # Fail closed: the request is already routed to this tenant's own DB file, so a
+    # call missing from it (owner is None) belongs to another business — never serve
+    # its file from the shared recordings dir just because the file happens to exist.
+    if owner != tenant_id:
         raise HTTPException(404, "No such recording")
     try:
         p = recording.path(call_id, ext)
@@ -1018,7 +1339,7 @@ async def outbound(number: str = Body(..., embed=True)) -> dict:
         raise HTTPException(503, str(e))
 
 
-@app.post("/api/vapi/sip-number")
+@app.post("/api/vapi/sip-number", dependencies=[Depends(_owner_only)])
 async def sip_number(sip_uri: str = Body(..., embed=True)) -> dict:
     """One-time setup: give our own PBX a Vapi SIP endpoint to dial."""
     try:
@@ -1075,34 +1396,80 @@ def _verify_bridge_token(token: str | None) -> None:
         raise HTTPException(401, "bad or missing bridge token")
 
 
+def _bridge_tenant(x_tenant_id: str | None) -> str:
+    """The business an inbound bridge message belongs to. Unknown/blank is
+    rejected so a message never silently lands in the owner's DB."""
+    tenant = (x_tenant_id or "").strip()
+    if not db.tenant_exists(tenant):
+        raise HTTPException(400, "unknown or missing X-Tenant-Id")
+    return tenant
+
+
+async def _handle_in_tenant(tenant: str, message: dict) -> None:
+    """Run the inbound pipeline under the business the message belongs to, so it
+    is stored in that tenant's DB and its reply goes out from that number.
+    Set inside the background task because the request context is gone by then."""
+    dtok = db.set_active_tenant(tenant)
+    ptok = db.set_active_db_path(db.tenant_db_path(tenant)) if tenant != "default" else None
+    try:
+        await whatsapp.handle(message)
+    finally:
+        if ptok is not None:
+            db.reset_active_db_path(ptok)
+        db.reset_active_tenant(dtok)
+
+
 @app.post("/api/whatsapp/web/incoming")
 async def whatsapp_web_incoming(
-    request: Request, tasks: BackgroundTasks, x_bridge_token: str | None = Header(default=None)
+    request: Request, tasks: BackgroundTasks,
+    x_bridge_token: str | None = Header(default=None),
+    x_tenant_id: str | None = Header(default=None),
 ) -> dict:
     """Inbound from the local wa-bridge. Same pipeline as the Meta webhook."""
     _verify_bridge_token(x_bridge_token)
+    tenant = _bridge_tenant(x_tenant_id)
     payload = await request.json()
-    log.info("[whatsapp:trace] backend accepted: msg_id=%s", payload.get("id"))
-    tasks.add_task(whatsapp.handle, whatsapp_web.parse(payload))
+    log.info("[whatsapp:trace] backend accepted: msg_id=%s tenant=%s", payload.get("id"), tenant)
+    tasks.add_task(_handle_in_tenant, tenant, whatsapp_web.parse(payload))
     return {"ok": True}
 
 
-async def _store_chat_history(threads: list[dict]) -> dict:
+async def _store_chat_history(threads: list[dict], tasks: BackgroundTasks | None = None) -> dict:
     try:
-        count = await asyncio.to_thread(db.import_whatsapp_history, threads)
+        count, touched_phones = await asyncio.to_thread(db.import_whatsapp_history_detailed, threads)
     except (KeyError, TypeError, ValueError) as err:
         raise HTTPException(422, "Invalid WhatsApp history batch") from err
     if count:
         events.broadcast("message_update", {"history": True, "messages": count})
+    if touched_phones and tasks is not None:
+        try:
+            import tone_adapter
+            if tone_adapter.is_globally_enabled():
+                tasks.add_task(tone_adapter.maybe_refresh_for_phones, touched_phones)
+        except Exception as exc:
+            log.warning("tone history refresh schedule error: %s", type(exc).__name__)
     return {"threads": len(threads), "messages": count}
 
 
 @app.post("/api/whatsapp/web/history")
-async def whatsapp_web_history(threads: list[dict] = Body(embed=True), x_bridge_token: str | None = Header(default=None)) -> dict:
+async def whatsapp_web_history(
+    tasks: BackgroundTasks,
+    threads: list[dict] = Body(embed=True),
+    x_bridge_token: str | None = Header(default=None),
+    x_tenant_id: str | None = Header(default=None),
+) -> dict:
     _verify_bridge_token(x_bridge_token)
     if whatsapp.PROVIDER != "web":
         raise HTTPException(400, "WhatsApp Web history requires the web provider")
-    return await _store_chat_history(threads)
+    tenant = _bridge_tenant(x_tenant_id)
+    dtok = db.set_active_tenant(tenant)
+    ptok = db.set_active_db_path(db.tenant_db_path(tenant)) if tenant != "default" else None
+    try:
+        return await _store_chat_history(threads, tasks=tasks)
+    finally:
+        if ptok is not None:
+            db.reset_active_db_path(ptok)
+        db.reset_active_tenant(dtok)
 
 
 @app.get("/api/whatsapp/status")
@@ -1221,6 +1588,8 @@ async def whatsapp_link() -> dict:
         "status": state.get("status", "offline"),
         "number": state.get("me"),
         "qr": state.get("qr"),
+        "pairingCode": state.get("pairingCode"),
+        "pairingError": state.get("pairingError"),
         "error": state.get("error"),
         "quietMinutes": quiet_minutes,
         "recoveries": state.get("recoveries", 0),
@@ -1299,7 +1668,7 @@ def auto_reply_thread(phone: str, enabled: bool = Body(..., embed=True), tenant_
 
 
 @app.post("/api/whatsapp/sync")
-async def whatsapp_sync(request: Request, chats: int = Body(20, embed=True, gt=0), messages: int = Body(10, embed=True, gt=0),
+async def whatsapp_sync(request: Request, tasks: BackgroundTasks, chats: int = Body(20, embed=True, gt=0), messages: int = Body(10, embed=True, gt=0),
                         full: bool = Body(False, embed=True)) -> dict:
     """Pull existing WhatsApp chats into the dashboard.
 
@@ -1319,7 +1688,7 @@ async def whatsapp_sync(request: Request, chats: int = Body(20, embed=True, gt=0
         if e.response.status_code == 503:
             raise HTTPException(503, e.response.json().get("error", "Chat import unavailable"))
         raise
-    return await _store_chat_history(threads)
+    return await _store_chat_history(threads, tasks=tasks)
 
 
 @app.post("/api/whatsapp/logout")
@@ -1330,16 +1699,247 @@ async def whatsapp_logout(tenant_id: str = Depends(auth.require_principal)) -> d
     return {"ok": True}
 
 
+@app.post("/api/whatsapp/pair")
+async def whatsapp_pair(payload: PairRequest, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    """Link WhatsApp by phone number: returns an 8-char code to type into the app
+    (WhatsApp → Linked Devices → Link with phone number), alongside the QR option."""
+    if whatsapp.PROVIDER != "web":
+        raise HTTPException(400, "Sirf WhatsApp Web provider number se link kar sakta hai")
+    try:
+        return await whatsapp_web.request_pairing_code(payload.phone)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(502, f"Code nahi mila: {e}")
+
+
+@app.post("/api/whatsapp/start")
+async def whatsapp_start(tenant_id: str = Depends(auth.require_principal)) -> dict:
+    """Spawn this business's own WhatsApp worker so its QR/pairing appears.
+    A plain status poll does not start a worker, so the dashboard calls this
+    when the owner clicks Connect."""
+    if whatsapp.PROVIDER != "web":
+        raise HTTPException(400, "Sirf WhatsApp Web provider QR/number se link hota hai")
+    try:
+        return await whatsapp_web.start_link()
+    except Exception as e:
+        raise HTTPException(502, f"WhatsApp start nahi hua (bridge chaloo hai?): {e}")
+
+
 @app.post("/api/whatsapp/send")
-async def whatsapp_send(to: str = Body(...), text: str = Body(...), tenant_id: str = Depends(auth.require_principal)) -> dict:
+async def whatsapp_send(
+    tasks: BackgroundTasks,
+    to: str = Body(...),
+    text: str = Body(...),
+    tenant_id: str = Depends(auth.require_principal),
+) -> dict:
     """Manual send from the dashboard — the owner taking over a thread."""
     try:
         result = await whatsapp.send_text(to, text)
     except RuntimeError as e:
         raise HTTPException(503, str(e))
-    db.add_message(to, "us", "text", text, wa_id=whatsapp.receipt_id(result))
+    db.add_message(to, "us", "text", text, wa_id=whatsapp.receipt_id(result), origin="human_dashboard")
     events.broadcast("message_update", {"phone": to, "direction": "us"})
+    try:
+        import tone_adapter
+        if tone_adapter.is_globally_enabled():
+            tasks.add_task(tone_adapter.maybe_refresh_for_phones, [to], tenant_id)
+    except Exception as exc:
+        log.warning("tone send refresh schedule error: %s", type(exc).__name__)
     return result
+
+
+@app.get("/api/whatsapp/tone-settings")
+def get_whatsapp_tone_settings(tenant_id: str = Depends(auth.require_principal)) -> dict:
+    import tone_adapter
+    return {
+        "enabled": tone_adapter.is_globally_enabled(),
+        "min_owner_messages": tone_adapter._min_owner_messages(),
+        "max_per_day": tone_adapter._max_per_day(),
+        "daily_used": tone_adapter._daily_count(),
+    }
+
+
+@app.put("/api/whatsapp/tone-settings")
+def update_whatsapp_tone_settings(
+    payload: dict = Body(...),
+    tenant_id: str = Depends(auth.require_principal),
+) -> dict:
+    import tone_adapter
+    if "enabled" in payload:
+        db.set_setting(tone_adapter.ADAPTIVE_TONE_SETTING, "on" if bool(payload["enabled"]) else "off")
+    if "min_owner_messages" in payload and payload["min_owner_messages"] is not None:
+        try:
+            n = max(1, min(50, int(payload["min_owner_messages"])))
+        except (TypeError, ValueError):
+            raise HTTPException(422, "min_owner_messages must be an integer")
+        db.set_setting(tone_adapter.MIN_MSGS_SETTING, str(n))
+    tone_adapter.invalidate_style_cache()
+    events.broadcast("status_change", {"adaptive_tone_enabled": tone_adapter.is_globally_enabled()})
+    return {
+        "enabled": tone_adapter.is_globally_enabled(),
+        "min_owner_messages": tone_adapter._min_owner_messages(),
+        "max_per_day": tone_adapter._max_per_day(),
+        "daily_used": tone_adapter._daily_count(),
+    }
+
+
+@app.get("/api/whatsapp/styles")
+def list_whatsapp_styles(tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    import tone_adapter
+    return tone_adapter.list_contact_styles(tenant_id=tenant_id)
+
+
+@app.get("/api/whatsapp/styles/{phone}")
+def get_whatsapp_contact_style(phone: str, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    import tone_adapter
+    norm = db.normalize_phone(phone)
+    if not norm or "@" in norm:
+        raise HTTPException(422, "Invalid direct phone number")
+    _, owner_cnt, _ = tone_adapter.fetch_owner_training_pairs(norm, tenant_id=tenant_id)
+    return {
+        "phone": norm,
+        "tenant_id": tenant_id,
+        "globally_enabled": tone_adapter.is_globally_enabled(),
+        "min_owner_messages": tone_adapter._min_owner_messages(),
+        "owner_message_count": owner_cnt,
+        "profile": tone_adapter.get_contact_style(norm, tenant_id=tenant_id),
+    }
+
+
+@app.put("/api/whatsapp/styles/{phone}")
+def update_whatsapp_contact_style(
+    phone: str,
+    payload: dict = Body(...),
+    tenant_id: str = Depends(auth.require_principal),
+) -> dict:
+    import tone_adapter
+    norm = db.normalize_phone(phone)
+    if not norm or "@" in norm:
+        raise HTTPException(422, "Invalid direct phone number")
+    saved = tone_adapter.update_contact_style_controls(
+        norm,
+        tenant_id=tenant_id,
+        enabled=payload.get("enabled") if "enabled" in payload else None,
+        locked=payload.get("locked") if "locked" in payload else None,
+        manual_override=payload.get("manual_override") if "manual_override" in payload else None,
+        formality=payload.get("formality") if "formality" in payload else None,
+        style_summary=payload.get("style_summary") if "style_summary" in payload else None,
+        address_form=payload.get("address_form") if "address_form" in payload else None,
+    )
+    return {"ok": True, "profile": saved}
+
+
+@app.delete("/api/whatsapp/styles/{phone}")
+def delete_whatsapp_contact_style(phone: str, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    import tone_adapter
+    norm = db.normalize_phone(phone)
+    if not norm or "@" in norm:
+        raise HTTPException(422, "Invalid direct phone number")
+    return {"ok": True, "deleted": tone_adapter.delete_contact_style(norm, tenant_id=tenant_id)}
+
+
+async def _maybe_deep_sync_contact(phone: str, limit: int = 40) -> dict:
+    """Pull up to `limit` historical messages for one direct contact, rate-limited to 1/hour."""
+    norm = db.normalize_phone(phone)
+    if not norm or "@" in norm or whatsapp.PROVIDER != "web" or db.is_opted_out(norm):
+        return {"synced": False, "reason": "ineligible"}
+    key = f"tone_deep_sync_at:{norm}"
+    now_ts = int(time.time())
+    try:
+        prev_ts = int(db.get_setting(key, "0") or "0")
+    except (TypeError, ValueError):
+        prev_ts = 0
+    if prev_ts > 0 and (now_ts - prev_ts) < 3600:
+        return {"synced": False, "reason": "rate_limited"}
+    try:
+        threads = await whatsapp_web.sync_chat(norm, limit=min(40, max(1, int(limit))))
+    except Exception as exc:
+        log.warning("single-chat deep sync failed for *%s: %s", norm[-4:], type(exc).__name__)
+        return {"synced": False, "reason": "bridge_unavailable"}
+    db.set_setting(key, str(now_ts))
+    if not threads:
+        return {"synced": True, "messages": 0}
+    try:
+        count, _ = await asyncio.to_thread(db.import_whatsapp_history_detailed, threads)
+    except Exception as exc:
+        log.warning("single-chat deep sync import failed for *%s: %s", norm[-4:], type(exc).__name__)
+        return {"synced": False, "reason": "import_failed"}
+    if count:
+        events.broadcast("message_update", {"history": True, "messages": count})
+    return {"synced": True, "messages": count}
+
+
+@app.post("/api/whatsapp/styles/{phone}/refresh")
+async def refresh_whatsapp_contact_style(
+    phone: str,
+    tenant_id: str = Depends(auth.require_principal),
+) -> dict:
+    import tone_adapter
+    norm = db.normalize_phone(phone)
+    if not norm or "@" in norm:
+        raise HTTPException(422, "Tone learning applies to direct individual chats only")
+    need = tone_adapter._min_owner_messages()
+    _, owner_cnt, _ = await asyncio.to_thread(
+        tone_adapter.fetch_owner_training_pairs, norm, tenant_id=tenant_id
+    )
+    deep_sync = None
+    if owner_cnt < need:
+        deep_sync = await _maybe_deep_sync_contact(norm, limit=40)
+        if deep_sync.get("synced"):
+            _, owner_cnt, _ = await asyncio.to_thread(
+                tone_adapter.fetch_owner_training_pairs, norm, tenant_id=tenant_id
+            )
+    try:
+        saved = await tone_adapter.refresh_contact_style(norm, tenant_id=tenant_id, force=True)
+    except tone_adapter.ToneBudgetError as exc:
+        raise HTTPException(429, str(exc))
+    except Exception as exc:
+        log.warning("tone refresh failed for *%s: %s", norm[-4:], type(exc).__name__)
+        raise HTTPException(503, f"Could not analyze contact tone: {type(exc).__name__}")
+    if not saved:
+        return {
+            "ok": False,
+            "detail": f"Need at least {need} eligible messages written by you in this chat (currently {owner_cnt}).",
+            "owner_message_count": owner_cnt,
+            "deep_sync": deep_sync,
+            "profile": tone_adapter.get_contact_style(norm, tenant_id=tenant_id),
+        }
+    return {"ok": True, "owner_message_count": owner_cnt, "deep_sync": deep_sync, "profile": saved}
+
+
+@app.post("/api/whatsapp/styles/{phone}/approve")
+def approve_whatsapp_contact_style(
+    phone: str,
+    tenant_id: str = Depends(auth.require_principal),
+) -> dict:
+    import tone_adapter
+    norm = db.normalize_phone(phone)
+    if not norm or "@" in norm:
+        raise HTTPException(422, "Invalid direct phone number")
+    saved = tone_adapter.approve_contact_style(norm, tenant_id=tenant_id)
+    if not saved:
+        raise HTTPException(404, "No tone profile found for this contact")
+    return {"ok": True, "profile": saved}
+
+
+@app.post("/api/whatsapp/styles/{phone}/preview")
+async def preview_whatsapp_contact_style(
+    phone: str,
+    payload: dict = Body(...),
+    tenant_id: str = Depends(auth.require_principal),
+) -> dict:
+    import tone_adapter
+    norm = db.normalize_phone(phone)
+    msg = (payload.get("message") or "").strip()
+    if not norm or "@" in norm:
+        raise HTTPException(422, "Invalid direct phone number")
+    if not msg:
+        raise HTTPException(422, "Preview message is required")
+    try:
+        return await tone_adapter.preview_contact_reply(norm, msg, tenant_id=tenant_id)
+    except Exception as exc:
+        raise HTTPException(503, f"Preview failed: {type(exc).__name__}")
 
 
 @app.get("/api/business/profile")
@@ -1347,9 +1947,7 @@ def get_business_profile(request: Request) -> dict:
     auth.require_auth(request)
     default_agent = db.get_agent() or {}
     agent_name = default_agent.get("name", "Front desk")
-    raw_b = (db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or "").strip()
-    owner_name = (db.get_setting("owner_name") or os.getenv("OWNER_NAME") or "").strip()
-    owner_name_hindi = (db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or "").strip()
+    raw_b, owner_name, owner_name_hindi = db.business_identity()
     is_set = bool(raw_b) and (raw_b.lower() != agent_name.lower())
     return {
         "business_name": raw_b if is_set else "",
@@ -1377,9 +1975,9 @@ def update_business_profile(request: Request, payload: dict | None = None) -> di
             f"business_name cannot be the same as agent role/name ('{agent_name}'). Please provide your real business or shop name."
         )
 
-    if b_name:
+    if "business_name" in data:
         db.set_setting("business_name", b_name)
-    if o_name:
+    if "owner_name" in data:
         db.set_setting("owner_name", o_name)
     if "owner_name_hindi" in data:
         db.set_setting("owner_name_hindi", o_name_hi)
@@ -1395,8 +1993,11 @@ def voice_profile() -> dict:
 
 
 @app.get("/api/voice/library")
-async def voice_library(refresh: bool = False) -> list[dict]:
-    """Ready-made voices. Free on every Cartesia plan, unlike cloning."""
+async def voice_library(
+    refresh: bool = False,
+    _: str = Depends(auth.require_principal),
+) -> list[dict]:
+    """Ready-made and cloned voices selectable across WebCall, WhatsApp, and Agents."""
     try:
         return await voice.library(refresh)
     except RuntimeError as e:
@@ -1419,6 +2020,23 @@ def voice_select(voice_id: str = Body(...), name: str = Body(...)) -> dict:
         voice.select(voice_id, name)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
+    return voice.profile()
+
+
+@app.post("/api/voice/provider")
+def voice_provider(provider: str = Body(..., embed=True)) -> dict:
+    """Let the user switch TTS provider from the dashboard (per-tenant)."""
+    p = (provider or "").strip().lower()
+    if p not in voice.VALID_PROVIDERS:
+        raise HTTPException(400, f"Unknown provider: {provider}")
+    db.set_setting("voice_provider", p)
+    # Give the new provider a working ready-made voice so it speaks immediately.
+    default_voice = {"sarvam": "ritu", "edge": "hi-IN-SwaraNeural"}.get(p)
+    if default_voice:
+        try:
+            voice.select(default_voice, default_voice)
+        except ValueError:
+            pass
     return voice.profile()
 
 
@@ -1671,7 +2289,9 @@ def play_cloned_audio(filename: str, tenant_id: str = Depends(auth.require_media
     if not filename or "/" in filename or "\\" in filename or ".." in filename or Path(filename).name != filename:
         raise HTTPException(400, "Invalid filename")
     owner = db.get_cloned_audio_owner(filename)
-    if owner is not None and owner != tenant_id:
+    # Fail closed: a file missing from this tenant's own DB (owner is None) belongs to
+    # another business — never serve it from the shared clones dir just because it exists.
+    if owner != tenant_id:
         raise HTTPException(404, "Audio file not found")
     base_dir = cloning.CLONED_AUDIO_DIR.resolve()
     path = (base_dir / filename).resolve()
@@ -1753,8 +2373,16 @@ def agent_delete(agent_id: int) -> dict:
 # --- contacts -----------------------------------------------------------
 
 @app.get("/api/contacts")
-def contacts(tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
-    return db.filter_rows_by_tenant("contacts", db.get_contacts(), tenant_id)
+def contacts(limit: int = Query(200, ge=1), q: str = "",
+             tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    return db.filter_rows_by_tenant("contacts", db.get_contacts(limit, q), tenant_id)
+
+
+@app.get("/api/customer/overview")
+def customer_overview(phone: str = Query(..., min_length=3),
+                      tenant_id: str = Depends(auth.require_principal)) -> dict:
+    """Everything known about one customer, by phone, for the web-call client box."""
+    return db.customer_overview(phone, tenant_id)
 
 
 @app.get("/api/contacts/{contact_id}")
@@ -1788,6 +2416,15 @@ def conversation_delete(conversation_id: int, tenant_id: str = Depends(auth.requ
     if not db.check_tenant_row("conversations", conversation_id, tenant_id):
         raise HTTPException(404, "No such conversation")
     db.delete_conversation(conversation_id)
+    return {"ok": True}
+
+
+@app.delete("/api/conversations/{conversation_id}/messages/{message_id}")
+def conversation_message_delete(conversation_id: int, message_id: int, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("conversations", conversation_id, tenant_id):
+        raise HTTPException(404, "No such conversation")
+    if not db.delete_message(conversation_id, message_id):
+        raise HTTPException(404, "No such message")
     return {"ok": True}
 
 
@@ -1883,7 +2520,7 @@ async def _run_campaign(campaign_id: int) -> None:
     Sequential on purpose: a parallel dialer on an unverified trunk is how you
     get rate-limited or flagged for spam on the first run.
     """
-    while (target := db.next_pending_target(campaign_id)):
+    while True:
         if not worker.automation_enabled():
             log.info("campaign %d paused: automation disabled globally", campaign_id)
             db.set_campaign_status(campaign_id, "paused")
@@ -1894,6 +2531,8 @@ async def _run_campaign(campaign_id: int) -> None:
         ).get("status") != "running":
             return  # stopped from the dashboard
 
+        if not (target := db.claim_next_target(campaign_id)):
+            break
         # ISSUE-15: Check suppression table before dialing
         if db.is_opted_out(target["phone"]):
             log.info("campaign %d: skipping target %s (suppressed/opted-out)", campaign_id, target["phone"])
@@ -1920,6 +2559,27 @@ async def _run_campaign(campaign_id: int) -> None:
 @app.get("/api/analytics")
 def analytics(days: int = 30) -> dict:
     return db.get_analytics(days)
+
+
+# --- usage tracking + owner admin ---------------------------------------
+
+@app.post("/api/track")
+def track_usage(feature: str = Body("", embed=True), kind: str = Body("feature", embed=True)) -> dict:
+    """Fire-and-forget usage beacon from the dashboard (per logged-in business)."""
+    db.record_usage_event(db.current_tenant(), kind, feature)
+    return {"ok": True}
+
+
+@app.get("/api/admin/usage", dependencies=[Depends(_owner_only)])
+def admin_usage(days: int = 30) -> dict:
+    """Cross-tenant credits / cost / feature rollup. Owner ('default') only."""
+    return db.admin_usage_summary(days)
+
+
+@app.get("/api/admin/latency", dependencies=[Depends(_owner_only)])
+def admin_latency() -> dict:
+    """How fast each part of the server answers, slowest first."""
+    return request_guard.report()
 
 
 # --- stock management ---------------------------------------------------
@@ -2120,10 +2780,33 @@ async def web_call_ticket(request: Request) -> dict:
             and (not fwd or all(p.strip() in loopback_set for p in fwd.split(",")))
         )
         if not is_direct_local:
-            auth_header = request.headers.get("authorization", "")
-            token = auth_header.replace("Bearer ", "").strip() if auth_header.startswith("Bearer ") else ""
-            if not token or not assistant_auth.auth_manager.verify_session_token(token):
-                raise HTTPException(403, "Remote assistant mode requires a valid session token.")
+            # The owner's dashboard login (same-origin cookie or bearer session)
+            # authorises their OWN business's assistant — no separate PIN needed.
+            bearer = auth._extract_token(request) or ""
+            owner_session = (
+                auth.verify_session_token(bearer)
+                or auth.verify_session_token(request.cookies.get(auth.SESSION_COOKIE_NAME))
+            )
+            if not owner_session and not assistant_auth.auth_manager.verify_session_token(bearer):
+                raise HTTPException(403, "Assistant mode requires owner login.")
+
+    # Phase 2: per-business daily free-call cap on the OWNER's API keys. The main
+    # business (tenant "default") is unlimited — it owns the keys; every NEW signed-up
+    # business gets DAILY_CALL_LIMIT calls/day, then is blocked until IST midnight.
+    sess_tenant = (
+        auth.verify_session_token(auth._extract_token(request))
+        or auth.verify_session_token(request.cookies.get(auth.SESSION_COOKIE_NAME))
+    )
+    if sess_tenant and sess_tenant != "default":
+        try:
+            limit = int(os.getenv("DAILY_CALL_LIMIT", "10"))
+        except ValueError:
+            limit = 10
+        if limit < 1:
+            limit = 10
+        allowed, _used = db.check_and_bump_daily_calls(sess_tenant, limit)
+        if not allowed:
+            raise HTTPException(429, f"Aaj ki free calls ({limit}) khatam ho gayi. Kal phir try karein.")
 
     try:
         token = await webcall_gate.gate.issue_ticket(client_ip, mode=mode, agent_id=agent_id)
@@ -2186,11 +2869,31 @@ async def web_call(ws: WebSocket) -> None:
     agent_id = ticket_data.get("agent_id") or ws.query_params.get("agent")
     mode = ticket_data.get("mode") or ws.query_params.get("mode")
     assistant = mode == "assistant"
-    if assistant and not await _owner_ok(ws):
-        await ws.send_json({"type": "error", "text": "Assistant mode needs the owner PIN "
-                            "(ASSISTANT_PIN in backend/.env) when used from another device."})
-        await ws.close()
-        return
+    # The login middleware covers http only, so read the session here too: a
+    # signed-in business must reach its OWN agents, not the main owner's.
+    login = auth.verify_session_record(ws.cookies.get(auth.SESSION_COOKIE_NAME)) or {}
+    tenant = str(login.get("tenant_id") or "default")
+    if assistant:
+        tenant = await _owner_ok(ws)
+        if not tenant:
+            await ws.send_json({"type": "error", "text": "Assistant ke liye pehle dashboard mein login karein."})
+            await ws.close()
+            return
+
+    # The whole call runs in the owner's OWN business DB (physical isolation): the
+    # dashboard login's tenant, so one business never reaches another's data.
+    tenant_tok = db.set_active_tenant(tenant)
+    tenant_db_tok = None
+    if tenant != "default":
+        try:
+            tenant_db_tok = db.set_active_db_path(db.tenant_db_path(tenant))
+        except Exception:
+            tenant_db_tok = None
+
+    def _reset_tenant() -> None:
+        if tenant_db_tok is not None:
+            db.reset_active_db_path(tenant_db_tok)
+        db.reset_active_tenant(tenant_tok)
 
     session = webcall.Session(int(agent_id) if agent_id else None,
                               caller_key=ws.query_params.get("caller"), assistant=assistant)
@@ -2199,6 +2902,7 @@ async def web_call(ws: WebSocket) -> None:
     # 5. Concurrent slot acquisition
     if not await webcall_gate.gate.acquire_slot(session.id, client_ip):
         await ws.close(code=webcall_gate.WS_CLOSE_SERVER_BUSY)
+        _reset_tenant()
         return
     slot_acquired = True
 
@@ -2274,12 +2978,17 @@ async def web_call(ws: WebSocket) -> None:
             duration_sec = time.time() - call_start_time
             await webcall_gate.gate.release_slot(session.id, client_ip, duration_sec)
         session.close_record()
-        task = asyncio.create_task(_finalize(session))
-        _finalizing.add(task)
-        task.add_done_callback(_finalizing.discard)
+        _finalize_later(session)
+        _reset_tenant()
 
 
 _finalizing: set[asyncio.Task] = set()
+
+
+def _finalize_later(session) -> None:
+    task = asyncio.create_task(_finalize(session))
+    _finalizing.add(task)
+    task.add_done_callback(_finalizing.discard)
 
 _LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
@@ -2293,53 +3002,58 @@ def _get_loopback_set() -> set[str]:
     return {"127.0.0.1", "::1", "localhost", "testclient", "testserver"}
 
 
-async def _owner_ok(ws: WebSocket) -> bool:
-    """May this socket drive the owner assistant?
-    
-    Direct loopback on this machine (without remote proxying): yes.
-    Host header must also be loopback (protects against DNS rebinding).
-    From anywhere else (LAN, Docker bridge, or proxied through Caddy):
-    the first message MUST carry a valid session token.
-    Private/Docker addresses do NOT grant owner mode by themselves.
+async def _owner_ok(ws: WebSocket) -> str | None:
+    """Tenant for a socket allowed to drive the owner assistant, else None.
+
+    The dashboard login authorises it: the same-origin session cookie carries that
+    login's tenant, so a business can only ever reach its OWN assistant and data.
+    Without a login, loopback on this machine is the main owner (tenant
+    "default"). A session token — or a legacy
+    ASSISTANT_PIN-exchanged token — in the first message is also accepted.
     """
+    # The dashboard login cookie travels with the same-origin WS handshake. It
+    # comes first, so a business signed in on this machine still gets its own.
+    cookie_tenant = auth.verify_session_token(ws.cookies.get(auth.SESSION_COOKIE_NAME))
+    if cookie_tenant:
+        return cookie_tenant
+
     loopback_set = _get_loopback_set()
     host_hdr = ws.headers.get("host", "").split(":")[0].strip().lower()
     is_host_loopback = host_hdr in loopback_set
     real_ip = webcall_gate.get_real_client_ip(ws)
     fwd = ws.headers.get("x-forwarded-for", "")
     if real_ip in loopback_set and is_host_loopback and (not fwd or all(p.strip() in loopback_set for p in fwd.split(","))):
-        return True
+        return "default"
 
-    if not assistant_auth.auth_manager.is_pin_configured():
-        log.warning("Remote assistant connection rejected: ASSISTANT_PIN is unset, invalid, or default.")
-        return False
-
+    # Fallback: a token in the first message — a dashboard session token, or a
+    # legacy ASSISTANT_PIN-exchanged token (which maps to the main owner).
     try:
         first = await asyncio.wait_for(ws.receive_json(), timeout=15)
     except Exception:  # noqa: BLE001 - timeout, bad json, disconnect: all a no
-        return False
+        return None
 
     if not isinstance(first, dict) or first.get("type") != "auth":
-        return False
+        return None
 
-    # Session token authentication ONLY (raw PIN acceptance is removed on WebSocket)
-    token = first.get("token")
+    token = str(first.get("token") or "").strip()
     if not token:
         if hasattr(ws, "send_json"):
             await ws.send_json({
                 "type": "error",
-                "text": "WebSocket requires a session token. Obtain one via POST /api/assistant/auth first.",
+                "text": "Assistant ke liye owner login chahiye — pehle dashboard mein login karein.",
                 "retry_after": 5,
             })
-        return False
+        return None
 
-    token_str = str(token).strip()
-    if assistant_auth.auth_manager.verify_session_token(token_str):
-        return True
+    sess_tenant = auth.verify_session_token(token)
+    if sess_tenant:
+        return sess_tenant
+    if assistant_auth.auth_manager.verify_session_token(token):
+        return "default"
 
     if hasattr(ws, "send_json"):
         await ws.send_json({"type": "error", "text": assistant_auth.GENERIC_ERROR_MESSAGE, "retry_after": 5})
-    return False
+    return None
 
 @app.post("/api/assistant/auth")
 async def assistant_auth_endpoint(request: Request, payload: dict = Body(...)) -> dict:
@@ -2388,6 +3102,118 @@ async def _finalize(session) -> None:
         events.broadcast("call_update", {"callId": session.id, "status": "ended"})
     except Exception as e:  # noqa: BLE001
         log.warning("post-call processing failed for %s: %s", session.id, e)
+
+
+# --- phone calls (Plivo) ------------------------------------------------
+
+_INDIAN_NUMBER = re.compile(r"91[1-9]\d{9}")
+
+
+def _indian_number(raw: str) -> str:
+    number = db.normalize_phone(raw)
+    if number and not _INDIAN_NUMBER.fullmatch(number):
+        raise HTTPException(422, "10 ank ka sahi number daalein, jaise 98123 45678.")
+    return number
+
+
+@app.get("/api/phone/line")
+def phone_line() -> dict:
+    return db.phone_line(db.current_tenant())
+
+
+@app.put("/api/phone/line")
+def phone_line_save(own_number: str = Body(..., embed=True)) -> dict:
+    db.set_own_number(db.current_tenant(), _indian_number(own_number))
+    return db.phone_line(db.current_tenant())
+
+
+@app.put("/api/agents/{agent_id}/answers-calls")
+def agent_answers_calls(agent_id: int, on: bool = Body(..., embed=True)) -> dict:
+    try:
+        db.set_answers_calls(agent_id, on)
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e
+    return {"ok": True}
+
+
+@app.get("/api/admin/phone-lines", dependencies=[Depends(_owner_only)])
+def admin_phone_lines() -> dict:
+    return {"connected": phone_call.configured(), "lines": db.phone_lines()}
+
+
+@app.put("/api/admin/phone-lines/{tenant}", dependencies=[Depends(_owner_only)])
+def admin_phone_line_assign(tenant: str, number: str = Body(..., embed=True)) -> dict:
+    number = _indian_number(number)
+    if number and number == db.phone_line(tenant)["ownNumber"]:
+        raise HTTPException(422, "Ye to dukaan ka apna number hai. Yahan khareeda hua number daalein.")
+    try:
+        db.assign_phone_number(tenant, number)
+    except (ValueError, LookupError) as e:
+        raise HTTPException(409, str(e)) from e
+    return {"ok": True}
+
+
+@app.post("/api/phone/answer")
+async def phone_answer(request: Request) -> Response:
+    """Plivo asks what to do with a call. Only a shop with an agent switched on picks up."""
+    base = os.getenv("PUBLIC_URL", "").rstrip("/")
+    if not base:
+        base = f"http{'s' if auth.is_https_request(request) else ''}://{request.headers.get('host', '')}"
+    form = {k: str(v) for k, v in (await request.form()).items()}
+    if not phone_call.signed_by_plivo(base + request.url.path, form,
+                                      request.headers.get("x-plivo-signature-v3-nonce", ""),
+                                      request.headers.get("x-plivo-signature-ma-v3", "")):
+        raise HTTPException(403, "Bad signature")
+
+    def answer(xml: str, why: str) -> Response:
+        log.info("phone call %s: %s", form.get("CallUUID"), why)
+        return Response(xml, media_type="application/xml")
+
+    tenant = db.business_for_number(db.normalize_phone(form.get("To", "")))
+    if not tenant:
+        return answer(phone_call.HANG_UP, "this number belongs to no shop")
+    with db.business(tenant):
+        agent_id = db.answering_agent()
+    if not agent_id:
+        return answer(phone_call.HANG_UP, "no agent is switched on")
+    if webcall_gate.gate.active_count >= webcall_gate.MAX_CONCURRENT_WEBCALLS:
+        return answer(phone_call.HANG_UP, "all lines are busy")
+    if not db.check_and_bump_daily_calls(f"phone:{tenant}", int(os.getenv("PHONE_DAILY_CALLS") or 50))[0]:
+        return answer(phone_call.HANG_UP, "this shop's calls for today are used up")
+    caller = db.normalize_phone(form.get("From", ""))
+    # Some networks show the forwarding shop instead of the caller. Then we do not know who it is.
+    if not caller.isdigit() or caller == db.phone_line(tenant)["ownNumber"]:
+        caller = "unknown"
+    ticket = phone_call.issue_ticket(tenant, agent_id, caller)
+    return answer(phone_call.answer_xml(f"{base.replace('http', 'ws', 1)}/api/phone/stream/{ticket}"), "answered")
+
+
+@app.websocket("/api/phone/stream/{ticket}")
+async def phone_stream(ws: WebSocket, ticket: str) -> None:
+    """The caller's voice, for a call phone_answer just accepted."""
+    call = phone_call.take_ticket(ticket)
+    if not call:
+        await ws.close(code=webcall_gate.WS_CLOSE_INVALID_TICKET)
+        return
+    with db.business(call["tenant"]):
+        caller = call["caller"]
+        session = webcall.Session(call["agent_id"], caller_key=None if caller == "unknown" else caller, phone=caller)
+        if not await webcall_gate.gate.acquire_slot(session.id, "phone"):
+            await ws.close(code=webcall_gate.WS_CLOSE_SERVER_BUSY)
+            return
+        try:
+            await ws.accept()
+            session.open_record()
+            db.record_usage_event(call["tenant"], "call", "Phone call")
+            await phone_call.talk(ws, session)
+            await ws.close()  # ends the call on Plivo's side too
+        except (WebSocketDisconnect, asyncio.TimeoutError):
+            pass
+        finally:
+            # 0 seconds: phone calls have their own daily limit and must not use up the web call one.
+            await webcall_gate.gate.release_slot(session.id)
+            session.close_record()
+            _finalize_later(session)
 
 
 # --- vapi webhook -------------------------------------------------------
@@ -2500,17 +3326,70 @@ def _save_report(msg: dict) -> None:
 
 def _run_tools(msg: dict) -> list[dict]:
     """Assistant-callable functions. Only what the demo needs, added on demand."""
+    import json as _json
+    import tools
+
+    phone = _caller(msg.get("call") or {})
     results = []
     for tc in msg.get("toolCallList", []):
         name = tc.get("name") or tc.get("function", {}).get("name", "")
         args = tc.get("arguments") or tc.get("function", {}).get("arguments") or {}
+        if isinstance(args, str):
+            try:
+                args = _json.loads(args)
+            except ValueError:
+                args = {}
         if name == "book_appointment":
             results.append({
                 "name": name,
                 "toolCallId": tc.get("id"),
-                "result": f"Booked for {args.get('slot', 'the requested slot')}.",
+                "result": tools.run(name, {
+                    "item": args.get("item") or "Appointment",
+                    "name": args.get("name"),
+                    "when": args.get("slot"),
+                }, {"channel": "call", "phone": None if phone == "unknown" else phone}),
             })
         else:
             results.append({"name": name, "toolCallId": tc.get("id"),
                             "result": "Not available right now."})
     return results
+
+
+# ---- Serve the built web UI (single-service deploy). Keep at the very end so
+# every API and WebSocket route is matched before this SPA fallback. ----
+import mimetypes  # noqa: E402
+
+from fastapi.staticfiles import StaticFiles  # noqa: E402
+
+mimetypes.add_type("image/webp", ".webp")  # missing from Python's list on Windows
+
+
+class BuiltFiles(StaticFiles):
+    """The website's build output. File names change with their content, so browsers keep them for a year."""
+
+    async def get_response(self, path: str, scope):
+        accepts = dict(scope["headers"]).get(b"accept-encoding", b"")
+        small = b"br" in accepts and self.lookup_path(path + ".br")[1]  # written by the website build
+        response = await super().get_response(path + ".br" if small else path, scope)
+        if small:
+            response.headers["Content-Encoding"] = "br"
+        response.headers["Vary"] = "Accept-Encoding"
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
+
+_WEBUI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "webui")
+if os.path.isdir(_WEBUI):
+    _assets_dir = os.path.join(_WEBUI, "assets")
+    if os.path.isdir(_assets_dir):
+        app.mount("/assets", BuiltFiles(directory=_assets_dir), name="assets")
+
+    @app.get("/{full_path:path}")
+    def _serve_spa(full_path: str):
+        # Real API 404s stay 404; everything else falls back to the SPA shell.
+        if full_path.startswith("api/") or full_path == "health":
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+        target = os.path.normpath(os.path.join(_WEBUI, full_path))
+        if full_path and target.startswith(_WEBUI + os.sep) and os.path.isfile(target):
+            return FileResponse(target)
+        return FileResponse(os.path.join(_WEBUI, "index.html"), headers={"Cache-Control": "no-cache"})

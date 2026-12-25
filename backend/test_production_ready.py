@@ -1,0 +1,276 @@
+"""Speed, privacy between businesses, limits and backups."""
+
+import asyncio
+import gzip
+import json
+import logging
+import os
+import time
+
+import pytest
+from starlette.testclient import TestClient
+
+import auth
+import db
+import events
+import main
+import request_guard
+
+TENANT = "t_00000000000000aa"
+
+
+@pytest.fixture
+def site(monkeypatch, tmp_path):
+    """The main owner's workspace plus one other business, on empty databases."""
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "main.db"))
+    monkeypatch.setattr(db, "PLATFORM_DB_PATH", str(tmp_path / "platform.db"))
+    monkeypatch.setattr(db, "_TENANTS_DIR", str(tmp_path / "tenants"))
+    db.init()
+    db.init_platform()
+    db.create_owner_credential("default", "x")
+    db.create_user("shop@example.com", "shop", "x", TENANT, verified=1)
+    db.ensure_tenant_db(TENANT)
+    return TestClient(main.app)
+
+
+def _as(tenant, **kw):
+    return {"Authorization": f"Bearer {auth.issue_session(tenant, **kw)[0]}"}
+
+
+def _chats(n, messages=3):
+    with db.connect() as conn:
+        for i in range(n):
+            conn.execute("INSERT INTO conversations (id, name, phone, updated_at) VALUES (?, ?, ?, ?)",
+                         (i + 1, f"Customer {i}", f"9198000{i:05d}", f"2026-01-01T00:{i:02d}:00+00:00"))
+            for m in range(messages):
+                conn.execute("INSERT INTO messages (conversation_id, sender, kind, body, read, created_at) VALUES (?,?,?,?,?,?)",
+                             (i + 1, "us" if m == 1 else "them", "text", f"chat {i} line {m}", int(m == 0),
+                              f"2026-01-01T00:00:{m:02d}+00:00"))
+
+
+# --- speed --------------------------------------------------------------
+
+def test_chat_list_costs_the_same_number_of_queries_for_any_number_of_chats(site, monkeypatch):
+    statements, real = [], db._open
+
+    def counting(*a, **k):
+        conn = real(*a, **k)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(db, "_open", counting)
+    counts = {}
+    for full in (True, False):
+        with db.connect() as conn:
+            conn.execute("DELETE FROM messages")
+            conn.execute("DELETE FROM conversations")
+        for n in (2, 40):
+            with db.connect() as conn:
+                conn.execute("DELETE FROM messages")
+                conn.execute("DELETE FROM conversations")
+            _chats(n)
+            statements.clear()
+            assert len(db.get_conversations(summary=not full)) == n
+            counts[full, n] = len(statements)
+    assert counts[True, 2] == counts[True, 40] and counts[False, 2] == counts[False, 40]
+
+
+def test_short_and_full_chat_lists_agree(site):
+    _chats(3)
+    with db.connect() as conn:
+        conn.execute("INSERT INTO conversations (id, name, phone, updated_at) VALUES (9, 'Empty', '919800099999', '2025-01-01')")
+        conn.execute("INSERT INTO opt_outs (phone, created_at) VALUES ('919800000001', '2026-01-01')")
+    full, short = db.get_conversations(), db.get_conversations(summary=True)
+    assert [m["text"] for m in full[0].pop("messages")] == ["chat 2 line 0", "chat 2 line 1", "chat 2 line 2"]
+    for c in full[1:]:
+        c.pop("messages")
+    assert full == short
+    assert [c["phone"][-5:] for c in short] == ["00002", "00001", "00000", "99999"]
+    assert short[0]["last"] == "chat 2 line 2" and short[0]["unread"] == 1
+    assert [c["isOptedOut"] for c in short] == [False, True, False, False]
+    assert short[3]["last"] == "" and short[3]["lastInboundIso"] is None
+
+
+def test_response_rate_counts_chats_with_a_sent_reply(site):
+    _chats(4, messages=1)
+    with db.connect() as conn:
+        conn.execute("INSERT INTO messages (conversation_id, sender, kind, body, failed, created_at) VALUES (1,'us','text','ok',0,'2026-01-02')")
+        conn.execute("INSERT INTO messages (conversation_id, sender, kind, body, failed, created_at) VALUES (2,'us','text','lost',1,'2026-01-02')")
+    assert db.get_stats()["whatsappResponseRate"] == 25.0
+
+
+def test_calls_and_contacts_search_the_whole_list_not_only_the_loaded_part(site):
+    with db.connect() as conn:
+        for i in range(60):
+            conn.execute("INSERT INTO calls (id, name, phone, intent, outcome, started_at) VALUES (?,?,?,?,?,?)",
+                         (f"c{i}", f"Caller {i}", f"98{i:08d}", "100% paneer" if i == 0 else "Hours",
+                          "Booked" if i < 2 else "Answered", f"2026-01-01T00:{i:02d}:00+00:00"))
+            conn.execute("INSERT INTO contacts (name, phone, status, created_at, last_seen_at) VALUES (?,?,?,?,?)",
+                         (f"Person {i}", f"97{i:08d}", "Lost" if i == 0 else "New", "2026-01-01", f"2026-01-01T00:{i:02d}:00+00:00"))
+    owner = _as("default")
+
+    def names(path):
+        return [r["name"] for r in site.get(path, headers=owner).json()]
+
+    assert len(names("/api/calls?limit=51")) == 51 and names("/api/calls?limit=1") == ["Caller 59"]
+    assert names("/api/calls?limit=5&q=PANEER") == names("/api/calls?limit=5&q=100%25") == ["Caller 0"]
+    assert names("/api/calls?limit=5&outcome=Booked") == ["Caller 1", "Caller 0"]
+    assert names("/api/calls?limit=5&outcome=Booked&q=caller 1") == ["Caller 1"]
+    assert len(names("/api/contacts?limit=51")) == 51
+    assert names("/api/contacts?limit=5&q=lost") == ["Person 0"]
+    assert site.get("/api/calls?limit=-1", headers=owner).status_code == 422
+
+
+@pytest.fixture
+def webui(tmp_path, monkeypatch):
+    folder = tmp_path / "ui"
+    folder.mkdir()
+    (folder / "app-1.js").write_text("plain")
+    (folder / "app-1.js.br").write_bytes(b"small")
+    (folder / "only.js").write_text("plain only")
+    from fastapi import FastAPI
+    app = FastAPI()
+    app.mount("/assets", main.BuiltFiles(directory=folder))
+    return TestClient(app)
+
+
+def test_built_files_are_sent_small_and_kept_by_the_browser(webui):
+    plain = webui.get("/assets/app-1.js", headers={"Accept-Encoding": "gzip"})
+    assert plain.content == b"plain" and "content-encoding" not in plain.headers
+    with webui.stream("GET", "/assets/app-1.js", headers={"Accept-Encoding": "gzip, br"}) as small:
+        assert b"".join(small.iter_raw()) == b"small"
+    assert small.headers["content-encoding"] == "br"
+    assert small.headers["content-type"].split(";")[0] == plain.headers["content-type"].split(";")[0]
+    for r in (plain, small):
+        assert "immutable" in r.headers["cache-control"] and r.headers["vary"] == "Accept-Encoding"
+    assert webui.get("/assets/only.js", headers={"Accept-Encoding": "br"}).text == "plain only"
+    missing = webui.get("/assets/gone.js", headers={"Accept-Encoding": "br"})
+    assert missing.status_code == 404 and "cache-control" not in missing.headers
+
+
+def test_big_lists_are_compressed_but_logins_and_live_events_are_not(site, monkeypatch):
+    _chats(40)
+    owner = {**_as("default"), "Accept-Encoding": "gzip"}
+    with site.stream("GET", "/api/conversations?summary=true", headers=owner) as r:
+        raw = b"".join(r.iter_raw())
+    assert r.headers["content-encoding"] == "gzip" and len(json.loads(gzip.decompress(raw))) == 40
+    for path in ("/api/auth/session", "/api/events", "/api/calls/abc/recording", "/api/web-call/ticket"):
+        assert not request_guard.GZIP.fullmatch(path)
+
+
+# --- privacy between businesses -----------------------------------------
+
+def test_live_events_stay_inside_the_business_they_belong_to(site):
+    tickets = {t: site.post("/api/events/ticket", headers=_as(t)).json()["ticket"] for t in ("default", TENANT)}
+
+    async def scenario():
+        boxes = {t: events.connect_client(events.verify_and_consume_ticket(k)) for t, k in tickets.items()}
+        try:
+            tok = db.set_active_tenant(TENANT)
+            events.broadcast("message_update", {"phone": "919800012345"})
+            db.reset_active_tenant(tok)
+            return {t: q.qsize() for t, q in boxes.items()}
+        finally:
+            for q in boxes.values():
+                events._clients.pop(q, None)
+
+    assert asyncio.run(scenario()) == {"default": 0, TENANT: 1}
+    assert events.verify_and_consume_ticket(tickets["default"]) is None  # single use
+
+
+@pytest.mark.parametrize("method,path,body", [
+    ("post", "/api/models/switch", {"type": "tts", "model_id": "edge"}),
+    ("put", "/api/models/routing", {"mode": "fastest"}),
+    ("put", "/api/models/sarvam/key", {"value": "sk_test_12345678"}),
+    ("post", "/api/models/sarvam/test", {}),
+    ("post", "/api/models/benchmark", {}),
+    ("get", "/api/models/hub", None),
+    ("get", "/api/doctor", None),
+    ("get", "/api/system/info", None),
+    ("get", "/api/admin/usage", None),
+    ("get", "/api/admin/latency", None),
+    ("post", "/api/vapi/sip-number", {"sip_uri": "sip:x@y"}),
+])
+def test_settings_shared_by_everyone_belong_to_the_main_owner(site, method, path, body):
+    kw = {"json": body} if body is not None else {}
+    # 403, not 401: the dashboard signs out on 401.
+    assert getattr(site, method)(path, headers=_as(TENANT), **kw).status_code == 403
+
+
+def test_main_owner_still_reaches_the_shared_settings(site):
+    for path in ("/api/models/hub", "/api/system/info", "/api/admin/latency"):
+        assert site.get(path, headers=_as("default")).status_code == 200
+    assert site.get("/api/system/status", headers=_as("default")).json()["isMainOwner"] is True
+    assert site.get("/api/system/status", headers=_as(TENANT)).json()["isMainOwner"] is False
+
+
+def test_a_customer_login_opens_only_the_customer_page(site):
+    customer = _as("default", role="customer", phone="919800012345")
+    assert site.get("/api/customer/me", headers=customer).status_code == 200
+    for path in ("/api/stats", "/api/admin/usage", "/api/languages", "/api/agents"):
+        assert site.get(path, headers=customer).status_code == 403
+    assert site.post("/api/events/ticket", headers=customer).status_code == 403
+
+
+# --- limits -------------------------------------------------------------
+
+def test_one_visitor_cannot_flood_the_api_or_create_endless_accounts(site, monkeypatch):
+    monkeypatch.setattr(request_guard, "PER_MINUTE", 3)
+    monkeypatch.setattr(request_guard.time, "time", lambda: 6000.0)
+    codes = [site.get("/api/auth/session", headers={"X-Forwarded-For": "9.9.9.9"}).status_code for _ in range(5)]
+    assert codes == [200, 200, 200, 429, 429]
+    assert site.get("/api/auth/session", headers={"X-Forwarded-For": "8.8.8.8"}).status_code == 200
+    assert {site.get("/api/auth/session").status_code for _ in range(9)} == {200}  # this computer: the WhatsApp bridge
+
+
+def test_signups_from_one_address_are_limited(site, monkeypatch):
+    monkeypatch.setattr(main.mailer, "otp_enabled", lambda: False)
+    monkeypatch.setattr(main, "SIGNUPS_PER_HOUR", 2)
+    main._SIGNUPS.clear()
+
+    def signup(i, ip="7.7.7.7"):
+        site.cookies.clear()
+        return site.post("/api/auth/signup", headers={"X-Forwarded-For": ip},
+                         json={"email": f"u{i}@example.com", "username": f"user_{i}", "password": "long-enough"}).status_code
+
+    assert [signup(1), signup(2), signup(3)] == [201, 201, 429]
+    assert signup(4, "6.6.6.6") == 201
+    assert db.email_exists("u3@example.com") is False
+
+
+# --- seeing what is slow, and not losing data ----------------------------
+
+def test_slow_and_failed_requests_are_logged_without_private_data(site, monkeypatch, caplog):
+    request_guard.recent.clear()
+    monkeypatch.setattr(request_guard, "SLOW_MS", 0)
+    with caplog.at_level(logging.WARNING, logger="voiceflow.request"):
+        r = site.get("/api/customer/overview?phone=919800012345", headers=_as("default"))
+    line = json.loads(caplog.records[-1].message)
+    assert line["id"] == r.headers["x-request-id"] and line["route"] == "/api/customer/overview"
+    assert "919800012345" not in caplog.text
+
+
+def test_speed_report_shows_the_slowest_visitors(site):
+    request_guard.recent.clear()
+    request_guard.recent.extend([("/api/calls", 10.0, 200)] * 90 + [("/api/calls", 900.0, 500)] * 10)
+    calls = next(r for r in site.get("/api/admin/latency", headers=_as("default")).json()["routes"] if r["route"] == "/api/calls")
+    assert calls == {"route": "/api/calls", "count": 100, "p50": 10, "p95": 900, "errors": 10}
+
+
+def test_daily_backup_opens_and_old_ones_go(site, tmp_path):
+    _chats(2)
+    old = tmp_path / "backups"
+    for day in range(1, 9):
+        (old / f"2020-01-0{day}").mkdir(parents=True)
+    (old / "my-own-copy").mkdir()
+    folder = db.backup_all(keep=3)
+    assert sorted(os.listdir(folder)) == sorted(["main.db", "platform.db", f"{TENANT}.db"])
+    assert sorted(os.listdir(old)) == ["2020-01-07", "2020-01-08", os.path.basename(folder), "my-own-copy"]
+    tok = db.set_active_db_path(os.path.join(folder, "main.db"))
+    try:
+        assert len(db.get_conversations()) == 2
+    finally:
+        db.reset_active_db_path(tok)
+    stamp = os.path.getmtime(os.path.join(folder, "main.db"))
+    time.sleep(0.05)
+    assert db.backup_all(keep=3) == folder and os.path.getmtime(os.path.join(folder, "main.db")) == stamp

@@ -199,7 +199,7 @@ def _normalize_lang(language: str | None) -> str:
 
 
 def _attribution_text() -> str:
-    p = _INDIC_ROOT / "ATTRIBUTION.md"
+    p = Path(__file__).resolve().parents[1] / "indic-tts" / "ATTRIBUTION.md"
     if p.is_file():
         return p.read_text(encoding="utf-8")
     return "IndicVoices-R (AI4Bharat, CC-BY-4.0) & Mozilla Common Voice (CC0-1.0)."
@@ -579,7 +579,8 @@ async def workspace(tenant: str = Depends(auth.require_strict_principal)) -> dic
     voices_list: list[dict[str, Any]] = []
     try:
         res = await voice_core_client.list_voices(provider="indicvoice")
-        voices_list = list(res.get("voices") or [])
+        # voice-core keeps every business's voices under one key: show only this one's.
+        voices_list = [v for v in res.get("voices") or [] if v.get("owner_id") == tenant]
     except Exception as exc:
         log.debug("voice-core IndicVoice list unavailable: %s", exc.__class__.__name__)
 
@@ -778,7 +779,11 @@ async def revoke_or_delete(
     tenant: str = Depends(auth.require_strict_principal),
 ) -> dict[str, Any]:
     try:
+        if (await voice_core_client.get_voice(voice_id)).get("owner_id") != tenant:
+            raise HTTPException(404, "Voice not found.")
         res = await voice_core_client.delete_voice(voice_id)
+    except HTTPException:
+        raise
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 404:
             raise HTTPException(404, "Voice not found.") from exc

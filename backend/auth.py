@@ -41,6 +41,11 @@ def _is_dev_open() -> bool:
     return (ENV or "").strip().lower() == "development" and not IS_PROD
 
 
+def _no_login_needed() -> bool:
+    """Development without an API_TOKEN is open only until an owner passphrase exists."""
+    return _is_dev_open() and not db.has_any_owner_credential()
+
+
 if not _is_dev_open() and not API_TOKEN:
     log.warning("CRITICAL: ENV=%s (non-development) but API_TOKEN is empty! All protected routes will reject requests.", ENV)
 
@@ -52,6 +57,7 @@ _OPEN_PATHS = frozenset({
     "/health/ready",
     "/api/events",                # Verified via one-time ticket inside events.sse_endpoint
     "/api/vapi/webhook",          # Verified via X-Vapi-Secret
+    "/api/phone/answer",          # Verified via Plivo's signature
     "/api/whatsapp/webhook",      # Verified via Meta verify token / signature
     "/api/whatsapp/web/incoming", # Verified via X-Bridge-Token
     "/api/whatsapp/web/history",  # Verified via the same bridge token
@@ -59,15 +65,23 @@ _OPEN_PATHS = frozenset({
     "/api/assistant/auth",        # Authenticated via ASSISTANT_PIN in assistant_auth
     "/api/assistant/status",      # Verified via session token in assistant_auth
     "/api/auth/login",            # Exchanges owner credential/API_TOKEN for short-lived HttpOnly session
+    "/api/auth/signup",           # Creates a new business account + its own isolated workspace
+    "/api/auth/verify-otp",       # Confirms a signup email with a one-time code
+    "/api/auth/resend-otp",       # Re-sends the signup email code
     "/api/auth/logout",           # Revokes session server-side and clears session cookies
     "/api/auth/session",          # Reports session state
     "/api/auth/bootstrap",        # First-owner passphrase setup (only when unbootstrapped)
     "/api/auth/bootstrap/status", # Reports whether first-owner credential is configured
+    "/api/auth/google",           # Verifies a Google ID token against the owner allowlist
+    "/api/auth/google/config",    # Public client id for the sign-in button
+    "/api/customer/login",        # Customer Google login (verifies ID token, sets customer session cookie)
 })
 
 _CSRF_EXEMPT_PATHS = frozenset({
     "/api/auth/login",
+    "/api/auth/google",
     "/api/auth/bootstrap",
+    "/api/customer/login",
 })
 _UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
@@ -96,16 +110,37 @@ def _configured_api_token() -> str:
 
 
 _EPHEMERAL_MEDIA_KEY = secrets.token_bytes(32)
+_SESSION_KEY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".session_key")
+
+
+def _persistent_media_key() -> bytes:
+    """A stable 32-byte signing key kept in .session_key so sessions survive
+    restarts (no API_TOKEN set). Without this a fresh random key each start
+    invalidated every login on every restart."""
+    try:
+        if os.path.exists(_SESSION_KEY_FILE):
+            data = open(_SESSION_KEY_FILE, encoding="utf-8").read().strip()
+            if len(data) >= 64:
+                return bytes.fromhex(data)
+    except Exception:
+        pass
+    try:
+        key = secrets.token_bytes(32)
+        with open(_SESSION_KEY_FILE, "w", encoding="utf-8") as f:
+            f.write(key.hex())
+        return key
+    except Exception:
+        return _EPHEMERAL_MEDIA_KEY
 
 
 def _media_signing_key() -> bytes:
     tok = _configured_api_token()
-    return tok.encode("utf-8") if tok else _EPHEMERAL_MEDIA_KEY
+    return tok.encode("utf-8") if tok else _persistent_media_key()
 
 
 SESSION_COOKIE_NAME = "vf_session"
 CSRF_COOKIE_NAME = "vf_csrf"
-SESSION_TTL_SECONDS = 3600
+SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", str(30 * 24 * 3600)))
 
 _PASSWORD_HASHER = PasswordHasher()
 
@@ -186,14 +221,63 @@ def reset_login_rate_limits() -> None:
         _LOGIN_ATTEMPTS.clear()
 
 
-def issue_session(tenant_id: str = "default", ttl_seconds: int = SESSION_TTL_SECONDS) -> tuple[str, str, int]:
+_GOOGLE_ISSUERS = {"accounts.google.com", "https://accounts.google.com"}
+
+
+def owner_emails() -> set[str]:
+    """Emails allowed to sign in as owner via Google, from OWNER_EMAILS."""
+    return {e.strip().lower() for e in os.getenv("OWNER_EMAILS", "").split(",") if e.strip()}
+
+
+def _google_verified_email(claims: dict, client_id: str) -> str | None:
+    """Return the verified email from already-signature-verified Google ID-token
+    claims (aud, issuer, email_verified and expiry all checked), else None.
+    Caller MUST verify the token's signature first (tokeninfo endpoint or JWKS)."""
+    if not client_id or not claims:
+        return None
+    if claims.get("aud") != client_id:
+        return None
+    if claims.get("iss") not in _GOOGLE_ISSUERS:
+        return None
+    if str(claims.get("email_verified")).lower() != "true":
+        return None
+    try:
+        if int(claims.get("exp", 0)) <= int(time.time()):
+            return None
+    except (TypeError, ValueError):
+        return None
+    email = str(claims.get("email", "")).strip().lower()
+    return email or None
+
+
+def google_owner_tenant(claims: dict, client_id: str, allow: set[str]) -> str | None:
+    """Decide if signature-verified Google ID-token claims are an allow-listed owner.
+    Returns the tenant on success, else None."""
+    if not allow:
+        return None
+    email = _google_verified_email(claims, client_id)
+    if not email or email not in allow:
+        return None
+    return "default"
+
+
+def google_customer_identity(claims: dict, client_id: str) -> tuple[str, str] | None:
+    """Validate signature-verified Google ID-token claims for a customer (any
+    verified Google account). Returns (email, name) on success, else None."""
+    email = _google_verified_email(claims, client_id)
+    if not email:
+        return None
+    return (email, str(claims.get("name", "")).strip())
+
+
+def issue_session(tenant_id: str = "default", ttl_seconds: int = SESSION_TTL_SECONDS, role: str = "owner", phone: str | None = None) -> tuple[str, str, int]:
     """Issue a short-lived HMAC-signed session token + CSRF token backed by server-side storage."""
     now = int(time.time())
     exp = now + ttl_seconds
     clean_tenant = (tenant_id or "default").strip() or "default"
     jti = secrets.token_urlsafe(16)
     csrf_token = secrets.token_urlsafe(24)
-    db.store_auth_session(jti=jti, tenant_id=clean_tenant, csrf_token=csrf_token, expires_at=exp)
+    db.store_auth_session(jti=jti, tenant_id=clean_tenant, csrf_token=csrf_token, expires_at=exp, role=role, phone=phone)
     msg = f"sess|{clean_tenant}|{exp}|{jti}".encode("utf-8")
     sig = hmac.new(_media_signing_key(), msg, hashlib.sha256).hexdigest()
     return f"{clean_tenant}.{exp}.{jti}.{sig}", csrf_token, ttl_seconds
@@ -235,7 +319,21 @@ def verify_session_token(token: str | None) -> str | None:
     record = verify_session_record(token)
     if record is None:
         return None
+    if (record.get("role") or "owner") != "owner":
+        return None
     return str(record.get("tenant_id") or "default")
+
+
+def verify_customer_session(token: str | None) -> str | None:
+    """Return the customer's phone for a valid customer-role session, else None.
+    Owner endpoints never accept these (verify_session_token rejects non-owner roles)."""
+    record = verify_session_record(token)
+    if record is None:
+        return None
+    if (record.get("role") or "owner") != "customer":
+        return None
+    phone = str(record.get("phone") or "").strip()
+    return phone or None
 
 
 def revoke_session_token(token: str | None) -> bool:
@@ -281,10 +379,10 @@ def verify_media_signature(request: Request, path: str) -> str | None:
 
 def check_auth(request: Request) -> bool:
     configured = _configured_api_token()
-    if not configured:
+    if not configured and not db.has_any_owner_credential():
         return True
     token = _extract_token(request)
-    if token and hmac.compare_digest(token, configured):
+    if token and configured and hmac.compare_digest(token, configured):
         return True
     # The dashboard exchanges the owner's credential for a revocable session.
     # Tenant-specific sessions retain their existing non-owner privileges.
@@ -296,41 +394,59 @@ def require_auth(request: Request) -> None:
         raise HTTPException(status_code=401, detail="Missing or invalid API token")
 
 
+# Multi-tenant note: isolation is PHYSICAL — each business has its own DB file,
+# chosen by TokenAuthMiddleware from the verified session. Inside every file the
+# row-level tenant_id column stays the constant "default", so these principals
+# return "default" purely as that in-file filter value, never as the isolation
+# boundary. The session can never be made to read another business's file by
+# changing a header or URL, because the file is picked from the signed session.
 def require_principal(request: Request) -> str:
     """Require an authenticated principal (Bearer API_TOKEN, Bearer session, or HttpOnly vf_session cookie)."""
     token = _extract_token(request)
     configured = _configured_api_token()
     if token:
         if configured and hmac.compare_digest(token, configured):
-            return get_tenant_id(request)
-        sess_tenant = verify_session_token(token)
-        if sess_tenant is not None:
-            return sess_tenant
-    cookie_tenant = verify_session_token(request.cookies.get(SESSION_COOKIE_NAME))
-    if cookie_tenant is not None:
-        return cookie_tenant
+            return "default"
+        if verify_session_token(token) is not None:
+            return "default"
+    if verify_session_token(request.cookies.get(SESSION_COOKIE_NAME)) is not None:
+        return "default"
     if not configured:
-        if _is_dev_open():
-            return get_tenant_id(request)
+        if _no_login_needed():
+            return "default"
         raise HTTPException(status_code=401, detail="Production server requires API_TOKEN")
     raise HTTPException(status_code=401, detail="Missing or invalid API token")
 
 
 def require_strict_principal(request: Request) -> str:
-    """Require an authenticated principal in ALL environments (never open without credentials)."""
+    """Require an authenticated principal in ALL environments (never open without credentials).
+    Returns the caller's tenant: the legacy API_TOKEN owner is "default"; a dashboard
+    session carries its own business's tenant, so per-tenant storage (e.g. OmniVoice
+    voices) stays isolated between businesses."""
     token = _extract_token(request)
     configured = _configured_api_token()
     if token:
         if configured and hmac.compare_digest(token, configured):
-            return get_tenant_id(request)
-        sess_tenant = verify_session_token(token)
-        if sess_tenant is not None:
-            return sess_tenant
+            return "default"
+        session_tenant = verify_session_token(token)
+        if session_tenant is not None:
+            return session_tenant
         raise HTTPException(status_code=401, detail="Missing or invalid API token")
-    cookie_tenant = verify_session_token(request.cookies.get(SESSION_COOKIE_NAME))
-    if cookie_tenant is not None:
-        return cookie_tenant
+    session_tenant = verify_session_token(request.cookies.get(SESSION_COOKIE_NAME))
+    if session_tenant is not None:
+        return session_tenant
     raise HTTPException(status_code=401, detail="Authentication required")
+
+
+def require_customer(request: Request) -> str:
+    """Require a valid customer-role session (cookie or bearer); return the customer's phone.
+    Never accepts the owner API_TOKEN or owner sessions."""
+    phone = verify_customer_session(_extract_token(request))
+    if phone is None:
+        phone = verify_customer_session(request.cookies.get(SESSION_COOKIE_NAME))
+    if phone is None:
+        raise HTTPException(status_code=401, detail="Customer authentication required")
+    return phone
 
 
 def require_media_access(request: Request) -> str:
@@ -372,38 +488,63 @@ class TokenAuthMiddleware(BaseHTTPMiddleware):
             if csrf_err is not None:
                 return csrf_err
 
-        # Open paths pass through to their respective endpoint security checks
+        # Resolve the authenticated session (cookie first, then bearer session token).
+        record = cookie_record
+        if record is None and token:
+            record = verify_session_record(token)
+
+        # Open paths pass through; still bind the tenant DB when a session exists
+        # so endpoints like /api/auth/session report the right workspace.
         if _is_open(path):
-            return await call_next(request)
+            return await self._run(record, request, call_next)
 
-        configured = _configured_api_token()
+        # Signed media URLs (audio playback / downloads) are self-authenticating.
+        # Route the file from the session when the same-origin fetch carries the
+        # cookie, so each business's recordings come from its own DB file.
+        if path.startswith("/api") and (
+            path.startswith("/api/calls/") or path.startswith("/api/voice/cloned-audios/play/")
+        ) and verify_media_signature(request, request.url.path) is not None:
+            return await self._run(record, request, call_next)
 
-        # Unless ENV is explicitly 'development', fail closed when API_TOKEN is unset (allow bootstrapped owner session only)
-        if not _is_dev_open() and not configured and path.startswith("/api"):
-            if cookie_record is not None:
-                return await call_next(request)
-            if token and verify_session_token(token) is not None:
-                return await call_next(request)
-            return JSONResponse(
-                {"detail": "Production server requires API_TOKEN or bootstrapped owner session"},
-                status_code=401,
-            )
-
-        # In explicit ENV=development without an API_TOKEN, allow open access unless an owner credential is bootstrapped
-        if not configured:
-            return await call_next(request)
-
-        # Everything under /api/* requires the valid Bearer token, session token, or valid signed media URL
+        # Everything else under /api requires a valid session, EXCEPT the dev-only
+        # open mode (development, no API_TOKEN, no owner credential yet) that
+        # require_principal also honors. Production stays strictly closed.
         if path.startswith("/api"):
-            if (path.startswith("/api/calls/") or path.startswith("/api/voice/cloned-audios/play/")) and verify_media_signature(request, request.url.path) is not None:
-                return await call_next(request)
-            if cookie_record is not None:
-                return await call_next(request)
-            if token and (hmac.compare_digest(token, configured) or verify_session_token(token) is not None):
-                return await call_next(request)
-            return JSONResponse(
-                {"detail": "Missing or invalid API token"},
-                status_code=401,
-            )
+            configured = _configured_api_token()
+            if token and configured and hmac.compare_digest(token, configured):
+                return await call_next(request)  # legacy API_TOKEN, kept for tooling
+            if record is None:
+                if not configured and _no_login_needed():
+                    return await self._run(record, request, call_next)  # dev-open: dev only, no owner credential
+                return JSONResponse({"detail": "Authentication required"}, status_code=401)
+            # Many routes rely on this check alone, and a customer's session names the shop's own workspace.
+            if record.get("role") == "customer" and path != "/api/customer/me":
+                return JSONResponse({"detail": "Owner only"}, status_code=403)
+            return await self._run(record, request, call_next)
 
+        # Non-API paths (SPA shell, static assets) pass through.
         return await call_next(request)
+
+    async def _run(self, record, request, call_next):
+        """Serve the request against the session's OWN tenant DB (physical isolation).
+        A missing/default/customer tenant falls back to the default DB file."""
+        tenant = ""
+        if record:
+            tenant = str(record.get("tenant_id") or "").strip()
+        # current_tenant is set for every request (owner included) so outbound
+        # WhatsApp reaches the right business's worker; the DB file is switched
+        # only for a real non-default tenant.
+        ttok = db.set_active_tenant(tenant or "default")
+        try:
+            if not tenant or tenant == "default":
+                return await call_next(request)
+            try:
+                tok = db.set_active_db_path(db.tenant_db_path(tenant))
+            except Exception:
+                return await call_next(request)
+            try:
+                return await call_next(request)
+            finally:
+                db.reset_active_db_path(tok)
+        finally:
+            db.reset_active_tenant(ttok)

@@ -64,13 +64,16 @@ def session_isolated_db(tmp_path_factory):
     os.environ["DATABASE_PATH"] = test_db_path
 
     import db
-    orig_module_db = db.DB_PATH
-    db.DB_PATH = test_db_path
+    orig = db.DB_PATH, db.PLATFORM_DB_PATH, db._TENANTS_DIR
+    # Logins and other businesses too: left in the temp folder, one run's files hid failures in the next.
+    db.DB_PATH, db.PLATFORM_DB_PATH, db._TENANTS_DIR = (
+        test_db_path, str(session_dir / "platform.db"), str(session_dir / "tenants"))
     db.init()
+    db.init_platform()
 
     yield test_db_path
 
-    db.DB_PATH = orig_module_db
+    db.DB_PATH, db.PLATFORM_DB_PATH, db._TENANTS_DIR = orig
 
 
 @pytest.fixture(autouse=True)
@@ -109,6 +112,17 @@ def isolate_auth_and_voice_state(monkeypatch):
     for flag in ("ALLOW_EXTERNAL_STT", "ALLOW_EXTERNAL_LLM", "ALLOW_EXTERNAL_TTS", "ALLOW_EXTERNAL_TELEPHONY"):
         monkeypatch.delenv(flag, raising=False)
         monkeypatch.setattr(outbound_http, flag, False)
+    # _current_provider() reads a 'voice_provider' override from the DB before the
+    # VOICE_PROVIDER env default; test_models_hub (and the provider endpoints) persist
+    # one into the shared session DB, so clear it so each test starts from the env default.
+    # test_models_hub persists a 'voice_provider' override into the shared session DB;
+    # _current_provider() reads it before the env default, so clear it between tests to
+    # stop the provider leaking into later voice tests.
+    import db
+    try:
+        db.set_setting("voice_provider", "")
+    except Exception:
+        pass
     yield
     voice.circuit_breaker = orig_cb
     vapi.outbound_rate_limiter.reset()
