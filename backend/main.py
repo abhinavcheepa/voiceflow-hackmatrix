@@ -206,6 +206,13 @@ def _owner_only() -> None:
         raise HTTPException(403, "Owner only")
 
 
+def _admin_panel_only(request: Request) -> None:
+    """The admin panel answers only on this machine. 404, so the public link never shows it exists."""
+    if not _from_this_computer(request):
+        raise HTTPException(404, "Not Found")
+    _owner_only()
+
+
 def _set_session_cookies(response: Response, request: Request, tok: str, csrf_tok: str, ttl: int) -> None:
     secure = auth.is_https_request(request)
     response.set_cookie(
@@ -2570,13 +2577,13 @@ def track_usage(feature: str = Body("", embed=True), kind: str = Body("feature",
     return {"ok": True}
 
 
-@app.get("/api/admin/usage", dependencies=[Depends(_owner_only)])
+@app.get("/api/admin/usage", dependencies=[Depends(_admin_panel_only)])
 def admin_usage(days: int = 30) -> dict:
     """Cross-tenant credits / cost / feature rollup. Owner ('default') only."""
     return db.admin_usage_summary(days)
 
 
-@app.get("/api/admin/latency", dependencies=[Depends(_owner_only)])
+@app.get("/api/admin/latency", dependencies=[Depends(_admin_panel_only)])
 def admin_latency() -> dict:
     """How fast each part of the server answers, slowest first."""
     return request_guard.report()
@@ -2770,16 +2777,7 @@ async def web_call_ticket(request: Request) -> dict:
 
     # Owner/assistant mode verification: Host header and IP must both be loopback
     if mode in ("assistant", "owner"):
-        loopback_set = _get_loopback_set()
-        host_hdr = request.headers.get("host", "").split(":")[0].strip().lower()
-        is_host_loopback = host_hdr in loopback_set
-        fwd = request.headers.get("x-forwarded-for", "")
-        is_direct_local = (
-            client_ip in loopback_set
-            and is_host_loopback
-            and (not fwd or all(p.strip() in loopback_set for p in fwd.split(",")))
-        )
-        if not is_direct_local:
+        if not _from_this_computer(request):
             # The owner's dashboard login (same-origin cookie or bearer session)
             # authorises their OWN business's assistant — no separate PIN needed.
             bearer = auth._extract_token(request) or ""
@@ -3002,6 +3000,17 @@ def _get_loopback_set() -> set[str]:
     return {"127.0.0.1", "::1", "localhost", "testclient", "testserver"}
 
 
+def _from_this_computer(conn: Request | WebSocket) -> bool:
+    """True for a browser on the machine the app runs on, never for the public link."""
+    loopback = _get_loopback_set()
+    fwd = conn.headers.get("x-forwarded-for", "")
+    return (
+        webcall_gate.get_real_client_ip(conn) in loopback
+        and conn.headers.get("host", "").split(":")[0].strip().lower() in loopback
+        and (not fwd or all(p.strip() in loopback for p in fwd.split(",")))
+    )
+
+
 async def _owner_ok(ws: WebSocket) -> str | None:
     """Tenant for a socket allowed to drive the owner assistant, else None.
 
@@ -3017,12 +3026,7 @@ async def _owner_ok(ws: WebSocket) -> str | None:
     if cookie_tenant:
         return cookie_tenant
 
-    loopback_set = _get_loopback_set()
-    host_hdr = ws.headers.get("host", "").split(":")[0].strip().lower()
-    is_host_loopback = host_hdr in loopback_set
-    real_ip = webcall_gate.get_real_client_ip(ws)
-    fwd = ws.headers.get("x-forwarded-for", "")
-    if real_ip in loopback_set and is_host_loopback and (not fwd or all(p.strip() in loopback_set for p in fwd.split(","))):
+    if _from_this_computer(ws):
         return "default"
 
     # Fallback: a token in the first message — a dashboard session token, or a
@@ -3136,12 +3140,12 @@ def agent_answers_calls(agent_id: int, on: bool = Body(..., embed=True)) -> dict
     return {"ok": True}
 
 
-@app.get("/api/admin/phone-lines", dependencies=[Depends(_owner_only)])
+@app.get("/api/admin/phone-lines", dependencies=[Depends(_admin_panel_only)])
 def admin_phone_lines() -> dict:
     return {"connected": phone_call.configured(), "lines": db.phone_lines()}
 
 
-@app.put("/api/admin/phone-lines/{tenant}", dependencies=[Depends(_owner_only)])
+@app.put("/api/admin/phone-lines/{tenant}", dependencies=[Depends(_admin_panel_only)])
 def admin_phone_line_assign(tenant: str, number: str = Body(..., embed=True)) -> dict:
     number = _indian_number(number)
     if number and number == db.phone_line(tenant)["ownNumber"]:
