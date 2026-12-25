@@ -2827,17 +2827,7 @@ async def web_call(ws: WebSocket) -> None:
         await ws.close(code=webcall_gate.WS_CLOSE_FORBIDDEN_ORIGIN)
         return
 
-    # 2. Daily budget check (global and per-IP)
-    if not await webcall_gate.gate.check_budget_ok(client_ip):
-        await ws.close(code=webcall_gate.WS_CLOSE_BUDGET_EXCEEDED)
-        return
-
-    # 3. WS connect rate limit check (separate from ticket-issue rate limit)
-    if not await webcall_gate.gate.check_ws_rate_limit(client_ip):
-        await ws.close(code=webcall_gate.WS_CLOSE_RATE_LIMITED)
-        return
-
-    # 4. Ticket verification (subprotocol or first message ONLY - never from query string)
+    # 2. Read the ticket (subprotocol or first message ONLY - never from query string)
     ticket_token = None
     subprotocol_selected = None
     protocols = ws.headers.get("sec-websocket-protocol", "").split(",")
@@ -2848,7 +2838,19 @@ async def web_call(ws: WebSocket) -> None:
             subprotocol_selected = proto
             break
 
+    # Accept before refusing: a browser never sees the close code of a refused handshake,
+    # so "too many calls" looked like a dead server.
     await ws.accept(subprotocol=subprotocol_selected)
+
+    # 3. Daily budget check (global and per-IP)
+    if not await webcall_gate.gate.check_budget_ok(client_ip):
+        await ws.close(code=webcall_gate.WS_CLOSE_BUDGET_EXCEEDED)
+        return
+
+    # 4. WS connect rate limit check (separate from ticket-issue rate limit)
+    if not await webcall_gate.gate.check_ws_rate_limit(client_ip):
+        await ws.close(code=webcall_gate.WS_CLOSE_RATE_LIMITED)
+        return
 
     if not ticket_token:
         try:

@@ -213,9 +213,18 @@ def test_daily_budget_exhausted_global(monkeypatch):
 
     # Direct WS connect also immediately closes with 4002
     with pytest.raises(WebSocketDisconnect) as exc:
-        with client.websocket_connect("/api/web-call/ws"):
-            pass
+        with client.websocket_connect("/api/web-call/ws") as ws:
+            ws.receive_json()
     assert exc.value.code == webcall_gate.WS_CLOSE_BUDGET_EXCEEDED
+
+
+def test_too_many_calls_reaches_the_browser_as_a_reason(monkeypatch):
+    """The line opens first and then closes with 4008; a refused handshake would look like a dead server."""
+    monkeypatch.setattr(webcall_gate, "WS_CONNECT_RATE_LIMIT_PER_IP", 0)
+    with TestClient(app).websocket_connect("/api/web-call/ws", subprotocols=["vf-ticket.x"]) as ws:
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_json()
+    assert exc.value.code == webcall_gate.WS_CLOSE_RATE_LIMITED
 
 
 def test_daily_budget_exhausted_per_ip(monkeypatch):
