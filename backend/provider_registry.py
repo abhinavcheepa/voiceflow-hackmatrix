@@ -147,6 +147,23 @@ PROVIDER_REGISTRY: Dict[str, Dict[str, Any]] = {
         "description": "Streaming multilingual speech synthesis via Cartesia API.",
         "eval_gate_required": False,
     },
+    "indicvoice": {
+        "id": "indicvoice",
+        "type": "tts",
+        "provider": "indicvoice",
+        "name": "IndicVoice Multilingual Clone",
+        "provider_display": "VoiceFlow IndicVoice",
+        "base_url": os.getenv("INDIC_TTS_URL", "").strip() or "http://indic-tts:8300",
+        "key_env": "INDIC_TTS_TOKEN",
+        "requires_nvidia": False,
+        "languages": ["hi", "mr", "ta", "te"],
+        "badge": "Consent-verified zero-shot",
+        "latency": "indicative: GPU <= 3000ms target (unavailable without checkpoint)",
+        "indicative": True,
+        "cost": "Self-hosted GPU compute",
+        "description": "Multilingual Indian zero-shot voice cloning trained from scratch, gated by voice-core consent.",
+        "eval_gate_required": False,
+    },
 
     # -------------------------------------------------------------------------
     # Speech-to-Text (STT)
@@ -232,6 +249,9 @@ _lookup_key = lookup_key
 
 def is_provider_configured(entry: Dict[str, Any]) -> bool:
     """Check if the provider entry has all mandatory credentials and feature flags."""
+    if entry.get("id") == "indicvoice":
+        if not os.getenv("INDIC_TTS_URL", "").strip():
+            return False
     if entry.get("requires_nvidia") and not is_nvidia_enabled():
         return False
     key_env = entry.get("key_env")

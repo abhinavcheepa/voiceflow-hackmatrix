@@ -61,3 +61,7 @@ tests/data/own_voice/*
 !tests/data/own_voice/README.md
 eval_outputs/
 output/
+
+# IndicVoice TTS training data and model weights (never commit)
+indic-tts/data/
+indic-tts/checkpoints/

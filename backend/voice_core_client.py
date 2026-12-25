@@ -45,11 +45,59 @@ class VoiceCoreClient:
             resp.raise_for_status()
             return resp.json()
 
-    async def list_voices(self) -> Dict[str, Any]:
+    async def list_voices(self, provider: Optional[str] = None) -> Dict[str, Any]:
         """Fetch list of verified voices from voice-core."""
         url = f"{self.base_url}/v1/voices"
+        params = {"provider": provider} if provider else None
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(url, headers=self.headers, params=params)
+            resp.raise_for_status()
+            return resp.json()
+
+    async def get_voice(self, voice_id: str) -> Dict[str, Any]:
+        """Fetch voice and consent verification status from voice-core."""
+        url = f"{self.base_url}/v1/voices/{voice_id}"
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.get(url, headers=self.headers)
+            resp.raise_for_status()
+            return resp.json()
+
+    async def enroll_indic_voice(
+        self,
+        owner_id: str,
+        name: str,
+        sample_wav_bytes: bytes,
+        consent_wav_bytes: bytes,
+        consent_json_dict: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Persist a verified IndicVoice clone and consent record in voice-core."""
+        import json as _json
+
+        url = f"{self.base_url}/v1/voices"
+        files = {
+            "sample_audio": ("sample.wav", sample_wav_bytes, "audio/wav"),
+            "consent_audio": ("consent.wav", consent_wav_bytes, "audio/wav"),
+        }
+        data = {
+            "owner_id": owner_id,
+            "name": name,
+            "provider": "indicvoice",
+            "consent_json": _json.dumps(consent_json_dict),
+        }
+        headers = dict(self.headers)
+        svc_tok = os.getenv("VOICEFLOW_SERVICE_TOKEN", "").strip()
+        if svc_tok:
+            headers["X-VoiceFlow-Service-Token"] = svc_tok
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(url, headers=headers, data=data, files=files)
+            resp.raise_for_status()
+            return resp.json()
+
+    async def delete_voice(self, voice_id: str) -> Dict[str, Any]:
+        """Revoke consent and purge assets for a voice in voice-core."""
+        url = f"{self.base_url}/v1/voices/{voice_id}"
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.delete(url, headers=self.headers)
             resp.raise_for_status()
             return resp.json()
 

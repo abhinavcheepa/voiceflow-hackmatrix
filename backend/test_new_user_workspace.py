@@ -12,6 +12,7 @@ import brain
 import cloning
 import db
 import doctor
+import indicvoice_client
 import main
 import vapi
 import voice
@@ -168,3 +169,33 @@ def test_voice_library_page_lists_only_the_signed_in_business(tenant, monkeypatc
     with TestClient(main.app) as client:
         r = client.get("/api/voice/library", headers={"Authorization": f"Bearer {token}"})
     assert r.status_code == 200 and asked == [tenant]
+
+
+def test_an_indic_voice_stays_with_the_business_that_recorded_it(tenant, monkeypatch):
+    owners = {"mine": tenant, "theirs": "default"}
+    deleted = []
+
+    class VoiceCore:  # one key for the whole app, so it answers for every business
+        async def list_voices(self, provider):
+            return {"voices": [{"voice_id": v, "owner_id": o} for v, o in owners.items()]}
+
+        async def get_voice(self, voice_id):
+            return {"voice_id": voice_id, "owner_id": owners[voice_id]}
+
+        async def delete_voice(self, voice_id):
+            deleted.append(voice_id)
+            return {"voice_id": voice_id}
+
+    monkeypatch.setattr(indicvoice_client, "voice_core_client", VoiceCore())
+    token, _ = auth.issue_session_token(tenant)
+    with TestClient(main.app, headers={"Authorization": f"Bearer {token}"}) as client:
+        assert [v["voice_id"] for v in client.get("/api/voice/indic").json()["voices"]] == ["mine"]
+        assert client.delete("/api/voice/indic/theirs").status_code == 404
+        assert client.delete("/api/voice/indic/mine").status_code == 200
+    assert deleted == ["mine"]
+    monkeypatch.setattr(voice, "PROVIDER", "sarvam")
+    with inside(tenant):
+        voice.select(f"indic:{tenant}:mine", "Mine")
+        for other in ("indic:default:theirs", "indic:theirs"):
+            with pytest.raises(ValueError):
+                voice.select(other, "Theirs")

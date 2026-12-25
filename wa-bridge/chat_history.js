@@ -3,6 +3,7 @@ import pkg from "whatsapp-web.js";
 
 const PAGE_SIZE = 50;
 const MAX_TRIES = 3;
+const MAX_HISTORY_LIMIT = 400;
 const MEDIA_LABELS = {
   audio: "Voice note", ptt: "Voice note", image: "Photo", video: "Video",
   sticker: "Sticker", document: "Document", location: "Location",
@@ -124,7 +125,9 @@ export function createHistorySync({ list, addressOf, save, log }) {
           msgs = await job.chat.fetchMessages({ limit: job.limit });
         } catch (err) {
           // Loading *earlier* history can fail even when the newest messages
-          // are already in the linked device's cache.
+          // are already in the linked device's cache. Never fall back to an
+          // unbounded fetch when Chrome already timed out on protocolTimeout.
+          if (/timed out|protocolTimeout/i.test(err?.message || "")) throw err;
           historyError = err;
           msgs = await job.chat.fetchMessages({});
         }
@@ -143,9 +146,9 @@ export function createHistorySync({ list, addressOf, save, log }) {
           state.messages += result.messages;
         }
         if (historyError) throw historyError;
-        if (stop < 0 && msgs.length >= job.limit) {
+        if (stop < 0 && msgs.length >= job.limit && job.limit < MAX_HISTORY_LIMIT) {
           job.before = ids[0];
-          job.limit *= 2;
+          job.limit = Math.min(MAX_HISTORY_LIMIT, job.limit * 2);
           queue.push(job);
         } else {
           // A newly linked device may receive earlier history from the phone
