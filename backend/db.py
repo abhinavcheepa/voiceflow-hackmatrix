@@ -259,13 +259,15 @@ def create_user(email: str, username: str, password_hash: str, tenant_id: str, v
 
 
 def get_user_by_login(identifier: str) -> dict | None:
-    """Look up a user by email (case-insensitive) OR username."""
+    """Look up a user by email OR username, ignoring capitals (phones type "Owner")."""
     ident = (identifier or "").strip()
     if not ident:
         return None
     with _platform_connect() as conn:
         row = conn.execute(
-            "SELECT * FROM users WHERE email = ? OR username = ?", (ident.lower(), ident)
+            # Two older accounts may differ only in capitals: the exact spelling wins.
+            "SELECT * FROM users WHERE email = ? OR username = ? COLLATE NOCASE ORDER BY username = ? DESC",
+            (ident.lower(), ident, ident),
         ).fetchone()
         return dict(row) if row else None
 
@@ -277,7 +279,7 @@ def email_exists(email: str) -> bool:
 
 def username_exists(username: str) -> bool:
     with _platform_connect() as conn:
-        return bool(conn.execute("SELECT 1 FROM users WHERE username = ?", (username.strip(),)).fetchone())
+        return bool(conn.execute("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (username.strip(),)).fetchone())
 
 
 def set_user_verified(tenant_id: str) -> None:

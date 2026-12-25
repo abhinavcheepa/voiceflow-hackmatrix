@@ -13,6 +13,7 @@ import main
 def hardened_client(tmp_path, monkeypatch):
     test_db = str(tmp_path / "hardened.db")
     monkeypatch.setattr(db, "DB_PATH", test_db)
+    monkeypatch.setattr(db, "PLATFORM_DB_PATH", str(tmp_path / "platform.db"))
     monkeypatch.setenv("ENV", "production")
     monkeypatch.setattr(auth, "ENV", "production")
     monkeypatch.setattr(auth, "IS_PROD", True)
@@ -20,6 +21,7 @@ def hardened_client(tmp_path, monkeypatch):
     monkeypatch.setattr(auth, "API_TOKEN", "")
     auth.reset_login_rate_limits()
     db.init()
+    db.init_platform()
     return TestClient(main.app)
 
 
@@ -94,6 +96,20 @@ def test_rate_limit_and_lockout_on_failed_logins(hardened_client, monkeypatch):
     ok = login("owner-secret-passphrase-99")
     assert ok.status_code == 200
     assert ok.json()["authenticated"] is True
+
+
+def test_login_name_ignores_capitals_but_exact_spelling_wins(hardened_client):
+    c = hardened_client
+    login = lambda name, pw: c.post("/api/auth/login", json={"identifier": name, "password": pw})
+    db.create_user("owner@test.local", "owner", auth.hash_passphrase("owner-pass-99"), "default", verified=1)
+    for name in ("owner", "Owner", " OWNER ", "Owner@Test.local"):
+        assert login(name, "owner-pass-99").json().get("tenantId") == "default", name
+    assert db.username_exists("Owner")  # nobody can sign up as a lookalike
+
+    # An older account that differs only in capitals keeps its own login.
+    db.create_user("second@test.local", "OWNER", auth.hash_passphrase("second-pass-99"), "t_second", verified=1)
+    assert login("OWNER", "second-pass-99").json()["tenantId"] == "t_second"
+    assert login("owner", "owner-pass-99").json()["tenantId"] == "default"
 
 
 def test_cookie_flags_secure_on_https(hardened_client):
