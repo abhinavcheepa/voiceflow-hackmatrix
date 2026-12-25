@@ -120,9 +120,12 @@ async def sync_chat(phone: str, limit: int = 40) -> list[dict]:
         return r.json().get("threads", [])
 
 
-async def logout() -> None:
-    async with httpx.AsyncClient(timeout=15) as client:
-        await client.post(f"{get_bridge_url()}/logout", headers=_headers())
+async def logout() -> bool:
+    """Unlink the number and delete its session. True if the phone confirmed the unlink."""
+    async with httpx.AsyncClient(timeout=90) as client:
+        r = await client.post(f"{get_bridge_url()}/logout", params={"wipe": "true"}, headers=_headers())
+        r.raise_for_status()
+        return r.json().get("unlinked") is True
 
 
 async def start_link() -> dict:

@@ -7,6 +7,7 @@ import logging
 import os
 import time
 
+import httpx
 import pytest
 from starlette.testclient import TestClient
 
@@ -189,6 +190,7 @@ def test_live_events_stay_inside_the_business_they_belong_to(site):
     ("get", "/api/system/info", None),
     ("get", "/api/admin/usage", None),
     ("get", "/api/admin/latency", None),
+    ("get", "/api/admin/users/default", None),
     ("post", "/api/vapi/sip-number", {"sip_uri": "sip:x@y"}),
 ])
 def test_settings_shared_by_everyone_belong_to_the_main_owner(site, method, path, body):
@@ -207,7 +209,7 @@ def test_main_owner_still_reaches_the_shared_settings(site):
 def test_admin_panel_answers_only_on_this_computer(site):
     owner, public = _as("default"), {"Host": "shop.ngrok-free.dev", "X-Forwarded-For": "203.0.113.7"}
     for method, path in (("get", "/api/admin/usage"), ("get", "/api/admin/latency"), ("get", "/api/admin/phone-lines"),
-                         ("put", f"/api/admin/phone-lines/{TENANT}")):
+                         ("get", f"/api/admin/users/{TENANT}"), ("put", f"/api/admin/phone-lines/{TENANT}")):
         call = lambda extra: getattr(site, method)(path, headers={**owner, **extra}, **({"json": {"number": ""}} if method == "put" else {})).status_code
         assert call({"Host": "localhost:8000"}) in (200, 409), path  # 409: this shop has no phone line yet
         assert call(public) == 404, path  # the right login, but over the public link
@@ -300,3 +302,102 @@ def test_daily_backup_opens_and_old_ones_go(site, tmp_path):
     stamp = os.path.getmtime(os.path.join(folder, "main.db"))
     time.sleep(0.05)
     assert db.backup_all(keep=3) == folder and os.path.getmtime(os.path.join(folder, "main.db")) == stamp
+
+
+@pytest.mark.parametrize("delete_chats", [False, True])
+def test_whatsapp_logout_unlinks_and_only_deletes_chats_when_asked(site, monkeypatch, delete_chats):
+    calls = []
+
+    def bridge(request):
+        calls.append((request.url.path, request.url.params.get("wipe"), request.headers["x-tenant-id"]))
+        return httpx.Response(200, json={"ok": True, "wiped": True, "unlinked": True})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(main.whatsapp_web.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(bridge), **kw))
+    monkeypatch.setattr(main.whatsapp, "PROVIDER", "web")
+    _chats(2)  # the main owner's, must stay
+    with db.business(TENANT):
+        _chats(3)
+    r = site.post("/api/whatsapp/logout", headers=_as(TENANT), json={"delete_chats": delete_chats})
+    assert r.json() == {"ok": True, "unlinked": True, "chats_deleted": 3 if delete_chats else 0}
+    assert calls == [("/logout", "true", TENANT)]
+    assert len(db.get_conversations()) == 2
+    with db.business(TENANT), db.connect() as conn:
+        left = [conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in ("conversations", "messages")]
+    assert left == ([0, 0] if delete_chats else [3, 9])
+
+
+def test_whatsapp_logout_that_fails_keeps_the_chats(site, monkeypatch):
+    real = httpx.AsyncClient
+    monkeypatch.setattr(main.whatsapp_web.httpx, "AsyncClient",
+                        lambda **kw: real(transport=httpx.MockTransport(lambda r: httpx.Response(502)), **kw))
+    monkeypatch.setattr(main.whatsapp, "PROVIDER", "web")
+    _chats(2)
+    assert site.post("/api/whatsapp/logout", headers=_as("default"), json={"delete_chats": True}).status_code == 502
+    assert len(db.get_conversations()) == 2
+
+
+HERE, BROWSER = {"Host": "localhost:8000"}, "Mozilla/5.0 (Linux; Android 14) Chrome/130"
+
+
+def _history(site, tenant=TENANT, rows=200):
+    r = site.get(f"/api/admin/users/{tenant}?rows={rows}", headers={**_as("default"), **HERE})
+    assert r.status_code == 200
+    return r.json()
+
+
+def test_what_a_shop_does_is_saved_while_the_admin_panel_is_closed(site):
+    shop = _as(TENANT)
+    db.create_user("new@example.com", "newshop", auth.hash_passphrase("sahi-password"), "t_00000000000000bb", verified=1)
+    assert site.post("/api/stock", headers=shop, json={"name": "Rice", "quantity": 5}).status_code == 200
+    assert site.post("/api/events/ticket", headers=shop).status_code == 200  # the page does this by itself
+    assert site.post("/api/stock", headers=shop, json={}).status_code == 422  # did not happen
+    for password in ("galat-password", "sahi-password"):
+        site.post("/api/auth/login", json={"identifier": "newshop", "password": password})
+    site.cookies.clear()  # the next requests come from the owner
+    did = lambda tenant: [e["feature"] for e in _history(site, tenant)["events"]]
+    assert did(TENANT) == ["Stock mein cheez jodi"]
+    assert did("t_00000000000000bb") == ["Login kiya", "Login nahi hua: galat password"]
+    assert db.admin_usage_summary()["totals"]["credits"] == 0  # credits stay a count of opened pages and calls
+
+
+def test_every_action_has_a_readable_name():
+    import activity
+
+    routes = {(m, r.path) for r in main.app.routes for m in (getattr(r, "methods", None) or ()) if m not in ("GET", "HEAD", "OPTIONS")}
+    unnamed = sorted((m, p) for m, p in routes if (activity.label(m, p) or "").startswith(m))
+    assert not unnamed, "give these a name in activity.py, or list them as noise"
+
+
+def test_admin_panel_shows_every_account_with_all_that_is_stored(site):
+    db.create_user("quiet@example.com", "quiet", "x", "t_00000000000000cc", verified=0)
+    with db.business(TENANT):
+        _chats(2)
+    for i in range(205):
+        db.record_usage_event(TENANT, "feature", "Calls" if i % 5 else "Bills")
+    users = {u["name"]: u for u in db.admin_usage_summary()["users"]}
+    assert users["shop"]["pages"] == 205 and users["shop"]["last_seen"] and users["shop"]["top_feature"] == "Calls"
+    assert users["quiet"]["pages"] == 0 and users["quiet"]["last_seen"] is None and users["quiet"]["joined"]
+    first = _history(site)
+    assert [(p["feature"], p["n"]) for p in first["pages"]] == [("Calls", 164), ("Bills", 41)]
+    stored = {s["label"]: s["count"] for s in first["stored"]}
+    assert (stored["WhatsApp chats"], stored["WhatsApp messages"], stored["Bills"]) == (2, 6, 0)
+    assert (len(first["events"]), len(_history(site, rows=400)["events"])) == (200, 205)
+    assert site.get("/api/admin/users/t_ffffffffffffffff", headers={**_as("default"), **HERE}).status_code == 404
+
+
+def test_visitors_without_a_login_are_counted_once_a_day_and_not_identifiable(site):
+    def visit(path, ip, agent=BROWSER, host="shop.ngrok-free.dev"):
+        assert site.get(path, headers={"Host": host, "X-Forwarded-For": ip, "User-Agent": agent}).status_code == 200
+
+    for path, ip in (("/", "203.0.113.7"), ("/", "203.0.113.7"), ("/app/calls", "203.0.113.7"), ("/", "203.0.113.8")):
+        visit(path, ip)
+    visit("/", "203.0.113.9", agent="curl/8")
+    visit("/", "127.0.0.1", host="localhost:8000")  # the owner's own computer
+    summary = db.admin_usage_summary()
+    assert summary["totals"]["visitors_today"] == 2 and [v["n"] for v in summary["visitors"]] == [2]
+    assert sorted(e["feature"] for e in summary["recent"]) == ["App khola", "Website ka pehla page", "Website ka pehla page"]
+    assert all(u["name"] in ("shop", "Owner (you)") for u in summary["users"])
+    with db._platform_connect() as conn:
+        saved = " ".join(str(tuple(r)) for r in conn.execute("SELECT * FROM usage_events"))
+    assert "203.0.113" not in saved
