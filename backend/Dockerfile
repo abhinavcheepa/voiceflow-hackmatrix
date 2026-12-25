@@ -26,8 +26,8 @@ COPY requirements.txt requirements-test.txt ./
 RUN pip install --no-cache-dir --default-timeout=300 --retries 10 -r requirements.txt -r requirements-test.txt
 
 # Directory for persistent SQLite storage and application recordings/clones
-RUN mkdir -p /data /data/recordings /data/clones /app/clones && \
-    chown -R appuser:appuser /app /data
+RUN mkdir -p /data /data/recordings /data/clones /app/clones /home/appuser/.cache/huggingface && \
+    chown -R appuser:appuser /app /data /home/appuser/.cache
 
 # Copy application source code (excluding .env via .dockerignore)
 COPY --chown=appuser:appuser . .
