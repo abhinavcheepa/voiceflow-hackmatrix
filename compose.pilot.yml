@@ -93,3 +93,4 @@ networks:
     ipam:
       config:
         - subnet: 172.29.87.0/24
+          ip_range: 172.29.87.128/25  # the other containers, so none takes Caddy's fixed address

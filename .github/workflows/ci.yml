@@ -48,11 +48,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
+          exec > >(tee -a ../run.log) 2>&1
           echo "DB_ENCRYPTION_KEY=$(openssl rand -hex 32)" > .env
           bash deploy/setup.sh localhost
       - name: The site answers over HTTPS and stays closed without a login
         run: |
-          expect() { got=$(curl -ks -o /dev/null -w '%{http_code}' "https://localhost$1"); echo "$1 $got"; test "$got" = "$2"; }
+          exec > >(tee -a ../run.log) 2>&1
+          expect() { got=$(curl -ks --retry 10 --retry-delay 2 --retry-all-errors -o /dev/null -w '%{http_code}' "https://localhost$1"); echo "$1 $got"; test "$got" = "$2"; }
           expect /health/ready 200
           expect /app 200
           expect /api/system/info 401
@@ -60,6 +62,7 @@ jobs:
           docker compose -f compose.pilot.yml exec -T backend curl -fsS http://127.0.0.1:8100/health
       - name: Data moves over and opens with the same key
         run: |
+          exec > >(tee -a ../run.log) 2>&1
           docker run --rm --user root --env-file .env -e DB_PATH=/old/voiceflow.db -v "$PWD/backend:/old" voiceflow-pilot-backend \
             python -c "import db; db.init(); db.init_platform(); db.ensure_tenant_db('t_moved')"
           mkdir -p backend/recordings ../home ../bin && echo hello > backend/recordings/one.wav
@@ -70,5 +73,9 @@ jobs:
           bash deploy/move.sh server key databases | tee moved.txt
           grep -q "^1 shops on the server" moved.txt
           docker compose -f compose.pilot.yml exec -T backend sh -c 'cat /data/recordings/one.wav; ls /data/backups/before-move-*/voiceflow.db'
+      # Also on the run page, readable without opening the log.
       - if: failure()
-        run: docker compose -f compose.pilot.yml logs --tail 80
+        run: |
+          { tail -n 15 ../run.log; docker compose -f compose.pilot.yml ps -a --format '{{.Service}}: {{.Status}}'; docker compose -f compose.pilot.yml logs --tail 12; } > why.txt 2>&1
+          cat why.txt
+          echo "::error::$(tail -c 6000 why.txt | sed -z 's/%/%25/g; s/\n/%0A/g')"
