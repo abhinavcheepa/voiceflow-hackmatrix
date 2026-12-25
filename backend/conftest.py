@@ -64,13 +64,16 @@ def session_isolated_db(tmp_path_factory):
     os.environ["DATABASE_PATH"] = test_db_path
 
     import db
-    orig_module_db = db.DB_PATH
-    db.DB_PATH = test_db_path
+    orig = db.DB_PATH, db.PLATFORM_DB_PATH, db._TENANTS_DIR
+    # Logins and other businesses too: left in the temp folder, one run's files hid failures in the next.
+    db.DB_PATH, db.PLATFORM_DB_PATH, db._TENANTS_DIR = (
+        test_db_path, str(session_dir / "platform.db"), str(session_dir / "tenants"))
     db.init()
+    db.init_platform()
 
     yield test_db_path
 
-    db.DB_PATH = orig_module_db
+    db.DB_PATH, db.PLATFORM_DB_PATH, db._TENANTS_DIR = orig
 
 
 @pytest.fixture(autouse=True)
