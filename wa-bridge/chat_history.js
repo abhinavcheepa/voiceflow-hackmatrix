@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import pkg from "whatsapp-web.js";
 
 const PAGE_SIZE = 50;
+const MAX_TRIES = 3;
 const MEDIA_LABELS = {
   audio: "Voice note", ptt: "Voice note", image: "Photo", video: "Video",
   sticker: "Sticker", document: "Document", location: "Location",
@@ -86,6 +87,7 @@ export function createHistorySync({ list, addressOf, save, log }) {
   const state = { status: "idle", messages: 0, chats: 0, total: 0, error: null };
   const checkpoints = new Map();
   const requestedHistory = new Set();
+  const failedTries = new Map();
   let generation = 0;
   let connected = false;
   let running = null;
@@ -162,11 +164,20 @@ export function createHistorySync({ list, addressOf, save, log }) {
         }
       } catch (err) {
         if (session !== generation) return;
-        failures++;
         log("Chat sync failed:", err.message);
         // A backend outage affects every chat. Retry from the last acknowledged
         // checkpoint on the next pass instead of timing out once per thread.
         if (err.deliveryFailed) throw err;
+        const tries = (failedTries.get(job.key) ?? 0) + 1;
+        failedTries.set(job.key, tries);
+        if (tries < MAX_TRIES) {
+          failures++;
+          continue;
+        }
+        // WhatsApp never answers for this chat: leave it until its next message
+        // instead of reporting "syncing" forever.
+        checkpoints.set(job.key, { ...checkpoints.get(job.key), stamp: job.stamp, transfer: job.chat.transfer });
+        state.chats++;
       }
     }
     if (failures) throw new Error(`Could not read ${failures} chat(s). Retrying automatically.`);
@@ -183,6 +194,7 @@ export function createHistorySync({ list, addressOf, save, log }) {
     if (full) {
       checkpoints.clear();
       requestedHistory.clear();
+      failedTries.clear();
     }
     const session = generation;
     running = scan(session).catch(err => {
@@ -207,6 +219,7 @@ export function createHistorySync({ list, addressOf, save, log }) {
     rescanAll = false;
     checkpoints.clear();
     requestedHistory.clear();
+    failedTries.clear();
     Object.assign(state, { status: value ? "syncing" : "idle", chats: 0, total: 0, messages: 0, error: null });
     if (value) return run();
   }

@@ -118,3 +118,25 @@ test("a failed older-page read still delivers the cached message and remains ret
   await sync.run();
   assert.equal(sync.state.status, "synced");
 });
+
+test("a chat WhatsApp never opens is given up after three tries, until it has a new message", async () => {
+  const stuck = conversation(1, 2);
+  let reads = 0;
+  stuck.fetchMessages = async () => { reads++; throw new Error("timed out"); };
+  const sync = createHistorySync({
+    list: async () => [stuck, conversation(2, 2)], addressOf: async c => ({ from: c.id._serialized }),
+    save: async thread => ({ messages: thread.messages.length }), log: () => {},
+  });
+  await sync.setConnected(true);
+  await sync.run();
+  assert.equal(sync.state.status, "error");
+  await sync.run();
+  assert.equal(sync.state.status, "synced");
+  const tried = reads;
+  await sync.run();
+  assert.equal(reads, tried);
+  stuck.timestamp++;
+  await sync.run();
+  assert.ok(reads > tried);
+  assert.equal(sync.state.status, "synced");
+});
