@@ -1,4 +1,4 @@
-# VoiceFlow AI — W4g Audit Report & Canonical Ledger (F1–F167)
+# VoiceGuru AI — W4g Audit Report & Canonical Ledger (F1–F167)
 
 ## F159 — Decision F156 = `KEEP-WITH-GUARD`
 - Commit `31fbcad`:

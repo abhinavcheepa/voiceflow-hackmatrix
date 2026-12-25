@@ -1,4 +1,4 @@
-# Running VoiceFlow AI on another machine
+# Running VoiceGuru AI on another machine
 
 Everything runs locally. There is no hosted service to sign into — a new machine
 needs the code, two runtimes, and your API keys.

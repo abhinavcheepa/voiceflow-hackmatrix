@@ -898,7 +898,7 @@ VOCAB_CHARS = 700
 
 
 def _echoes_vocab(text: str, vocab: str) -> bool:
-    """On silence, a primed Whisper may simply recite its prompt ("VoiceFlow AI,
+    """On silence, a primed Whisper may simply recite its prompt ("VoiceGuru AI,
     WhatsApp, Kanishk…"). A transcript made almost entirely of vocab words is
     that, not speech."""
     words = set(re.findall(r"\w+", text.lower()))
@@ -1061,7 +1061,7 @@ def _allow_external_stt_runtime() -> bool:
 
 
 def _sarvam_language_code(language: str | None, fallback_language: str | None = None) -> str:
-    """Map VoiceFlow language name/ISO code to Sarvam BCP-47 code or 'unknown'."""
+    """Map VoiceGuru language name/ISO code to Sarvam BCP-47 code or 'unknown'."""
     raw = (language or "").strip()
     if not raw:
         fb = (fallback_language or "").strip()

@@ -46,17 +46,17 @@ def test_case_1_business_name_is_set():
     reply_hi = identity_guard.check_identity_preroute(
         "तुम कौन हो", business_name="Apex Dental Clinic", agent_name="Front desk"
     )
-    assert reply_hi == "मैं Apex Dental Clinic की फ्रंट डेस्क असिस्टेंट हूँ और VoiceFlow AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
+    assert reply_hi == "मैं Apex Dental Clinic की फ्रंट डेस्क असिस्टेंट हूँ और VoiceGuru AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
 
     reply_hing = identity_guard.check_identity_preroute(
         "tum kaun ho", business_name="Apex Dental Clinic", agent_name="Front desk"
     )
-    assert reply_hing == "Main Apex Dental Clinic ki front desk assistant hoon aur VoiceFlow AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
+    assert reply_hing == "Main Apex Dental Clinic ki front desk assistant hoon aur VoiceGuru AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
 
     reply_en = identity_guard.check_identity_preroute(
         "who made you", business_name="Apex Dental Clinic", agent_name="Front desk"
     )
-    assert reply_en == "I am the front desk assistant for Apex Dental Clinic, powered by VoiceFlow AI. Technology implementation details are not available to share."
+    assert reply_en == "I am the front desk assistant for Apex Dental Clinic, powered by VoiceGuru AI. Technology implementation details are not available to share."
 
 
 def test_case_2_business_and_owner_name_unset(monkeypatch):
@@ -86,17 +86,17 @@ def test_case_2_business_and_owner_name_unset(monkeypatch):
     reply_hi = identity_guard.check_identity_preroute(
         "तुम कौन हो", business_name="", owner_name=""
     )
-    assert reply_hi == "मैं इस बिज़नेस की फ्रंट डेस्क असिस्टेंट हूँ और VoiceFlow AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
+    assert reply_hi == "मैं इस बिज़नेस की फ्रंट डेस्क असिस्टेंट हूँ और VoiceGuru AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
 
     reply_hing = identity_guard.check_identity_preroute(
         "tum kaun ho", business_name="", owner_name=""
     )
-    assert reply_hing == "Main is business ki front desk assistant hoon aur VoiceFlow AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
+    assert reply_hing == "Main is business ki front desk assistant hoon aur VoiceGuru AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
 
     reply_en = identity_guard.check_identity_preroute(
         "who are you", business_name="", owner_name=""
     )
-    assert reply_en == "I am the front desk assistant for this business, powered by VoiceFlow AI. Technology implementation details are not available to share."
+    assert reply_en == "I am the front desk assistant for this business, powered by VoiceGuru AI. Technology implementation details are not available to share."
 
 
 def test_case_3_business_name_equals_agent_name_disambiguation_and_validation(auth_headers):
@@ -120,7 +120,7 @@ def test_case_3_business_name_equals_agent_name_disambiguation_and_validation(au
         owner_name="Dr. Verma",
         owner_name_hindi="डॉ. वर्मा",
     )
-    assert reply_owner == "Main Dr. Verma ji ki front desk assistant hoon aur VoiceFlow AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
+    assert reply_owner == "Main Dr. Verma ji ki front desk assistant hoon aur VoiceGuru AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
 
     # With owner name unset: falls back to generic business without duplication
     reply_generic = identity_guard.check_identity_preroute(
@@ -129,7 +129,7 @@ def test_case_3_business_name_equals_agent_name_disambiguation_and_validation(au
         agent_name="Front desk",
         owner_name="",
     )
-    assert reply_generic == "Main is business ki front desk assistant hoon aur VoiceFlow AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
+    assert reply_generic == "Main is business ki front desk assistant hoon aur VoiceGuru AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
     assert "Front desk ki front desk" not in reply_generic
 
     # Validation test: attempting to save "Front desk" as business name must be rejected with 400
@@ -258,3 +258,10 @@ def test_identity_lines_gender_agreement():
     block_fem = identity_guard.build_identity_block(business_name="Sunrise Bakery", gender="female")
     assert "chalti hoon" in block_fem
     assert "चलती हूँ" in block_fem
+
+
+def test_old_product_name_is_still_treated_as_no_business_name():
+    """Workspaces set up before the rename may have the old placeholder saved."""
+    for name in ("VoiceFlow Demo", "VoiceGuru Demo"):
+        reply = identity_guard.check_identity_preroute("who are you", business_name=name, owner_name="")
+        assert reply.startswith("I am the front desk assistant for this business, powered by VoiceGuru AI.")

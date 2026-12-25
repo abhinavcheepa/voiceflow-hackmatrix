@@ -207,7 +207,7 @@ async def status(request: Request) -> dict:
 @router.post("/desktop")
 def open_desktop(request: Request) -> dict:
     if not _on_desktop(request):
-        raise HTTPException(403, "Open desktop tools on the VoiceFlow host.")
+        raise HTTPException(403, "Open desktop tools on the VoiceGuru host.")
     exe = _desktop_exe()
     if not exe:
         raise HTTPException(404, "VoiceStudio Desktop is not installed on this computer.")

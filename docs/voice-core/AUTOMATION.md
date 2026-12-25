@@ -2,7 +2,7 @@
 
 ## 1. Event Model Specification
 
-All domain events emitted within VoiceFlow AI and `voice-core` conform to the CloudEvents v1.0 standard in JSON format:
+All domain events emitted within VoiceGuru AI and `voice-core` conform to the CloudEvents v1.0 standard in JSON format:
 
 ```json
 {

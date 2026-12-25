@@ -7,7 +7,7 @@ sequenceDiagram
     autonumber
     actor Customer as WhatsApp Customer
     participant Bridge as wa-bridge (Node.js)
-    participant Backend as VoiceFlow Backend (FastAPI)
+    participant Backend as VoiceGuru Backend (FastAPI)
     participant Core as voice-core Microservice
     participant LLM as Brain / LLM Engine (Groq / Nemotron)
     participant S3 as S3 / MinIO Storage
@@ -49,9 +49,9 @@ sequenceDiagram
     autonumber
     actor Customer as WhatsApp Customer
     participant Bridge as wa-bridge (Node.js)
-    participant Backend as VoiceFlow Backend (FastAPI)
+    participant Backend as VoiceGuru Backend (FastAPI)
     participant LLM as Brain / LLM Engine (Groq)
-    participant DB as VoiceFlow DB
+    participant DB as VoiceGuru DB
 
     Customer->>Bridge: Sends Text Message ("Bill bhej do")
     Bridge->>Backend: POST /api/whatsapp/web/incoming (text="Bill bhej do")
@@ -74,10 +74,10 @@ sequenceDiagram
     autonumber
     actor Caller as Phone Caller
     participant PBX as Asterisk PBX (ARI)
-    participant Backend as VoiceFlow Backend
+    participant Backend as VoiceGuru Backend
     participant Core as voice-core Microservice
     participant S3 as S3 / MinIO Storage
-    participant DB as VoiceFlow DB
+    participant DB as VoiceGuru DB
 
     Caller->>PBX: Inbound Call
     PBX->>Backend: ARI StasisStart event (channel_id)
@@ -106,7 +106,7 @@ sequenceDiagram
     autonumber
     actor Owner as Business Owner (Dashboard)
     participant Frontend as React 19 Dashboard
-    participant Backend as VoiceFlow Backend
+    participant Backend as VoiceGuru Backend
     participant Core as voice-core Microservice
     participant S3 as S3 / MinIO Storage
     participant DB as voice-core Metadata DB
@@ -142,7 +142,7 @@ sequenceDiagram
     autonumber
     actor Owner as Business Owner
     participant Frontend as React 19 Dashboard
-    participant Backend as VoiceFlow Backend
+    participant Backend as VoiceGuru Backend
     participant Core as voice-core Microservice
     participant S3 as S3 / MinIO Storage
     participant DB as voice-core Metadata DB

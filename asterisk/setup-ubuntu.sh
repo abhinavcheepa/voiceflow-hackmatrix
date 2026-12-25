@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# VoiceFlow AI — Asterisk + Bluetooth GSM gateway installer.
+# VoiceGuru AI — Asterisk + Bluetooth GSM gateway installer.
 #
 # Run this on the spare Ubuntu laptop, from inside the repo:
 #

@@ -146,9 +146,9 @@ python indic-tts/scripts/evaluate.py `
   --languages hi,mr,ta,te
 ```
 
-## Phase 7: VoiceFlow Microservice & Integration
+## Phase 7: VoiceGuru Microservice & Integration
 
-IndicVoice runs as an internal FastAPI microservice (`indic-tts/service/app.py`) consumed by VoiceFlow's `backend/indicvoice_client.py` and `backend/voice.py` (`VOICE_PROVIDER=indicvoice`, OFF by default). Voices and consent are stored exclusively in `voice-core` Postgres (`voices`, `voice_consents`, `deletion_records`, `audio_assets`, `provider_calls`).
+IndicVoice runs as an internal FastAPI microservice (`indic-tts/service/app.py`) consumed by VoiceGuru's `backend/indicvoice_client.py` and `backend/voice.py` (`VOICE_PROVIDER=indicvoice`, OFF by default). Voices and consent are stored exclusively in `voice-core` Postgres (`voices`, `voice_consents`, `deletion_records`, `audio_assets`, `provider_calls`).
 
 ### Run Locally Without a Checkpoint / Mock Model (Dev & Tests)
 
@@ -176,7 +176,7 @@ IndicVoice runs as an internal FastAPI microservice (`indic-tts/service/app.py`)
    ```powershell
    docker compose -f indic-tts/compose.indic.yml --profile gpu up -d --build
    ```
-4. Wire main VoiceFlow backend (`backend/.env`, optional, OFF by default):
+4. Wire main VoiceGuru backend (`backend/.env`, optional, OFF by default):
    - `INDIC_TTS_URL=http://indic-tts:8300`
    - `INDIC_TTS_TOKEN=<same secret>`
    - `INDIC_TTS_TIMEOUT_MS=3000` (default for live calls)

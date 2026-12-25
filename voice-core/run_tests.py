@@ -84,7 +84,7 @@ async def main():
         print("Testing /v1/voices lifecycle ...")
         sample_wav = _dummy_wav_bytes(duration_sec=5.0)
         consent_wav = _dummy_wav_bytes(duration_sec=5.0)
-        consent_json = json.dumps({"text": "I hereby consent to VoiceFlow AI cloning my voice"})
+        consent_json = json.dumps({"text": "I hereby consent to VoiceGuru AI cloning my voice"})
         files = {
             "sample_audio": ("sample.wav", sample_wav, "audio/wav"),
             "consent_audio": ("consent.wav", consent_wav, "audio/wav"),

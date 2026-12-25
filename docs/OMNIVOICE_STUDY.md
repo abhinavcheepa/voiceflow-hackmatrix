@@ -1,12 +1,12 @@
-# OmniVoice Study & VoiceFlow Voice Integration Audit
+# OmniVoice Study & VoiceGuru Voice Integration Audit
 
-> **Phase 0 Deliverable (`feature/indic-tts-scratch`)** — Read-only architectural study of how VoiceFlow uses OmniVoice and other speech providers today, paired with a technical summary of *OmniVoice* ([arXiv:2604.00688](https://arxiv.org/abs/2604.00688), `k2-fsa/OmniVoice`). No OmniVoice code or weights are copied into IndicVoice; only architectural lessons are extracted.
+> **Phase 0 Deliverable (`feature/indic-tts-scratch`)** — Read-only architectural study of how VoiceGuru uses OmniVoice and other speech providers today, paired with a technical summary of *OmniVoice* ([arXiv:2604.00688](https://arxiv.org/abs/2604.00688), `k2-fsa/OmniVoice`). No OmniVoice code or weights are copied into IndicVoice; only architectural lessons are extracted.
 
 ---
 
-## Part A: How VoiceFlow Uses OmniVoice Today
+## Part A: How VoiceGuru Uses OmniVoice Today
 
-VoiceFlow currently hosts **two** OmniVoice integration paths (both strictly gated to non-production/dev mode due to CC-BY-NC weight licensing) alongside OpenVoice v2, Sarvam AI, Edge TTS, NVIDIA Magpie, Cartesia, and VoiceStudio.
+VoiceGuru currently hosts **two** OmniVoice integration paths (both strictly gated to non-production/dev mode due to CC-BY-NC weight licensing) alongside OpenVoice v2, Sarvam AI, Edge TTS, NVIDIA Magpie, Cartesia, and VoiceStudio.
 
 ### 1. Component & File Inventory
 
@@ -100,7 +100,7 @@ Mounted in `backend/main.py` **only when `not auth.IS_PROD`** (requires strict a
 
 - **OpenVoice v2 (`backend/cloning.py` + `voice._clone_speak`):** Extracts speaker embedding `.pt` via `ToneColorConverter.extract_se` into `backend/clones/{clone_id}.pt`. Synthesis first generates base audio with Microsoft Edge Neural TTS in target `locale` (`EDGE_BY_LANGUAGE` / `EDGE_MALE_BY_LANGUAGE`), then converts timbre (`convert(..., tau=0.20)`) under `CLONE_TIMEOUT_SECONDS` (default `30s`) and returns MP3 (`128k`).
 - **VoiceStudio (`backend/studio.py`):** Connects to a separate speech server (`/.well-known/voicestudio-speech` expecting `protocol == "voicestudio.speech.v1"`), calling `GET /v1/audio/voices`, `POST /v1/audio/speech` (`response_format="mp3"`), and `POST /v1/audio/transcriptions`.
-- **VoiceFlow Agent Selection:** Selected voice saved as `voice_id` (`"clone:<id>"`, `"omni:<tenant>:<uuid>"`, or stock speaker name) in SQLite `settings` or per-agent `agents.voice_id`.
+- **VoiceGuru Agent Selection:** Selected voice saved as `voice_id` (`"clone:<id>"`, `"omni:<tenant>:<uuid>"`, or stock speaker name) in SQLite `settings` or per-agent `agents.voice_id`.
 
 ---
 
@@ -109,7 +109,7 @@ Mounted in `backend/main.py` **only when `not auth.IS_PROD`** (requires strict a
 1. **OmniVoice list:** Static JSON dictionary [`backend/omnivoice_languages.json`](../backend/omnivoice_languages.json) (**648** language keys, ISO 639-1 two-letter like `hi`, `mr`, `ta`, `te`, `en` + ISO 639-3 three-letter like `bho`, `brx`, `mag`, `mai`) duplicated at `voice-core/app/providers/omnivoice_languages.json`.
    - `backend/omnivoice_preview.py` prepends `"hinglish": "Hinglish (Code-switched Hindi/English)"`.
    - `_normalize_omni_language()` maps both codes and lowercase display names (`"Hindi" -> "hi"`, `"Hinglish" -> "hinglish"`, `"hi-IN" -> "hi"`), defaulting unknown codes to `"hi"`.
-2. **Core VoiceFlow TTS (`backend/voice.py`):**
+2. **Core VoiceGuru TTS (`backend/voice.py`):**
    - `LANGUAGE_CODES`: maps `{"hi", "en", "mr", "ta", "te", "Hindi", "Hinglish", "English", "Marathi", "Tamil", "Telugu"}` to canonical 2-letter locale (`DEFAULT_LANGUAGE = os.getenv("VOICE_LANGUAGE", "hi")`).
    - `SARVAM_LOCALES`: `{"hi": "hi-IN", "en": "en-IN", "mr": "mr-IN", "ta": "ta-IN", "te": "te-IN"}`.
    - `EDGE_BY_LANGUAGE` / `EDGE_MALE_BY_LANGUAGE`: 9 Indian locales (`hi`, `en`, `mr`, `ta`, `te`, `bn`, `gu`, `kn`, `ml`).

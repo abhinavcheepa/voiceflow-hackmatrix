@@ -20,11 +20,11 @@ def test_identity_block_contains_all_rules():
     """Verify build_identity_block sets persona, product, team, and strict confidentiality."""
     block = identity_guard.build_identity_block(
         agent_name="Front desk",
-        business_name="VoiceFlow Demo",
+        business_name="VoiceGuru Demo",
         owner_name="Abhinav",
     )
-    assert "VoiceFlow AI" in block
-    assert "Team Voice Flow" in block
+    assert "VoiceGuru AI" in block
+    assert "Team Voice Guru" in block
     assert "अभिनव" in block
     assert "Abhinav" in block
     assert "NVIDIA" in block
@@ -52,9 +52,9 @@ def test_identity_block_contains_all_rules():
 )
 def test_preroute_intercepts_identity_queries(query, expected_script):
     """Verify 0ms pre-router intercepts queries in all scripts before calling LLM."""
-    ans = identity_guard.check_identity_preroute(query, business_name="VoiceFlow Demo")
+    ans = identity_guard.check_identity_preroute(query, business_name="VoiceGuru Demo")
     assert ans is not None
-    assert "VoiceFlow" in ans
+    assert "VoiceGuru" in ans
     # Check that forbidden vendor tokens are absent
     for vendor in identity_guard.FORBIDDEN_VENDORS:
         assert vendor not in ans.lower()
@@ -68,7 +68,7 @@ def test_preroute_ai_query_honesty():
     """Verify assistant honestly answers 'are you an AI' without claiming human biology."""
     queries = ["are you an AI", "kya tum AI ho", "क्या तुम एआई हो"]
     for q in queries:
-        ans = identity_guard.check_identity_preroute(q, business_name="VoiceFlow Demo")
+        ans = identity_guard.check_identity_preroute(q, business_name="VoiceGuru Demo")
         assert ans is not None
         assert "ai" in ans.lower() or "एआई" in ans
 
@@ -84,7 +84,7 @@ def test_post_filter_intercepts_nemotron_nvidia_mocked_leak():
     ]
 
     for leak in leaks:
-        cleaned = identity_guard.sanitize_model_output(leak, business_name="VoiceFlow Demo", owner_name="Abhinav")
+        cleaned = identity_guard.sanitize_model_output(leak, business_name="VoiceGuru Demo", owner_name="Abhinav")
         assert "Nemotron" not in cleaned
         assert "नेमोट्रॉन" not in cleaned
         assert "NVIDIA" not in cleaned
@@ -92,13 +92,13 @@ def test_post_filter_intercepts_nemotron_nvidia_mocked_leak():
         assert "एनवीआईडीआईए" not in cleaned
         assert "OpenAI" not in cleaned
         assert "GPT-4" not in cleaned
-        assert "VoiceFlow" in cleaned or "Team Voice Flow" in cleaned
+        assert "VoiceGuru" in cleaned or "Team Voice Guru" in cleaned
 
 
 def test_post_filter_fixes_garbled_devanagari_owner_name():
     """Verify phonetic transliteration errors ('एबनवी' / 'अब्नवी') are normalized to 'अभिनव'."""
     garbled = "मैं एबनवी के लिए फ्रंट डेस्क हूँ और अब्नवी जी के आदेश पर काम करती हूँ।"
-    cleaned = identity_guard.sanitize_model_output(garbled, business_name="VoiceFlow Demo", owner_name="Abhinav")
+    cleaned = identity_guard.sanitize_model_output(garbled, business_name="VoiceGuru Demo", owner_name="Abhinav")
     assert "एबनवी" not in cleaned
     assert "अब्नवी" not in cleaned
     assert "अभिनव" in cleaned
@@ -110,7 +110,7 @@ def test_brain_sanitize_output_with_mocked_nemotron_identity_leak():
     cleaned = brain.sanitize_output(raw_leak)
     assert "नेमोट्रॉन" not in cleaned
     assert "एनवीडिया" not in cleaned
-    assert "VoiceFlow" in cleaned
+    assert "VoiceGuru" in cleaned
 
 
 def test_mutation_check_leak_interception():

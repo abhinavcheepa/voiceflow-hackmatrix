@@ -78,7 +78,7 @@ async def lifespan(app: FastAPI):
 def create_app() -> FastAPI:
     app = FastAPI(
         title="voice-core",
-        description="Self-built voice microservice for VoiceFlow AI",
+        description="Self-built voice microservice for VoiceGuru AI",
         version="1.0.0",
         lifespan=lifespan,
     )

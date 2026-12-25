@@ -1,4 +1,4 @@
-"""Explicit Provider & Model Registry for VoiceFlow AI.
+"""Explicit Provider & Model Registry for VoiceGuru AI.
 
 Eliminates substring-based routing and guarantees strict configuration,
 failover chaining, and security checks before model activation.
@@ -152,7 +152,7 @@ PROVIDER_REGISTRY: Dict[str, Dict[str, Any]] = {
         "type": "tts",
         "provider": "indicvoice",
         "name": "IndicVoice Multilingual Clone",
-        "provider_display": "VoiceFlow IndicVoice",
+        "provider_display": "VoiceGuru IndicVoice",
         "base_url": os.getenv("INDIC_TTS_URL", "").strip() or "http://indic-tts:8300",
         "key_env": "INDIC_TTS_TOKEN",
         "requires_nvidia": False,

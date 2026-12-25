@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/media/voiceflow_logo.jpg" alt="VoiceFlow AI Logo" width="140" />
+  <img src="docs/media/voiceguru_logo.jpg" alt="VoiceGuru AI Logo" width="140" />
 </p>
 
-<h1 align="center">VoiceFlow AI</h1>
+<h1 align="center">VoiceGuru AI</h1>
 
 <p align="center">
   <strong>Your voice. Your accent. Answering every customer.</strong><br/>
@@ -10,14 +10,14 @@
 </p>
 
 <p align="center">
-  <strong>Team — Voice Flow</strong> · Abhinav Cheepa (Lead) · Raghav Goyal
+  <strong>Team — Voice Guru</strong> · Abhinav Cheepa (Lead) · Raghav Goyal
 </p>
 
 ---
 
 ## Live Audio Recording & Application Showcase
 
-### Hear VoiceFlow AI Speak (Sarvam AI Bulbul v3 — `ritu`)
+### Hear VoiceGuru AI Speak (Sarvam AI Bulbul v3 — `ritu`)
 
 - 🎬 **Playable Demo Recording (MP4 Video + Audio):** [docs/media/demo-hindi-greeting.mp4](docs/media/demo-hindi-greeting.mp4)
 - 🎵 **Direct Audio Clip (MP3):** [docs/media/demo-hindi-greeting.mp3](docs/media/demo-hindi-greeting.mp3)
@@ -31,7 +31,7 @@
 
 | Landing Page | Live Operations Dashboard |
 | :---: | :---: |
-| ![Landing Page](docs/media/landing.png) | ![VoiceFlow Dashboard](docs/media/dashboard.png) |
+| ![Landing Page](docs/media/landing.png) | ![VoiceGuru Dashboard](docs/media/dashboard.png) |
 
 | WebCall (Customer + My Assistant) | Voice Studio (Sarvam Bulbul v3 + Tuning) |
 | :---: | :---: |
@@ -137,7 +137,7 @@ flowchart LR
 
 ### 3. How Automation, Background Worker & Adaptive Learning Work
 
-VoiceFlow AI runs **three coordinated automation loops** inside the single-worker FastAPI lifespan:
+VoiceGuru AI runs **three coordinated automation loops** inside the single-worker FastAPI lifespan:
 
 ```mermaid
 flowchart TB
@@ -382,7 +382,7 @@ Access the production dashboard at **http://localhost** (or your configured HTTP
 
 - **Edge TTS** (`edge`) calls Microsoft's unofficial public speech endpoint. It needs no key for development testing, but has **no SLA and no commercial licence guarantee** — do not represent it as commercially licensed.
 - **Sarvam AI** (`sarvam` & `sarvam-stt`) uses paid pay-as-you-go APIs (`SARVAM_API_KEY`). Before selling or redistributing Sarvam-generated or cloned customer audio commercially, perform a **commercial-licensing check** against Sarvam's terms.
-- **Provider Pricing Changes**: VoiceFlow never hardcodes live vendor tariffs in code or UI. Check each vendor's official pricing page before production budgeting:
+- **Provider Pricing Changes**: VoiceGuru never hardcodes live vendor tariffs in code or UI. Check each vendor's official pricing page before production budgeting:
   - Sarvam AI: [sarvam.ai/api-pricing](https://www.sarvam.ai/api-pricing)
   - Cartesia AI: [cartesia.ai/pricing](https://cartesia.ai/pricing)
   - Groq Cloud: [console.groq.com](https://console.groq.com)
@@ -407,7 +407,7 @@ Configure optional features in `backend/.env` and verify readiness via `GET /hea
 
 ## Local & Zero-Card Setup Modes
 
-You can develop and run VoiceFlow AI using **local open-source compute** (Ollama, `faster-whisper`, OpenVoice v2, SQLite WAL) alongside **third-party developer/trial tiers** or **paid pay-as-you-go APIs** depending on your requirements:
+You can develop and run VoiceGuru AI using **local open-source compute** (Ollama, `faster-whisper`, OpenVoice v2, SQLite WAL) alongside **third-party developer/trial tiers** or **paid pay-as-you-go APIs** depending on your requirements:
 
 ### Service-by-Service Breakdown
 

@@ -27,9 +27,9 @@
 ### 2.1 Acoustic Consent Declaration (Draft - Subject to Legal Review)
 Before any voice clone model can be generated or utilized, the business owner must record the following declaration:
 
-> *"Main [Owner Name], [Business Name] ka maalik, VoiceFlow AI ko apni aawaaz clone karne aur grahakon ko automated WhatsApp voice notes va call par jawab dene ki anumati deta hoon. Main ise kabhi bhi dashboard se revoke kar sakta hoon."*
+> *"Main [Owner Name], [Business Name] ka maalik, VoiceGuru AI ko apni aawaaz clone karne aur grahakon ko automated WhatsApp voice notes va call par jawab dene ki anumati deta hoon. Main ise kabhi bhi dashboard se revoke kar sakta hoon."*
 >
-> *(English: "I [Owner Name], owner of [Business Name], hereby grant consent to VoiceFlow AI to clone my voice for automated WhatsApp voice notes and phone calls to my customers. I retain the right to revoke this consent at any time.")*
+> *(English: "I [Owner Name], owner of [Business Name], hereby grant consent to VoiceGuru AI to clone my voice for automated WhatsApp voice notes and phone calls to my customers. I retain the right to revoke this consent at any time.")*
 
 ### 2.2 Consent Verification Gate (Roadmap Implementation)
 1. **Consent Record**: Current core implementation persists `consent_text`, `sample_audio_sha256`, `consent_audio_sha256`, client IP, user agent, and timestamp into `voice_consents`.

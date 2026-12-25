@@ -6,7 +6,7 @@ $listeners = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
     Sort-Object LocalPort, LocalAddress
 
 if (-not $listeners) {
-    Write-Host "No VoiceFlow listeners active."
+    Write-Host "No VoiceGuru listeners active."
     exit 0
 }
 
@@ -17,6 +17,6 @@ if ($bad) {
     $bad | Format-Table -AutoSize
     exit 1
 }
-Write-Host "[PASS] All active VoiceFlow listeners are strictly loopback." -ForegroundColor Green
+Write-Host "[PASS] All active VoiceGuru listeners are strictly loopback." -ForegroundColor Green
 exit 0
 

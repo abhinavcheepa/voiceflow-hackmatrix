@@ -90,7 +90,7 @@ def resolve_public_target(url: str) -> tuple[httpx.URL, tuple[str, ...]]:
 
 
 async def _request(transport, target, addresses, timeout):
-    headers = {"Host": target.netloc, "User-Agent": "VoiceFlowBot/1.0", "Accept-Encoding": "gzip, identity"}
+    headers = {"Host": target.netloc, "User-Agent": "VoiceGuruBot/1.0", "Accept-Encoding": "gzip, identity"}
     extensions = {
         "sni_hostname": target.raw_host.decode("ascii"),
         "timeout": dict.fromkeys(("connect", "read", "write", "pool"), timeout),

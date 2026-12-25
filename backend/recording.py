@@ -117,7 +117,7 @@ def render_text(call: dict, lines: list[tuple[float, str, str]], analysis: dict)
     dur = int(call.get("duration", 0))
     success = analysis.get("success")
     out = [
-        "VoiceFlow AI — Call record",
+        "VoiceGuru AI — Call record",
         "=" * 40,
         f"Call ID   : {call['id']}",
         f"Agent     : {call.get('agent') or '—'}",

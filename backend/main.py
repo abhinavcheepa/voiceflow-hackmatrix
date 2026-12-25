@@ -1,4 +1,4 @@
-"""VoiceFlow AI backend.
+"""VoiceGuru AI backend.
 
 Serves the dashboard API and handles Vapi's webhooks. Telephony is ours —
 Vapi only runs the conversation.
@@ -98,7 +98,7 @@ import worker  # noqa: E402
 # /docs and the OpenAPI schema list every endpoint; hide them in production.
 _DOCS_OFF = os.getenv("ENV", "").strip().lower() == "production"
 app = FastAPI(
-    title="VoiceFlow AI", version="0.1.0",
+    title="VoiceGuru AI", version="0.1.0",
     docs_url=None if _DOCS_OFF else "/docs",
     redoc_url=None if _DOCS_OFF else "/redoc",
     openapi_url=None if _DOCS_OFF else "/openapi.json",
@@ -1177,7 +1177,7 @@ def push_unsubscribe(payload: dict = Body(...)) -> dict:
 
 @app.post("/api/push/test")
 def push_test() -> dict:
-    sent = push.notify("VoiceFlow AI Test", "Push notifications are working!", {"url": "/app"})
+    sent = push.notify("VoiceGuru AI Test", "Push notifications are working!", {"url": "/app"})
     return {"ok": True, "sent": sent}
 
 

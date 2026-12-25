@@ -1,4 +1,4 @@
-# VoiceFlow Outbound Transmission Ledger
+# VoiceGuru Outbound Transmission Ledger
 
 | Date (IST) | Task / Context | Endpoint / Vendor | Data Sent | Repo / Customer Data Sent? | Notes |
 |---|---|---|---|---|---|

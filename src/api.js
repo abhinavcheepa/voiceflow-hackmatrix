@@ -66,9 +66,9 @@ export async function login(token, tenantId = "default") {
     });
   } catch (err) {
     if (err.name === "TimeoutError" || err.name === "AbortError") {
-      throw new Error("The VoiceFlow API took too long to respond. Check the backend and try again.");
+      throw new Error("The VoiceGuru API took too long to respond. Check the backend and try again.");
     }
-    throw new Error("Cannot reach the VoiceFlow API. Check that the backend is running and reachable from this dashboard.");
+    throw new Error("Cannot reach the VoiceGuru API. Check that the backend is running and reachable from this dashboard.");
   }
   const data = await r.json().catch(() => null);
   if (!r.ok) {
@@ -76,7 +76,7 @@ export async function login(token, tenantId = "default") {
     throw new Error(`Sign-in failed (HTTP ${r.status}). Check the backend and try again.`);
   }
   if (data?.authenticated !== true || !data.sessionToken) {
-    throw new Error("The dashboard received an unexpected sign-in response. Check that /api routes to the VoiceFlow backend.");
+    throw new Error("The dashboard received an unexpected sign-in response. Check that /api routes to the VoiceGuru backend.");
   }
   _csrfToken = data.csrfToken || "";
   setApiToken(data.sessionToken);

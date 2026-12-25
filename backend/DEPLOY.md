@@ -1,4 +1,4 @@
-# VoiceFlow — Render par deploy (desktop + phone)
+# VoiceGuru — Render par deploy (desktop + phone)
 
 Ye backend folder **ready** hai: ek hi service API + website dono deta hai, DB encrypted,
 safe mode on. Niche ke steps aapko karne hain (jahan account/clicks chahiye).

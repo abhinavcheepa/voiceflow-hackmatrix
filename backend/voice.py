@@ -110,7 +110,7 @@ def _current_provider() -> str:
 ALLOW_EXTERNAL_TTS = _allow_external_tts()
 
 # VOICE_PROVIDER must be explicitly configured; no silent default is permitted.
-# When unset in production (or set to "none"), VoiceFlow operates in text-only mode.
+# When unset in production (or set to "none"), VoiceGuru operates in text-only mode.
 VALID_PROVIDERS = frozenset({"", "edge", "cartesia", "sarvam", "magpie", "voicestudio", "indicvoice", "none", "disabled", "text-only"})
 VOICE_PROVIDER = _current_provider()
 PROVIDER = VOICE_PROVIDER

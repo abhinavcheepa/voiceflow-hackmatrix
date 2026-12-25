@@ -78,7 +78,7 @@ def get_current_tenant_id(request: Request) -> str:
 
 
 def is_trusted_backend_service(request: Request) -> bool:
-    """Verify the trusted VoiceFlow backend service identity in constant time.
+    """Verify the trusted VoiceGuru backend service identity in constant time.
 
     Used strictly for privileged assertions such as `consent_verified` and `wer_score`.
     """

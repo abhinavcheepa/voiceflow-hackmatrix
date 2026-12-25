@@ -1,4 +1,4 @@
-"""VoiceFlow entry points against the VoiceStudio 0.5.8 HTTP contract."""
+"""VoiceGuru entry points against the VoiceStudio 0.5.8 HTTP contract."""
 import asyncio
 import json
 

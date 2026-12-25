@@ -1,8 +1,8 @@
 @echo off
-title VoiceFlow [1/4] - Backend API (:8000)
+title VoiceGuru [1/4] - Backend API (:8000)
 cd /d "%~dp0"
 echo ===============================================================================
-echo   VoiceFlow [1/4] - Backend API (FastAPI + Uvicorn)
+echo   VoiceGuru [1/4] - Backend API (FastAPI + Uvicorn)
 echo   Listening on: http://127.0.0.1:8000  (API Docs: http://127.0.0.1:8000/docs)
 echo ===============================================================================
 echo.

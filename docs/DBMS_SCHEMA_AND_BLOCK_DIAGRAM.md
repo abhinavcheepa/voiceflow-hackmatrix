@@ -1,4 +1,4 @@
-# VoiceFlow AI — Complete System Block Chart & DBMS Relational Schema
+# VoiceGuru AI — Complete System Block Chart & DBMS Relational Schema
 
 > **Verified Against Codebase:** [`backend/db.py`](../backend/db.py) (Schema **v7**), [`backend/automation.py`](../backend/automation.py), [`voice-core/app/storage/models.py`](../voice-core/app/storage/models.py), [`voice-core/app/storage/calling.py`](../voice-core/app/storage/calling.py), [`wa-bridge/`](../wa-bridge/index.js), and [`src/`](../src/App.jsx).  
 > **Executable SQL DDL:** [`docs/DBMS_SCHEMA.sql`](./DBMS_SCHEMA.sql) (all **50** relational tables validated in SQLite with `PRAGMA foreign_keys = ON`).

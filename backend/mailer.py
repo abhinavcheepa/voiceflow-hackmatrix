@@ -22,7 +22,7 @@ def send_otp(to_email: str, code: str) -> bool:
     """Send the 6-digit code. Returns True on success. Only call when otp_enabled()."""
     key = os.getenv("BREVO_API_KEY", "").strip()
     sender = os.getenv("BREVO_SENDER_EMAIL", "").strip()
-    sender_name = (os.getenv("BREVO_SENDER_NAME", "") or "VoiceFlow AI").strip()
+    sender_name = (os.getenv("BREVO_SENDER_NAME", "") or "VoiceGuru AI").strip()
     if not key or not sender:
         log.error("[mailer] BREVO_API_KEY/BREVO_SENDER_EMAIL missing; cannot send OTP")
         return False
@@ -33,12 +33,12 @@ def send_otp(to_email: str, code: str) -> bool:
             json={
                 "sender": {"name": sender_name, "email": sender},
                 "to": [{"email": to_email}],
-                "subject": "Your VoiceFlow verification code",
+                "subject": "Your VoiceGuru verification code",
                 "htmlContent": (
-                    f"<p>Your VoiceFlow verification code is <b style='font-size:20px'>{code}</b>.</p>"
+                    f"<p>Your VoiceGuru verification code is <b style='font-size:20px'>{code}</b>.</p>"
                     "<p>It expires in 10 minutes. If you didn't request this, ignore this email.</p>"
                 ),
-                "textContent": f"Your VoiceFlow verification code is {code}. It expires in 10 minutes.",
+                "textContent": f"Your VoiceGuru verification code is {code}. It expires in 10 minutes.",
             },
             timeout=15,
         )

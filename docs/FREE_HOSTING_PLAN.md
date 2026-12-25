@@ -1,4 +1,4 @@
-# VoiceFlow ka ₹0 hosting plan
+# VoiceGuru ka ₹0 hosting plan
 
 **30 November 2026.** Pilot ki duration activation se 30 din hai. Ek owner, ek linked WhatsApp account aur low demo traffic assume kiya hai. Public deployment abhi pending hai.
 

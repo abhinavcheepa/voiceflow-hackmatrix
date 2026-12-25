@@ -1,4 +1,4 @@
-"""Model-independent Identity Guard for VoiceFlow AI.
+"""Model-independent Identity Guard for VoiceGuru AI.
 
 Enforces strict persona and vendor-neutral identity across all models
 (Groq/Llama, Nemotron, DeepSeek, OpenAI, etc.).
@@ -16,8 +16,8 @@ import db
 
 log = logging.getLogger("voiceflow.identity_guard")
 
-DEFAULT_PRODUCT = "VoiceFlow AI"
-DEFAULT_TEAM = "Team Voice Flow"
+DEFAULT_PRODUCT = "VoiceGuru AI"
+DEFAULT_TEAM = "Team Voice Guru"
 
 # Pronunciation lexicon mapping owner/entity names to native Hindi / phonetic script
 DEFAULT_PRONUNCIATION_LEXICON = {
@@ -93,8 +93,8 @@ def resolve_persona_names(
     raw_o = saved_o if owner_name is None else owner_name.strip()
 
     # Disambiguation: if business is not set, or is equal to agent role name (e.g. "Front desk"),
-    # or is generic platform placeholder ("VoiceFlow Demo", "VoiceFlow AI")
-    is_biz_set = bool(raw_b) and (raw_b.lower() != a_name.lower()) and (raw_b.lower() not in ("voiceflow demo", "voiceflow ai", "voiceflow", "demo"))
+    # or is generic platform placeholder ("VoiceGuru Demo", "VoiceGuru AI")
+    is_biz_set = bool(raw_b) and (raw_b.lower() != a_name.lower()) and (raw_b.lower() not in ("voiceguru demo", "voiceguru ai", "voiceguru", "voiceflow demo", "voiceflow ai", "voiceflow", "demo"))
     b_name = raw_b if is_biz_set else ""
 
     is_owner_set = bool(raw_o)
@@ -161,21 +161,21 @@ def build_identity_block(
         ai_truth = "Haan, main Drishty hoon — ek AI assistant."
     elif is_biz_set:
         persona_clause = f"Persona: You are the {role_noun} for {b_name}."
-        hi_ident = f"मैं {b_name} की {role_noun_hi} हूँ और VoiceFlow AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
-        hing_ident = f"Main {b_name} ki {role_noun_hing} hoon aur VoiceFlow AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
-        en_ident = f"I am the {role_noun} for {b_name}, powered by VoiceFlow AI. Technology implementation details are not available to share."
+        hi_ident = f"मैं {b_name} की {role_noun_hi} हूँ और VoiceGuru AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
+        hing_ident = f"Main {b_name} ki {role_noun_hing} hoon aur VoiceGuru AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
+        en_ident = f"I am the {role_noun} for {b_name}, powered by VoiceGuru AI. Technology implementation details are not available to share."
         ai_truth = f"Yes, I am an AI assistant working for {b_name}."
     elif is_owner_set:
         persona_clause = f"Persona: You are the {role_noun} for {o_name}."
-        hi_ident = f"मैं {o_name_hi} जी की {role_noun_hi} हूँ और VoiceFlow AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
-        hing_ident = f"Main {o_name} ji ki {role_noun_hing} hoon aur VoiceFlow AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
-        en_ident = f"I am the {role_noun} for {o_name}, powered by VoiceFlow AI. Technology implementation details are not available to share."
+        hi_ident = f"मैं {o_name_hi} जी की {role_noun_hi} हूँ और VoiceGuru AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
+        hing_ident = f"Main {o_name} ji ki {role_noun_hing} hoon aur VoiceGuru AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
+        en_ident = f"I am the {role_noun} for {o_name}, powered by VoiceGuru AI. Technology implementation details are not available to share."
         ai_truth = f"Yes, I am an AI assistant for {o_name}."
     else:
         persona_clause = f"Persona: You are the {role_noun} for this business."
-        hi_ident = f"मैं इस बिज़नेस की {role_noun_hi} हूँ और VoiceFlow AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
-        hing_ident = f"Main is business ki {role_noun_hing} hoon aur VoiceFlow AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
-        en_ident = f"I am the {role_noun} for this business, powered by VoiceFlow AI. Technology implementation details are not available to share."
+        hi_ident = f"मैं इस बिज़नेस की {role_noun_hi} हूँ और VoiceGuru AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
+        hing_ident = f"Main is business ki {role_noun_hing} hoon aur VoiceGuru AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
+        en_ident = f"I am the {role_noun} for this business, powered by VoiceGuru AI. Technology implementation details are not available to share."
         ai_truth = "Yes, I am an AI assistant for this business."
 
     hi_ident = apply_gender(hi_ident, gender)
@@ -266,11 +266,11 @@ def check_identity_preroute(
                 target_en = "for this business"
 
             if is_devanagari:
-                reply = f"मैं {target_hi} फ्रंट डेस्क असिस्टेंट हूँ और VoiceFlow AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
+                reply = f"मैं {target_hi} फ्रंट डेस्क असिस्टेंट हूँ और VoiceGuru AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।"
             elif any(w in norm for w in ["kaun", "kisne", "banaya", "chalti", "kiske"]):
-                reply = f"Main {target_hing} front desk assistant hoon aur VoiceFlow AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
+                reply = f"Main {target_hing} front desk assistant hoon aur VoiceGuru AI ke saath chalti hoon. Technology ke details mere paas share karne ke liye nahi hain."
             else:
-                reply = f"I am the front desk assistant {target_en}, powered by VoiceFlow AI. Technology implementation details are not available to share."
+                reply = f"I am the front desk assistant {target_en}, powered by VoiceGuru AI. Technology implementation details are not available to share."
             return apply_gender(reply, gender)
 
     return None
@@ -324,25 +324,25 @@ def sanitize_model_output(
         if re.search(r"[\u0900-\u097F]", reply):
             reply = re.sub(
                 r"(?:मेरा\s+नाम\s+)?[^\s।!?]*नेमोट्रॉन[^\s।!?]*(?:\s+है)?(?:,?\s*मुझे\s+[^\s।,!?]*(?:एनवीडिया|एनवीआईडीआईए|एनविदिया|nvidia)[^\s।,!?]*(?:\s+के\s+शोधकर्ताओं)?\s+द्वारा\s+बनाया\s+गया\s+है)?\.?",
-                f"मैं {target_role} फ्रंट डेस्क असिस्टेंट हूँ और VoiceFlow AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।",
+                f"मैं {target_role} फ्रंट डेस्क असिस्टेंट हूँ और VoiceGuru AI के साथ चलती हूँ। टेक्नोलॉजी के डिटेल्स मेरे पास शेयर करने के लिए नहीं हैं।",
                 reply,
                 flags=re.IGNORECASE,
             )
-            reply = re.sub(r"[^\s।,!?]*नेमोट्रॉन[^\s।,!?]*", "VoiceFlow Assistant", reply, flags=re.IGNORECASE)
-            reply = re.sub(r"(?:एनवीडिया|एनवीआईडीआईए|एनविदिया)", "VoiceFlow AI", reply, flags=re.IGNORECASE)
+            reply = re.sub(r"[^\s।,!?]*नेमोट्रॉन[^\s।,!?]*", "VoiceGuru Assistant", reply, flags=re.IGNORECASE)
+            reply = re.sub(r"(?:एनवीडिया|एनवीआईडीआईए|एनविदिया)", "VoiceGuru AI", reply, flags=re.IGNORECASE)
         else:
             reply = re.sub(
                 r"\b(?:I am|My name is)\s+Nemotron(?:,?\s*(?:developed|created|built)\s+by\s+NVIDIA(?:\s+researchers)?)?(?:\s+to\s+assist\s+you)?\.?",
-                f"I am the front desk assistant {target_role_en}, powered by VoiceFlow AI. Technology implementation details are not available to share.",
+                f"I am the front desk assistant {target_role_en}, powered by VoiceGuru AI. Technology implementation details are not available to share.",
                 reply,
                 flags=re.IGNORECASE,
             )
             reply = re.sub(
                 r"\b(?:Nemotron|GPT-4|GPT-3\.5|GPT-OSS|GPT|Llama(?:-[0-9]+(?:\.[0-9]+)?)?|DeepSeek)\b",
-                "VoiceFlow AI",
+                "VoiceGuru AI",
                 reply,
                 flags=re.IGNORECASE,
             )
-            reply = re.sub(r"\b(?:NVIDIA|OpenAI|Groq|Meta)\b", "Team Voice Flow", reply, flags=re.IGNORECASE)
+            reply = re.sub(r"\b(?:NVIDIA|OpenAI|Groq|Meta)\b", "Team Voice Guru", reply, flags=re.IGNORECASE)
 
     return re.sub(r"\s{2,}", " ", reply).strip()

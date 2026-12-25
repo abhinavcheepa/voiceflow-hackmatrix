@@ -69,7 +69,7 @@ def test_slot(slot_name: str, description: str) -> dict:
     headers = {
         "Authorization": f"Bearer {raw_key}",
         "Accept": "application/json",
-        "User-Agent": "VoiceFlow-Preflight/1.0",
+        "User-Agent": "VoiceGuru-Preflight/1.0",
     }
 
     t0 = time.perf_counter()

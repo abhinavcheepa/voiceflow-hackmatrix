@@ -33,7 +33,7 @@ def test_writes_and_lookups_are_normalized():
     assert contacts[0]["phone"] == "919876543210"
 
     # Message added with leading 0 format
-    msg_id = db.add_message("09876543210", "them", "text", "Hello VoiceFlow")
+    msg_id = db.add_message("09876543210", "them", "text", "Hello VoiceGuru")
     assert msg_id is not None
 
     # Conversation phone in DB should be normalized
@@ -44,7 +44,7 @@ def test_writes_and_lookups_are_normalized():
     # History lookup with +91 format finds the message
     hist = db.get_history("+919876543210")
     assert len(hist) == 1
-    assert hist[0]["content"] == "Hello VoiceFlow"
+    assert hist[0]["content"] == "Hello VoiceGuru"
 
 
 def test_migration_dry_run_does_not_modify_db(tmp_path):

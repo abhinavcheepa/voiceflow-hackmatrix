@@ -1,6 +1,6 @@
 # wa-bridge
 
-Connects **one** WhatsApp number to the VoiceFlow backend by driving WhatsApp
+Connects **one** WhatsApp number to the VoiceGuru backend by driving WhatsApp
 Web. No Meta Business account, no KYC, no approval wait — scan a QR code and it
 works in about two minutes.
 

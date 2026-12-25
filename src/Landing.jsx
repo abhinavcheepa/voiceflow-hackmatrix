@@ -63,7 +63,7 @@ function Hero() {
         </h1>
 
         <p className="mx-auto mt-6 max-w-2xl text-base leading-relaxed text-dim sm:text-lg">
-          VoiceFlow AI picks up every call and WhatsApp message for your business — 24/7, in
+          VoiceGuru AI picks up every call and WhatsApp message for your business — 24/7, in
           whatever language the customer speaks, replying in a clone of your own voice and writing
           style.
         </p>
@@ -179,7 +179,7 @@ function Solution() {
         <SectionTitle
           eyebrow="The solution"
           title="One AI agent that actually represents the owner"
-          sub="VoiceFlow AI closes each of those gaps directly — on the phone, on WhatsApp, and in a single place to see all of it."
+          sub="VoiceGuru AI closes each of those gaps directly — on the phone, on WhatsApp, and in a single place to see all of it."
         />
         <div className="mt-14 grid gap-4 md:grid-cols-2 lg:grid-cols-3">
           {solutions.map((s, i) => (
@@ -336,7 +336,7 @@ function Footer() {
           <div>
             <Logo />
             <p className="mt-4 max-w-sm text-sm leading-relaxed text-dim">
-              Team VoiceFlow · Madhav Institute of Technology &amp; Science, Gwalior (M.P.), India
+              Team VoiceGuru · Madhav Institute of Technology &amp; Science, Gwalior (M.P.), India
             </p>
           </div>
           <div className="text-sm text-dim">
@@ -351,7 +351,7 @@ function Footer() {
             </p>
           </div>
         </div>
-        <p className="mt-12 text-xs text-dim">© {new Date().getFullYear()} VoiceFlow AI</p>
+        <p className="mt-12 text-xs text-dim">© {new Date().getFullYear()} VoiceGuru AI</p>
       </div>
     </footer>
   );

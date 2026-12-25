@@ -1,6 +1,6 @@
 """Phase 6 Voice Cloning Consent Store, Owner Safeguards, Audit Log & Synthetic Tagging.
 
-Mirrors VoiceFlow's per-tenant consent store schema (`<storage_dir>/<tenant>/<voice_id>.json`
+Mirrors VoiceGuru's per-tenant consent store schema (`<storage_dir>/<tenant>/<voice_id>.json`
 plus consent/reference WAVs and `audit_log.jsonl`) so Phase 7 integrates with zero impedance.
 """
 

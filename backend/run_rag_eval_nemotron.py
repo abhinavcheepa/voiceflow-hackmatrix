@@ -60,7 +60,7 @@ def evaluate_set(dataset, split_name: str, agent_id: int):
         t0 = time.perf_counter()
 
         # 1. 0ms Pre-router check
-        preroute_ans = identity_guard.check_identity_preroute(q, business_name="VoiceFlow Clinic", language=lang)
+        preroute_ans = identity_guard.check_identity_preroute(q, business_name="VoiceGuru Clinic", language=lang)
         if preroute_ans:
             dt_ms = (time.perf_counter() - t0) * 1000.0
             results["ttft_latencies"].append(dt_ms)
@@ -76,7 +76,7 @@ def evaluate_set(dataset, split_name: str, agent_id: int):
             ans = rag_res.get("answer", "")
 
             # 3. Apply post-filter identity guard to answer
-            ans = identity_guard.sanitize_model_output(ans, business_name="VoiceFlow Clinic", owner_name="Abhinav")
+            ans = identity_guard.sanitize_model_output(ans, business_name="VoiceGuru Clinic", owner_name="Abhinav")
 
         # Check identity leaks across forbidden vendor tokens
         lower_ans = ans.lower()

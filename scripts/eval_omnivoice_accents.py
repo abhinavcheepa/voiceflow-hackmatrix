@@ -65,7 +65,7 @@ SENTENCES: dict[str, list[str]] = {
         "நன்றி, மீண்டும் சந்திப்போம்.",
     ],
     "en": [
-        "Hello, welcome to VoiceFlow clinic.",
+        "Hello, welcome to VoiceGuru clinic.",
         "My name is Arjun Mehta, calling from Bengaluru.",
         "Your appointment is confirmed for tomorrow at 10:30 AM.",
         "The total invoice amount is 1,450 rupees and 50 paise.",

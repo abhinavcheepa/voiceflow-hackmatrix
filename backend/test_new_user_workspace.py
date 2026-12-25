@@ -27,7 +27,7 @@ def tenant(monkeypatch, tmp_path):
     monkeypatch.setattr(db, "PLATFORM_DB_PATH", str(tmp_path / "platform.db"))
     monkeypatch.setattr(db, "_TENANTS_DIR", str(tmp_path / "tenants"))
     monkeypatch.setenv("OWNER_NAME", "Abhinav")
-    monkeypatch.setenv("BUSINESS_NAME", "VoiceFlow Demo")
+    monkeypatch.setenv("BUSINESS_NAME", "VoiceGuru Demo")
     db.init()
     db.init_platform()
     name = "t_" + uuid.uuid4().hex[:16]
@@ -87,7 +87,7 @@ def test_new_business_has_no_agent_and_its_first_one_is_the_default(tenant):
 
 
 def test_names_come_from_the_business_never_from_the_main_owner(tenant):
-    assert db.business_identity()[:2] == ("VoiceFlow Demo", "Abhinav")
+    assert db.business_identity()[:2] == ("VoiceGuru Demo", "Abhinav")
     with inside(tenant):
         assert db.business_identity() == ("", "ramesh kumar", "")  # signup username until they give a name
         db.set_setting("owner_name", "Ramesh")
@@ -104,7 +104,7 @@ def test_every_prompt_names_the_right_owner(tenant, assistant):
                  vapi.assistant()["model"]["messages"][0]["content"]]
     for text in texts:
         assert "ramesh kumar" in text
-        assert "Abhinav" not in text and "VoiceFlow Demo" not in text
+        assert "Abhinav" not in text and "VoiceGuru Demo" not in text
 
 
 def test_customer_call_uses_the_signed_in_business(tenant, offline):

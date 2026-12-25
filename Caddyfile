@@ -1,4 +1,4 @@
-# VoiceFlow AI Caddy Reverse Proxy & HTTPS Configuration
+# VoiceGuru AI Caddy Reverse Proxy & HTTPS Configuration
 
 {$DOMAIN:localhost} {
     encode gzip zstd

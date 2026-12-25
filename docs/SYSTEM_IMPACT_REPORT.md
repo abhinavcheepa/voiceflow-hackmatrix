@@ -1,4 +1,4 @@
-# VoiceFlow AI — System Impact & Changes Report
+# VoiceGuru AI — System Impact & Changes Report
 
 **Date:** 2026-10-11  
 **Author:** Antigravity AI  
@@ -8,7 +8,7 @@
 
 ## 1. Executive Summary
 
-Haal hi me apply kiye gaye changes se VoiceFlow AI ke core system par kya asar (system impact) pada hai, iska complete Before vs After analysis is document me explain kiya gaya hai. 
+Haal hi me apply kiye gaye changes se VoiceGuru AI ke core system par kya asar (system impact) pada hai, iska complete Before vs After analysis is document me explain kiya gaya hai. 
 
 Yeh changes **zero-breaking-change** principle par apply kiye gaye hain:
 * Existing database schema ya API contracts par koi negative impact nahi hai.

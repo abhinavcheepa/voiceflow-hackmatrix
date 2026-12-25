@@ -1,4 +1,4 @@
-# Connecting VoiceFlow to Kaggle GPU OmniVoice (DEV ONLY)
+# Connecting VoiceGuru to Kaggle GPU OmniVoice (DEV ONLY)
 
 > **Non-commercial R&D only**: OmniVoice pretrained weights are `CC-BY-NC`. Never enable `ALLOW_EXTERNAL_OMNIVOICE_KAGGLE` in `ENV=production` (`backend/main.py` unmounts OmniVoice routes in production).
 
@@ -16,7 +16,7 @@ threading.Thread(
 # Expose 127.0.0.1:8765 via ngrok or cloudflared quick tunnel
 ```
 
-## 2. Connect VoiceFlow Backend (Development only)
+## 2. Connect VoiceGuru Backend (Development only)
 Add to `backend/.env`:
 ```env
 ALLOW_EXTERNAL_OMNIVOICE_KAGGLE=true
@@ -24,5 +24,5 @@ OMNIVOICE_KAGGLE_URL=https://<your-tunnel-url>
 OMNIVOICE_KAGGLE_TOKEN=<same-32-char-secret>
 ```
 Restart the backend and open `http://127.0.0.1:5174/app/voice-studio?tab=omnivoice`.
-The dashboard will display **`Mode: Kaggle GPU`** and route 24 kHz consented voice enrollment & multilingual previews (`en`, `hi`, `mr`, `ta`, `hinglish`, and 640+ OmniVoice languages) to your Kaggle T4 GPU while keeping local consent verification, SHA-256 audio hashing, tenant isolation, and revoke/purge enforced in the VoiceFlow backend.
+The dashboard will display **`Mode: Kaggle GPU`** and route 24 kHz consented voice enrollment & multilingual previews (`en`, `hi`, `mr`, `ta`, `hinglish`, and 640+ OmniVoice languages) to your Kaggle T4 GPU while keeping local consent verification, SHA-256 audio hashing, tenant isolation, and revoke/purge enforced in the VoiceGuru backend.
 

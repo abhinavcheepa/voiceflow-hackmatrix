@@ -191,7 +191,7 @@ async def test_hindi_audio_after_english_misdetection_still_sends_no_forced_en(m
     # Create session with unconstrained / default agent
     sess = webcall.Session()
     sess.agent = {"id": 1, "name": "Front desk"}
-    sess.vocab = "VoiceFlow"
+    sess.vocab = "VoiceGuru"
 
     # Turn 1: Short acoustic hallucination ("here.") misdetected as English
     sess.language = "English"  # simulate what happened in the bug

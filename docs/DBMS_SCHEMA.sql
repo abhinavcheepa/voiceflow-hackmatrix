@@ -1,5 +1,5 @@
 -- =============================================================================
--- VoiceFlow AI — Complete DBMS Relational Schema (All 50 Tables)
+-- VoiceGuru AI — Complete DBMS Relational Schema (All 50 Tables)
 -- Verified against:
 --   Part A: backend/db.py (Schema v7) + backend/automation.py (32 Tables, SQLite WAL)
 --   Part B: voice-core/app/storage/models.py + calling.py (18 Tables, PostgreSQL/SQLite)

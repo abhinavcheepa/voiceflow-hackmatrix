@@ -320,14 +320,14 @@ def test_real_omnivoice_cloning_and_multilingual_accents(tmp_path, monkeypatch):
 
     iso = client.post(
         f"/api/voice/omnivoice/{voice_id}/preview",
-        json={"text": "Hello from VoiceFlow", "language": "en"},
+        json={"text": "Hello from VoiceGuru", "language": "en"},
         headers=headers_b,
     )
     assert iso.status_code == 404
 
     samples = [
-        ("en", "Hello! Welcome to VoiceFlow clinic, how may I assist you today?"),
-        ("hi", "नमस्ते! वॉयसफ्लो क्लिनिक में आपका स्वागत है, मैं आपकी क्या मदद कर सकती हूँ?"),
+        ("en", "Hello! Welcome to VoiceGuru clinic, how may I assist you today?"),
+        ("hi", "नमस्ते! वॉयसगुरु क्लिनिक में आपका स्वागत है, मैं आपकी क्या मदद कर सकती हूँ?"),
         ("mr", "नमस्कार! व्हॉइसफ्लो क्लिनिकमध्ये तुमचे स्वागत आहे."),
         ("ta", "வணக்கம்! வாய்ஸ்ஃப்ளோ கிளினிக்கிற்கு வரவேற்கிறோம்."),
     ]

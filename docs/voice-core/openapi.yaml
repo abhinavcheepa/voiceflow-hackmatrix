@@ -1,9 +1,9 @@
 openapi: 3.0.3
 info:
-  title: VoiceFlow voice-core API
+  title: VoiceGuru voice-core API
   description: >
     Dedicated self-hosted Speech-to-Text (STT), Text-to-Speech (TTS), and
-    consent-verified voice cloning microservice for VoiceFlow AI Indian SMB SaaS.
+    consent-verified voice cloning microservice for VoiceGuru AI Indian SMB SaaS.
   version: 1.0.0
 servers:
   - url: http://voice-core.internal:8200

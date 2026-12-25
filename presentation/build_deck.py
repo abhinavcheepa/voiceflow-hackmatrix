@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Builds the VoiceFlow AI pitch deck (16:9 PPTX) in the product's own palette.
+"""Builds the VoiceGuru AI pitch deck (16:9 PPTX) in the product's own palette.
 
 Run:  python presentation/build_deck.py
-Out:  presentation/VoiceFlow-AI-Pitch-Deck.pptx
+Out:  presentation/VoiceGuru-AI-Pitch-Deck.pptx
 
 Every number in the deck is either measured in this repo or sourced on the
 slide. Edit the CONTENT sections below, re-run, done.
@@ -115,7 +115,7 @@ def header(s, kicker, title, sub=None, tsz=29):
 
 
 def footer(s, n, note=None):
-    text(s, M, H - 0.44, 6.0, 0.22, [P("VoiceFlow AI  ·  Team Voice Flow  ·  HackMatrix 2026", 8.5, FAINT)])
+    text(s, M, H - 0.44, 6.0, 0.22, [P("VoiceGuru AI  ·  Team Voice Guru  ·  HackMatrix 2026", 8.5, FAINT)])
     text(s, W - M - 1.2, H - 0.44, 1.2, 0.22, [P("%02d" % n, 8.5, FAINT)], align=PP_ALIGN.RIGHT)
     if note:
         text(s, M, H - 0.78, CW - 1.4, 0.26, [P(note, 8.5, FAINT, ls=1.2)])
@@ -187,7 +187,7 @@ prs.slide_width, prs.slide_height = Inches(W), Inches(H)
 s = slide(prs)
 rect(s, 0, 0, 0.10, H, VIOLET)
 text(s, M + 0.25, 1.28, CW, 0.26, [P("HACKMATRIX 2026  \u00b7  ROUND 2", 11, MINT, True, sp=2.2)])
-text(s, M + 0.25, 1.62, 9.5, 1.05, [P("VoiceFlow AI", 54, WHITE, True)])
+text(s, M + 0.25, 1.62, 9.5, 1.05, [P("VoiceGuru AI", 54, WHITE, True)])
 text(s, M + 0.25, 2.72, 9.5, 0.40, [P("Your voice. Your accent. Answering every customer.", 19, VSOFT)])
 text(s, M + 0.25, 3.32, 8.6, 0.90,
      [P("An AI receptionist for Indian small businesses. It answers WhatsApp messages and "
@@ -203,7 +203,7 @@ for i, (big, lab, col) in enumerate([
 
 rect(s, M + 0.25, 6.10, CW - 0.25, 0.012, LINE)
 text(s, M + 0.25, 6.30, 7.4, 0.70,
-     [P("Team Voice Flow", 11.5, WHITE, True, sa=3),
+     [P("Team Voice Guru", 11.5, WHITE, True, sa=3),
       P("Abhinav Cheepa (Team Leader)  \u00b7  Raghav Goyal", 10, DIM, sa=2),
       P("abhinavcheepa7@gmail.com  \u00b7  +91 70007 59702", 10, DIM)])
 text(s, W - M - 4.6, 6.30, 4.6, 0.70,
@@ -316,7 +316,7 @@ y = header(s, "OUR SOLUTION", "One agent. Every channel. The customer's own lang
 rect(s, M, y, CW, 0.78, PANEL2, LINE, rounded=True, radius=0.09)
 rect(s, M, y + 0.18, 0.045, 0.42, MINT)
 text(s, M + 0.34, y, CW - 0.7, 0.78,
-     [P("VoiceFlow AI answers every WhatsApp message and voice conversation 24/7 \u2014 in Hindi, Hinglish, "
+     [P("VoiceGuru AI answers every WhatsApp message and voice conversation 24/7 \u2014 in Hindi, Hinglish, "
         "English, Marathi or Tamil \u2014 with zero marginal cost per conversation.", 13, WHITE, True, ls=1.2)],
      anchor=MSO_ANCHOR.MIDDLE)
 
@@ -397,7 +397,7 @@ rows(s, M, y, CW, colw,
       ("Business facts", "A generic prompt or FAQ bot", "Your prices, timings and limits"),
       ("Getting started", "Sales call, KYC, card on file", "Runs on a laptop this afternoon"),
       ("When the AI does not know", "Invents a price or a free slot", "Says it will confirm and call back")],
-     head=("", "EXISTING TOOLS  (VAPI, RETELL  \u00b7  AISENSY, WATI, GUPSHUP)", "VOICEFLOW AI"), rh=0.50,
+     head=("", "EXISTING TOOLS  (VAPI, RETELL  \u00b7  AISENSY, WATI, GUPSHUP)", "VOICEGURU AI"), rh=0.50,
      sizes=(10.5, 9.5, 10.5), colors=(WHITE, DIM, MINT), bolds=(True, False, True))
 
 y += 0.42 + 7 * 0.50 + 0.28
@@ -632,7 +632,7 @@ footer(s, 12)
 # ══ 12 · TEAM ═══════════════════════════════════════════════════════════
 s = slide(prs)
 rect(s, 0, 0, 0.10, H, VIOLET)
-y = header(s, "TEAM + EXECUTION", "Team Voice Flow")
+y = header(s, "TEAM + EXECUTION", "Team Voice Guru")
 lw = (CW - 0.30) / 2
 for i, (name, role, work, extra) in enumerate([
         ("Abhinav Cheepa", "Team Leader",
@@ -667,8 +667,8 @@ for i, (t, b, col) in enumerate([
     card(s, M + i * (cw3 + 0.22), y, cw3, 1.26, t, b, col, tsz=11.5, bsz=9.5)
 
 text(s, M, H - 0.88, CW, 0.30,
-     [P("VoiceFlow AI \u2014 your voice, your accent, answering every customer.", 13, WHITE, True, align=PP_ALIGN.CENTER)])
+     [P("VoiceGuru AI \u2014 your voice, your accent, answering every customer.", 13, WHITE, True, align=PP_ALIGN.CENTER)])
 footer(s, 13)
 
-prs.save("presentation/VoiceFlow-AI-Pitch-Deck.pptx")
-print("saved presentation/VoiceFlow-AI-Pitch-Deck.pptx -", len(prs.slides.__iter__.__self__._sldIdLst), "slides")
+prs.save("presentation/VoiceGuru-AI-Pitch-Deck.pptx")
+print("saved presentation/VoiceGuru-AI-Pitch-Deck.pptx -", len(prs.slides.__iter__.__self__._sldIdLst), "slides")

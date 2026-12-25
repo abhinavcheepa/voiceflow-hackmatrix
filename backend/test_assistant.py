@@ -257,8 +257,8 @@ def test_stored_and_displayed_text_keeps_percentage():
 
 
 def test_primed_whisper_reciting_its_vocab_is_dropped():
-    vocab = "VoiceFlow AI, WhatsApp, Kanishk, lavin"
-    assert brain._echoes_vocab("VoiceFlow AI, WhatsApp, Kanishk", vocab)
+    vocab = "VoiceGuru AI, WhatsApp, Kanishk, lavin"
+    assert brain._echoes_vocab("VoiceGuru AI, WhatsApp, Kanishk", vocab)
     assert not brain._echoes_vocab("Kanishk ko message bhejo", vocab)
 
 

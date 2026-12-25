@@ -139,7 +139,7 @@ export default function IndicVoicePanel({ recorder }) {
         voice_id: `indic:${tenant}:${voice.voice_id}`,
         name: voice.name,
       });
-      setMessage(`Selected "${voice.name}" for VoiceFlow calls & WhatsApp replies.`);
+      setMessage(`Selected "${voice.name}" for VoiceGuru calls & WhatsApp replies.`);
       await Promise.all([reloadWs(), reloadProfile()]);
     } catch (e) {
       setError(e.message || "Could not select voice.");

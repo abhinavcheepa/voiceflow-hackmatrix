@@ -1,6 +1,6 @@
 # Model and Provider License Audit Register
 
-> **Policy**: In accordance with the VoiceFlow AI governance policy, no speech synthesis, recognition, or cloning engine is permitted in production without a recorded human license review. Any engine with `Status: unreviewed` will fail the automated CI/CD production gating check.
+> **Policy**: In accordance with the VoiceGuru AI governance policy, no speech synthesis, recognition, or cloning engine is permitted in production without a recorded human license review. Any engine with `Status: unreviewed` will fail the automated CI/CD production gating check.
 
 ---
 

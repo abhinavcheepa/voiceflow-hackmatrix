@@ -1,12 +1,12 @@
 # IndicVoice Design Document (Zero-Shot Multilingual Indic TTS From Scratch)
 
-> **Phase 0 Deliverable (`feature/indic-tts-scratch`)** — Technical specification for designing, training, evaluating, and serving **IndicVoice**, a commercial-permissive zero-shot voice-cloning TTS built from scratch for Indian languages in VoiceFlow AI.
+> **Phase 0 Deliverable (`feature/indic-tts-scratch`)** — Technical specification for designing, training, evaluating, and serving **IndicVoice**, a commercial-permissive zero-shot voice-cloning TTS built from scratch for Indian languages in VoiceGuru AI.
 
 ---
 
 ## 1. Objectives & Constraints
 
-- **Product Goal:** Given a short consented reference clip (`3–10s`) of any speaker in any supported language and target text in a chosen target language, synthesize natural, intelligible **24 kHz** speech preserving the speaker's timbre — including **cross-lingual** synthesis (e.g., Hindi/English reference → Tamil speech) — for VoiceFlow calls and WhatsApp voice notes.
+- **Product Goal:** Given a short consented reference clip (`3–10s`) of any speaker in any supported language and target text in a chosen target language, synthesize natural, intelligible **24 kHz** speech preserving the speaker's timbre — including **cross-lingual** synthesis (e.g., Hindi/English reference → Tamil speech) — for VoiceGuru calls and WhatsApp voice notes.
 - **From-Scratch Guarantee:** All model architecture code, frontend/training scripts, and TTS weights are trained from scratch. **No OmniVoice weights, no Higgs Audio tokenizer, and no pretrained TTS checkpoints** are used as initialization or teachers.
 - **Licence Safety:** Every production component (dataset, neural audio codec, runtime libraries) must have an explicit commercial-permissive licence recorded in [`indic-tts/DATA_LICENSES.md`](../indic-tts/DATA_LICENSES.md). Any unclear licence is marked **`UNVERIFIED`** and excluded from production training.
 
@@ -96,7 +96,7 @@ Final selection in Phase 3 will verify HuggingFace checkpoint licence files dire
 | **Unverified / ShareAlike dataset leakage** | High | Strict `DATA_LICENSES.md` ledger; block `UNVERIFIED` / `CC-BY-SA-4.0` from production manifest filter by default |
 | **Crowd data noise / clipping / wrong lang tags** | High | Mandatory Phase 1 Silero/WebRTC VAD trim, SNR threshold, clipping check, and open LangID + ASR transcript confidence filtering |
 | **Devanagari & code-switching pronunciation errors** | Medium | Explicit NFC normalization, nukta retention/consistency, per-language number/date/currency text expansion + 30 golden tests/lang |
-| **CPU inference latency (>3s voice-call limit)** | High | Compact 100M model, low frame-rate codec, fewer steps (`16–24`), sentence-level streaming generator, automatic VoiceFlow fallback to base TTS above budget |
+| **CPU inference latency (>3s voice-call limit)** | High | Compact 100M model, low frame-rate codec, fewer steps (`16–24`), sentence-level streaming generator, automatic VoiceGuru fallback to base TTS above budget |
 | **Non-consented cloning / impersonation abuse** | Critical | Mandatory Phase 6 ASR + speaker-verification enrollment against random server phrase, strict owner-only auth + audit log + synthetic metadata + watermark TODO |
 
 ---
@@ -108,14 +108,14 @@ Every language is evaluated on a **strict speaker-disjoint held-out test split**
 1. **Intelligibility (WER / CER):** Synthesize held-out test sentences, run open ASR (e.g., `faster-whisper` or AI4Bharat IndicConformer — separate from training TTS), compare against ground-truth normalized text. Normalize baseline against real human audio WER on the exact same test split (`eval_gates.yaml`).
 2. **Speaker Similarity:** Cosine similarity between ECAPA-TDNN / Resemblyzer speaker embeddings of original reference clip vs. synthesized output (same-speaker floor vs random-speaker calibration).
 3. **Human Listening Evaluation (MOS):** CSV evaluation sheet template covering `>= 10` native listeners × `20` sentences per language rating **Naturalness (1–5)** and **Speaker Similarity (1–5)**.
-4. **Speed & Streaming Latency:** Measure **RTF** (Real-Time Factor) and **TTFA** (time to first sentence audio chunk) on both GPU and CPU, verifying compliance with VoiceFlow's `<= 3000 ms` live-call interactive budget.
+4. **Speed & Streaming Latency:** Measure **RTF** (Real-Time Factor) and **TTFA** (time to first sentence audio chunk) on both GPU and CPU, verifying compliance with VoiceGuru's `<= 3000 ms` live-call interactive budget.
 5. **Release Gating (`configs/eval_gates.yaml`):** A language receives the **`stable`** badge in Voice Studio / ModelHub only when both objective WER margin and speaker similarity meet configured thresholds; otherwise it ships flagged **`experimental`**.
 
 ---
 
 ## 9. Latency Budget & Deployment Plan
 
-- **Live-Call Target:** **`<= 3.0 s` (`3000 ms`) first-audio latency** for the first spoken sentence on phone/WebCall turns (matching VoiceFlow's `liveCallsTooSlow` gate in `src/pages/OmniVoiceClones.jsx`).
+- **Live-Call Target:** **`<= 3.0 s` (`3000 ms`) first-audio latency** for the first spoken sentence on phone/WebCall turns (matching VoiceGuru's `liveCallsTooSlow` gate in `src/pages/OmniVoiceClones.jsx`).
 - **Planned Deployment:** Separate **GPU TTS microservice** (FastAPI service over HTTP/JSON, mirroring the `voice-core` microservice pattern) so the main FastAPI backend remains lightweight on CPU hosts and can fail over to configured base TTS on timeout/error.
 - **Required Phase 5 Measurements (Recorded to `indic-tts/README.md`):**
   1. **GPU Real-Time Factor (RTF)** and **First-Audio Latency (ms)** across step counts **`steps = 8, 16, 24`** (sentence split + first-sentence codec decode).
@@ -143,7 +143,7 @@ Voice Studio / ModelHub (src/)
    │  GET /api/voices/languages  (auth required)
    │  POST /api/voice/indic/challenge, /enroll, /{id}/preview, DELETE /{id}
    ▼
-VoiceFlow Backend (backend/main.py, voice.py, provider_router.py, indicvoice_client.py)
+VoiceGuru Backend (backend/main.py, voice.py, provider_router.py, indicvoice_client.py)
    ├─ Calls & WhatsApp route through voice.synthesize(..., channel="call"|"whatsapp")
    ├─ Consent failure (revoked/missing/tenant mismatch) ──▶ Fail closed (NEVER fall back)
    ├─ Timeout / 503 / unavailable / ungated experimental ──▶ Log reason & fall back to base TTS
@@ -159,7 +159,7 @@ VoiceFlow Backend (backend/main.py, voice.py, provider_router.py, indicvoice_cli
            └─ Verifies consent & loads ref audio via voice-core, emits RIFF-tagged PCM16 WAV + telemetry
 ```
 
-- **Checkpoint-Absent Behaviour:** When no trained checkpoint exists on disk, `/healthz` reports `model_status: "unavailable"` and `/v1/languages` returns `"unavailable"` for all languages; `/v1/synthesize` returns `503` and VoiceFlow cleanly falls back to the configured base provider. Languages are marked `"stable"` only when an evaluation-produced `language_status.json` verifies objective gates in `configs/eval_gates.yaml`.
+- **Checkpoint-Absent Behaviour:** When no trained checkpoint exists on disk, `/healthz` reports `model_status: "unavailable"` and `/v1/languages` returns `"unavailable"` for all languages; `/v1/synthesize` returns `503` and VoiceGuru cleanly falls back to the configured base provider. Languages are marked `"stable"` only when an evaluation-produced `language_status.json` verifies objective gates in `configs/eval_gates.yaml`.
 
 
 

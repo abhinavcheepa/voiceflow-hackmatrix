@@ -28,7 +28,7 @@ if not TOKEN:
 STORE = Path(os.environ.get("OMNIVOICE_KAGGLE_STORE", "/tmp/omnivoice_prompts"))
 STORE.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="VoiceFlow Kaggle OmniVoice GPU Worker (DEV ONLY)")
+app = FastAPI(title="VoiceGuru Kaggle OmniVoice GPU Worker (DEV ONLY)")
 _lock = threading.Lock()
 _device = "cuda:0" if torch.cuda.is_available() else "cpu"
 _dtype = torch.float16 if _device.startswith("cuda") else torch.float32

@@ -186,7 +186,7 @@ Call the SIM from another phone. On the Asterisk console:
 sudo asterisk -rvvv
 ```
 
-*[Ubuntu]* — expect `VoiceFlow: GSM call from +91…` and the call answering.
+*[Ubuntu]* — expect `VoiceGuru: GSM call from +91…` and the call answering.
 
 **If you get this far, the hard part is done.** Everything after it is software
 we already have working.

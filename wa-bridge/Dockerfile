@@ -1,4 +1,4 @@
-# VoiceFlow WhatsApp Web Bridge Dockerfile
+# VoiceGuru WhatsApp Web Bridge Dockerfile
 FROM node:20-bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \

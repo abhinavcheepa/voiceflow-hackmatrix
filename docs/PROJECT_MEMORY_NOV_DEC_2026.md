@@ -1,4 +1,4 @@
-# VoiceFlow AI — Project Change Memory (November 2026 & December 2026)
+# VoiceGuru AI — Project Change Memory (November 2026 & December 2026)
 
 > **Generated:** 2026-12-10  
 > **Repository:** `voiceflow-hackmatrix`  
@@ -69,7 +69,7 @@ Merged to `main` via `a15f984` (2026-12-02 18:32:39).
 
 ### `3f99160` (2026-12-02) — *S7: standardize .env.example files, quote BUSINESS_NAME, and document policy/cloning flags*
 - **Files Changed:** `.env.example` (`M`), `backend/.env.example` (`M`)
-- **What & How:** Quoted `"VoiceFlow Demo"` in both `.env.example` files and added documented defaults for `ALLOW_EXTERNAL_*`, `SARVAM_*`, `CLONE_TIMEOUT_SECONDS`, `ENABLE_OMNIVOICE_PREVIEW`, and `OMNIVOICE_KAGGLE_URL`.
+- **What & How:** Quoted `"VoiceGuru Demo"` in both `.env.example` files and added documented defaults for `ALLOW_EXTERNAL_*`, `SARVAM_*`, `CLONE_TIMEOUT_SECONDS`, `ENABLE_OMNIVOICE_PREVIEW`, and `OMNIVOICE_KAGGLE_URL`.
 
 ### `28614e8` (2026-12-02) — *S8: remove verified dead code and unused imports across backend*
 - **Files Changed:** `backend/adaptive.py`, `backend/assistant_auth.py`, `backend/cloning.py`, `backend/db.py`, `backend/webcall_gate.py`
