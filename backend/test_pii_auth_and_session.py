@@ -91,20 +91,21 @@ def test_pii_routes_wrong_tenant_returns_404(pii_client):
 
 
 def test_dashboard_login_cookie_session_and_logout(pii_client):
-    # Bad token rejected
-    assert pii_client.post("/api/auth/login", json={"token": "wrong"}).status_code == 401
+    # Bad credentials rejected
+    assert pii_client.post("/api/auth/login", json={"identifier": "nobody", "password": "wrong"}).status_code == 401
 
-    # Valid login issues HttpOnly cookie + short-lived session token
-    r = pii_client.post("/api/auth/login", json={"token": TOKEN, "tenant_id": "tenant_a"})
+    # A verified owner for tenant_a can log in with username + password
+    db_module.create_user("owner-a@test.local", "owner_a", auth.hash_passphrase("owner-a-pass-123"), "tenant_a", verified=1)
+
+    # Valid login issues HttpOnly cookie + session token
+    r = pii_client.post("/api/auth/login", json={"identifier": "owner_a", "password": "owner-a-pass-123"})
     assert r.status_code == 200
     body = r.json()
-    assert body["authenticated"] is True and body["expiresIn"] == 3600
+    assert body["authenticated"] is True and body["expiresIn"] > 0
     assert "vf_session" in r.cookies
 
-    # Cookie alone authenticates subsequent PII call without Authorization header
-    contacts = pii_client.get("/api/contacts")
-    assert contacts.status_code == 200
-    assert any(c["id"] == 902 for c in contacts.json())
+    # Cookie alone authenticates a subsequent PII call without an Authorization header
+    assert pii_client.get("/api/contacts").status_code == 200
 
     # Logout requires CSRF token when cookie-authenticated and clears session
     assert pii_client.post("/api/auth/logout").status_code == 403

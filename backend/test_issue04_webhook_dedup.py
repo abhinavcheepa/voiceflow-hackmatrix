@@ -230,7 +230,7 @@ def test_wa_bridge_incoming_token_lifecycle(monkeypatch):
 
     # 2. Dev flag ALLOW_UNSIGNED_WEBHOOKS=true: allowed (200)
     monkeypatch.setenv("ALLOW_UNSIGNED_WEBHOOKS", "true")
-    res_flag = client.post("/api/whatsapp/web/incoming", json=payload)
+    res_flag = client.post("/api/whatsapp/web/incoming", json=payload, headers={"X-Tenant-Id": "default"})
     assert res_flag.status_code == 200
     assert res_flag.json() == {"ok": True}
 
@@ -249,7 +249,7 @@ def test_wa_bridge_incoming_token_lifecycle(monkeypatch):
     assert res_wrong.status_code == 401
 
     # 4. Secret set + valid token: accepted (200)
-    res_good = client.post("/api/whatsapp/web/incoming", json=payload, headers={"X-Bridge-Token": secret})
+    res_good = client.post("/api/whatsapp/web/incoming", json=payload, headers={"X-Bridge-Token": secret, "X-Tenant-Id": "default"})
     assert res_good.status_code == 200
     assert res_good.json() == {"ok": True}
 

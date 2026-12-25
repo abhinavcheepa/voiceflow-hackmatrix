@@ -296,18 +296,18 @@ function Print-Status($title, $status, $url) {
 }
 
 Print-Status 'Terminal 1: Backend API' $backendReady 'http://localhost:8000 (Docs: /docs)'
-Print-Status 'Terminal 2: Frontend UI' $frontendReady 'http://localhost:5174/app'
+Print-Status 'Terminal 2: Dashboard UI' $backendReady 'http://localhost:8000/app'
 Print-Status 'Terminal 3: WhatsApp Bridge' $bridgeReady 'http://localhost:8100'
 Print-Status 'Terminal 4: Voice and Brain Engine' $backendReady 'Active and Streaming Telemetry'
 
 Write-Host ''
 Write-Host '--------------------------------------------------------------------------------' -ForegroundColor DarkGray
-Write-Host '  * Open in Browser : http://localhost:5174/app' -ForegroundColor Cyan
-Write-Host '  * Model Hub UI    : http://localhost:5174/app/models' -ForegroundColor Cyan
+Write-Host '  * Open in Browser : http://localhost:8000/app' -ForegroundColor Cyan
+Write-Host '  * Model Hub UI    : http://localhost:8000/app/models' -ForegroundColor Cyan
 Write-Host '  * Stop Everything : .\start.ps1 -Stop' -ForegroundColor Yellow
 Write-Host '================================================================================' -ForegroundColor Cyan
 Write-Host ''
 
 try {
-    Start-Process 'http://localhost:5174/app'
+    Start-Process 'http://localhost:8000/app'
 } catch {}

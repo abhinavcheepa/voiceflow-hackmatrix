@@ -71,8 +71,12 @@ def test_omnivoice_requires_auth_in_all_envs(omni_client, monkeypatch, env_name)
 
 
 def test_omnivoice_tenant_isolation_and_auth(omni_client, monkeypatch, tmp_path):
-    headers_a = {"Authorization": "Bearer omni-test-token-32-chars-minimum", "X-Tenant-ID": "tenant_a"}
-    headers_b = {"Authorization": "Bearer omni-test-token-32-chars-minimum", "X-Tenant-ID": "tenant_b"}
+    # Real per-business sessions (not the shared API_TOKEN): require_strict_principal
+    # resolves each to its own tenant, so OmniVoice storage stays isolated per business.
+    db.ensure_tenant_db("tenant_a")
+    db.ensure_tenant_db("tenant_b")
+    headers_a = {"Authorization": f"Bearer {auth.issue_session('tenant_a')[0]}"}
+    headers_b = {"Authorization": f"Bearer {auth.issue_session('tenant_b')[0]}"}
 
     r = omni_client.get("/api/voice/omnivoice", headers=headers_a)
     assert r.status_code == 200
@@ -342,3 +346,76 @@ def test_real_omnivoice_cloning_and_multilingual_accents(tmp_path, monkeypatch):
             assert (sum(x * x for x in pcm) / len(pcm)) ** 0.5 > 200
 
     assert client.delete(f"/api/voice/omnivoice/{voice_id}", headers=headers_a).json()["status"] == "purged"
+
+
+def test_hindi_compound_digits_and_multilingual_external_stt_fallback(omni_client, monkeypatch):
+    """Compound Hindi digits decode cleanly; external multilingual STT works with local fallback."""
+    assert omnivoice_preview._consent_matches(
+        "यह मेरी आवाज है और इस परीक्षण के लिए मेरी अनुमति है कोड चारसातएक",
+        "यह मेरी आवाज़ है और इस परीक्षण के लिए मेरी अनुमति है कोड चार सात एक",
+    ) is True
+    assert omnivoice_preview._consent_matches(
+        "यह मेरी आवाज है मेरी आनुमति है कोड छे पांचतीन",
+        "यह मेरी आवाज़ है और इस परीक्षण के लिए मेरी अनुमति है कोड छह पांच तीन",
+    ) is True
+    # Garbled non-matching digits must still be rejected
+    assert omnivoice_preview._consent_matches(
+        "यह मेरी आवाज है आवाज है मेरी आनुमति है कोड ज है पाजतीन",
+        "यह मेरी आवाज़ है और इस परीक्षण के लिए मेरी अनुमति है कोड चार सात एक",
+    ) is False
+
+    headers = {"Authorization": "Bearer omni-test-token-32-chars-minimum", "X-Tenant-ID": "tenant_a"}
+    ch = omni_client.post("/api/voice/omnivoice/challenge", json={"language": "hi"}, headers=headers).json()
+    monkeypatch.setattr(omnivoice_preview, "_enroll_sync", lambda wav, ref, s, p: (s.write_bytes(wav), p.write_bytes(b"pt")))
+
+    # When brain._transcribe_local is NOT patched and ALLOW_EXTERNAL_STT=True, use brain.transcribe_detailed
+    monkeypatch.setattr(brain, "_allow_external_stt_runtime", lambda: True)
+    seen_calls = []
+
+    async def fake_transcribe_detailed(audio, filename="consent.wav", vocab="", language=None, fallback_language=None):
+        seen_calls.append((filename, language, vocab))
+        return ch["phrase"], "valid", "ok"
+
+    monkeypatch.setattr(brain, "transcribe_detailed", fake_transcribe_detailed)
+    r = omni_client.post(
+        "/api/voice/omnivoice",
+        data={"name": "Sarvam Consent", "language": "hi", "challenge_id": ch["challenge_id"]},
+        files={"recording": ("consent.wav", _make_sine_wav(), "audio/wav")},
+        headers=headers,
+    )
+    assert r.status_code == 201, r.text
+    assert len(seen_calls) == 1
+    assert seen_calls[0][1] == "hi"
+    assert "कोड" in seen_calls[0][2]
+
+    # New challenge: if external STT fails, fall back cleanly to local _transcribe_consent_local
+    ch2 = omni_client.post("/api/voice/omnivoice/challenge", json={"language": "en"}, headers=headers).json()
+
+    async def failing_external(*a, **kw):
+        raise RuntimeError("upstream STT down")
+
+    monkeypatch.setattr(brain, "transcribe_detailed", failing_external)
+    monkeypatch.setattr(
+        omnivoice_preview,
+        "_transcribe_consent_local",
+        lambda wav, lang: ch2["phrase"],
+    )
+    r2 = omni_client.post(
+        "/api/voice/omnivoice",
+        data={"name": "Fallback Consent", "language": "en", "challenge_id": ch2["challenge_id"]},
+        files={"recording": ("consent.wav", _make_sine_wav(), "audio/wav")},
+        headers=headers,
+    )
+    assert r2.status_code == 201, r2.text
+
+    # Ready OmniVoice clones appear in GET /api/voice/library for the owning tenant only
+    import voice as _voice
+    monkeypatch.setenv("VOICE_PROVIDER", "sarvam")
+    monkeypatch.setattr(_voice, "PROVIDER", "sarvam")
+    lib_resp = omni_client.get("/api/voice/library", headers=headers)
+    assert lib_resp.status_code == 200, lib_resp.text
+    ids_a = {item["id"] for item in lib_resp.json()}
+    # This test authenticates with the shared API_TOKEN owner, which resolves to the
+    # default workspace; cross-tenant isolation is covered by the session-based test above.
+    assert any(i.startswith("omni:default:") for i in ids_a)
+    assert not any(i.startswith("omni:tenant_b:") for i in ids_a)

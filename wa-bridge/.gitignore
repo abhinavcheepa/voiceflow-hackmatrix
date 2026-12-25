@@ -1,0 +1,13 @@
+# Dependencies
+node_modules/
+
+# WhatsApp Web session + auth (SENSITIVE — never commit)
+.session/
+.wwebjs_cache/
+
+# Logs (contain phone numbers / message traces)
+*.log
+
+# Secrets (bridge reads ../backend/.env; none should live here, but just in case)
+.env
+.env.*

@@ -14,7 +14,7 @@ services:
       - WA_BRIDGE_TOKEN=${WA_BRIDGE_TOKEN:?WA_BRIDGE_TOKEN must be set in .env}
       - DB_PATH=/data/voiceflow.db
       - RECORDINGS_DIR=/data/recordings
-      - WA_BRIDGE_URL=http://wa-bridge:8100
+      - WA_BRIDGE_URL=http://127.0.0.1:8100
       - TRUSTED_PROXIES=${TRUSTED_PROXIES:-172.16.0.0/12,127.0.0.1/32}
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5174,http://localhost:5173,https://${DOMAIN:-localhost}}
     volumes:
@@ -37,14 +37,14 @@ services:
       context: ./wa-bridge
       dockerfile: Dockerfile
     restart: unless-stopped
-    ports:
-      - "127.0.0.1:8100:8100"
+    # The bridge listens on 127.0.0.1 only, so it shares the backend's network.
+    network_mode: service:backend
     env_file:
       - .env
     environment:
       - NODE_ENV=production
       - BRIDGE_PORT=8100
-      - BACKEND_URL=http://backend:8000
+      - BACKEND_URL=http://127.0.0.1:8000
       - WA_BRIDGE_TOKEN=${WA_BRIDGE_TOKEN:?WA_BRIDGE_TOKEN must be set in .env}
       - BACKEND_API_TOKEN=${API_TOKEN:?API_TOKEN must be set in .env}
     volumes:
@@ -52,13 +52,15 @@ services:
       - wa_session:/app/.session
       - wa_session_auth:/app/.wwebjs_auth
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8100/status"]
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8100/health"]
       interval: 20s
       timeout: 5s
       retries: 3
       start_period: 15s
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
+        restart: true
 
   caddy:
     image: caddy:2-alpine

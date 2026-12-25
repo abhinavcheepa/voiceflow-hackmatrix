@@ -437,10 +437,12 @@ def check_webcall() -> Dict[str, Any]:
     from starlette.testclient import TestClient
     import main
     import brain
+    import webcall
 
     brain._pool = None
 
     client = TestClient(main.app)
+    unsaved = webcall.diagnostic.set(True)
     try:
         r = client.get("/api/web-call/ticket", headers={"Origin": "http://localhost:5174"})
         if r.status_code != 200:
@@ -459,36 +461,55 @@ def check_webcall() -> Dict[str, Any]:
         ) as ws:
             connected = ws.receive_json()
             greeting_msg = ws.receive_json()
-            raw_greeting = ws.receive()
-            greeting_audio = raw_greeting.get("bytes", b"")
 
-            # Execute a short typed say turn to verify full turn pipeline
+            import json
+
+            def _drain_turn(max_frames: int = 20):
+                """Read frames tolerant of streamed multi-chunk audio and ordering.
+                The greeting and the reply each stream audio in one or more byte
+                frames, so never assume a fixed count or that text precedes bytes."""
+                caller_text = agent_text = ""
+                audio_bytes = 0
+                for _ in range(max_frames):
+                    fr = ws.receive()
+                    if fr.get("type") == "websocket.disconnect" or "code" in fr:
+                        break
+                    if fr.get("bytes"):
+                        audio_bytes += len(fr["bytes"])
+                        continue
+                    txt = fr.get("text")
+                    if not txt:
+                        continue
+                    try:
+                        msg = json.loads(txt)
+                    except Exception:
+                        continue
+                    kind = msg.get("type")
+                    if kind == "caller":
+                        caller_text = msg.get("text", "")
+                    elif kind == "agent":
+                        agent_text = msg.get("text", "")
+                    elif kind == "ended":
+                        break
+                    if caller_text and agent_text:
+                        break
+                return caller_text, agent_text, audio_bytes
+
+            # Execute a short typed say turn to verify the full turn pipeline.
+            # Any leftover greeting-audio frames are consumed by the drain below.
             ws.send_json({"type": "say", "text": "Namaste"})
+            heard, replied, turn_bytes = _drain_turn()
 
-            resp_caller = ws.receive_json()  # {"type": "caller", "text": "Namaste"}
-            next_frame = ws.receive()
-            if "bytes" in next_frame and next_frame["bytes"]:
-                agent_audio = next_frame["bytes"]
-                resp_agent = ws.receive_json()
-            elif "text" in next_frame and next_frame["text"]:
-                import json
-                resp_agent = json.loads(next_frame["text"])
-                raw_turn = ws.receive()
-                agent_audio = raw_turn.get("bytes", b"")
-            else:
-                agent_audio = b""
-                resp_agent = {}
-            tts_info = f"TTS {len(agent_audio)} bytes" if agent_audio else f"TTS fallback: {raw_turn.get('text', '')}"
-
+            status = "OK" if (heard and replied) else "WARN"
             return {
                 "name": "Web-Call WebSocket",
-                "status": "OK",
+                "status": status,
                 "message": (
                     f"Ticket issued | WS connected ({connected.get('callId')}) Origin http://localhost:5174 | "
-                    f"Greeting: '{greeting_msg.get('text', '')[:25]}...' ({len(greeting_audio)} bytes) | "
-                    f"Turn: heard='{resp_caller.get('text', '')}' -> replied='{resp_agent.get('text', '')[:25]}...' -> {tts_info}"
+                    f"Greeting: '{greeting_msg.get('text', '')[:25]}...' | "
+                    f"Turn: heard='{heard}' -> replied='{replied[:25]}...' -> TTS {turn_bytes} bytes"
                 ),
-                "fix": "None required.",
+                "fix": "None required." if status == "OK" else "Turn produced no agent reply; check LLM/TTS.",
             }
     except Exception as e:
         close_code = getattr(e, "code", None)
@@ -499,6 +520,8 @@ def check_webcall() -> Dict[str, Any]:
             "message": f"WebSocket turn failed{code_str}: {e}",
             "fix": "Check ALLOWED_ORIGINS, ticket validation, and audio format requirements in webcall.py.",
         }
+    finally:
+        webcall.diagnostic.reset(unsaved)
 
 
 def check_security() -> Dict[str, Any]:

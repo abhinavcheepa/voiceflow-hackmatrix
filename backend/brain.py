@@ -159,8 +159,6 @@ WHISPER_MODEL = os.getenv("WHISPER_MODEL") or os.getenv("LOCAL_STT_MODEL") or "b
 WHISPER_COMPUTE = os.getenv("WHISPER_COMPUTE") or "int8"
 LOCAL_STT_MODEL = WHISPER_MODEL
 
-BUSINESS_NAME = os.getenv("BUSINESS_NAME", "")
-OWNER_NAME = os.getenv("OWNER_NAME", "")
 
 STYLE_KEY = "writing_style"
 
@@ -289,23 +287,22 @@ def facts_block(facts: str | None) -> str:
 
 
 def system_prompt(customer: str | None = None, agent: dict | None = None,
-                  goal: str | None = None) -> str:
+                  goal: str | None = None, tone_context: str = "") -> str:
     """The brief for WhatsApp replies.
 
     Carries the selected agent's own instructions — its timings, prices and
     rules — because without them the model has no facts and cheerfully invents
     slots and rates. `agent`/`goal` come from a thread the owner handed to a
-    specific agent; otherwise the default agent answers.
+    specific agent; otherwise the default agent answers. `tone_context`, when
+    supplied, adds per-contact phrasing/formality reference without altering
+    factual or identity guardrails.
     """
     style = db.get_setting(STYLE_KEY) or DEFAULT_STYLE
     agent = agent or db.get_agent() or {}
     agent_name = (agent.get("name") or "Front desk").strip()
-    owner_name = (db.get_setting("owner_name") or os.getenv("OWNER_NAME") or "").strip()
-    owner_name_hindi = (db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or "").strip()
+    raw_business, owner_name, owner_name_hindi = db.business_identity()
     if agent and "business_name" in agent:
         raw_business = (agent.get("business_name") or "").strip()
-    else:
-        raw_business = (db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or "").strip()
 
     a_name, business, owner_name, o_name_hi, is_biz_set, is_owner_set = identity_guard.resolve_persona_names(
         agent_name, raw_business, owner_name, owner_name_hindi
@@ -359,7 +356,12 @@ def system_prompt(customer: str | None = None, agent: dict | None = None,
             "- You represent the business professionally. Focus conversations on customer service.\n"
             f"{anti_fabrication}"
         )
-        emoji_rule = "- No emoji unless the customer used one first."
+        if tone_context and ("emoji_habit=rare" in tone_context or "emoji_habit=frequent" in tone_context):
+            emoji_rule = "- Match the contact-specific emoji_habit naturally without overusing emojis."
+        else:
+            emoji_rule = "- No emoji unless the customer used one first."
+
+    tone_block = f"\n\n{tone_context.strip()}" if (tone_context and tone_context.strip()) else ""
 
     return f"""You are replying to WhatsApp messages {identity_intro}
 
@@ -372,7 +374,7 @@ def system_prompt(customer: str | None = None, agent: dict | None = None,
 Language: reply in the SAME language and script the customer used. If they wrote
 Hinglish in Latin script, reply in Hinglish in Latin script. Never switch.
 
-Writing style to imitate: {style}
+Writing style to imitate: {style}{tone_block}
 
 {who}
 
@@ -538,8 +540,8 @@ async def check_llm_health() -> dict:
 def get_degraded_llm_reply(phone: str, message: str) -> str:
     """Safe fallback reply when LLM is unavailable or offline."""
     import datetime
-    owner_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or "Abhinav"
-    biz_name = db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or "VoiceFlow"
+    biz_name, owner_name, _ = db.business_identity()
+    owner = ", ".join(n for n in (owner_name, biz_name) if n)
     log.warning("LLM unavailable. Triggering safe degraded response and notifying owner for %s", db.mask_phone(phone))
     try:
         import events
@@ -554,7 +556,7 @@ def get_degraded_llm_reply(phone: str, message: str) -> str:
         log.warning("Failed to broadcast owner handoff notification: %s", notify_err)
     return (
         f"Namaste! Hamara automated assistant abhi maintenance mein hai. "
-        f"Aapka sandesh store owner ({owner_name}, {biz_name}) ko forward kar diya gaya hai, wo jald hi aapse sampark karenge."
+        f"Aapka sandesh store owner{f' ({owner})' if owner else ''} ko forward kar diya gaya hai, wo jald hi aapse sampark karenge."
     )
 
 
@@ -1366,9 +1368,7 @@ import identity_guard
 
 def identity_rule() -> str:
     """Explicit guard forcing business persona over pre-trained base model identity."""
-    b_name = db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or ""
-    o_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or ""
-    o_name_hi = db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or ""
+    b_name, o_name, o_name_hi = db.business_identity()
     return identity_guard.build_identity_block("Front desk", b_name, o_name, o_name_hi, gender=agent_gender())
 
 
@@ -1540,9 +1540,7 @@ def sanitize_output(text: str, is_owner: bool = False) -> str:
     res = " ".join(cleaned_sentences).strip()
 
     # 6. Sanitize model identity leaks using unified Identity Guard
-    b_name = db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or ""
-    o_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or ""
-    o_name_hi = db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or ""
+    b_name, o_name, o_name_hi = db.business_identity()
     res = identity_guard.sanitize_model_output(
         res, business_name=b_name, owner_name=o_name, owner_name_hindi=o_name_hi
     )
@@ -1560,7 +1558,7 @@ _clean_reply = sanitize_output
 def _tool_schemas() -> list[dict]:
     import tools
 
-    return tools.SCHEMAS
+    return tools.schemas(None)
 
 
 def _chat_body(provider: dict, messages: list[dict], with_tools: bool | list[dict], is_owner: bool = False) -> dict:
@@ -1656,6 +1654,22 @@ async def _chat_once(messages: list[dict], with_tools: bool | list[dict], is_own
     raise RuntimeError(f"All chat providers failed — {last}")
 
 
+async def _run_tool_calls(calls: list[dict], messages: list[dict], tools_ctx: dict) -> None:
+    """Run each requested tool and append its result for the model to speak from."""
+    import tools as tools_mod
+
+    for tc in calls:
+        fn = tc.get("function", {})
+        try:
+            args = json.loads(fn.get("arguments") or "{}")
+        except (ValueError, TypeError):
+            args = {}
+        result = tools_mod.run(fn.get("name", ""), args, tools_ctx)
+        if inspect.isawaitable(result):
+            result = await result
+        messages.append({"role": "tool", "tool_call_id": tc.get("id"), "content": result})
+
+
 # Agentic retrieval: the pre-fetched REFERENCE is a fast first guess, not the
 # whole knowledge. The model decides when it is not enough and searches itself.
 LOOKUP_RULE = (
@@ -1685,9 +1699,7 @@ async def reply(phone: str, message: str, history: list[dict] | None = None,
     import tools as tools_mod
 
     # 0ms rule-based pre-router for identity questions
-    b_name = db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or ""
-    o_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or ""
-    o_name_hi = db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or ""
+    b_name, o_name, o_name_hi = db.business_identity()
     gender = agent_gender()
     preroute = identity_guard.check_identity_preroute(
         message, business_name=b_name, owner_name=o_name, owner_name_hindi=o_name_hi, gender=gender, language=customer or "hi"
@@ -1762,16 +1774,7 @@ async def reply(phone: str, message: str, history: list[dict] | None = None,
 
             # Run each requested tool and hand the results back for a spoken reply.
             messages.append(msg)  # the assistant message must precede its tool results
-            for tc in calls:
-                fn = tc.get("function", {})
-                try:
-                    args = json.loads(fn.get("arguments") or "{}")
-                except (ValueError, TypeError):
-                    args = {}
-                result = tools_mod.run(fn.get("name", ""), args, tools_ctx if tools_ctx is not None else {})
-                if inspect.isawaitable(result):
-                    result = await result
-                messages.append({"role": "tool", "tool_call_id": tc.get("id"), "content": result})
+            await _run_tool_calls(calls, messages, tools_ctx)
             # Leave the last round for a natural-language answer.
             if _round >= rounds - 2:
                 use_tools = False
@@ -1785,9 +1788,12 @@ async def reply(phone: str, message: str, history: list[dict] | None = None,
 _DEFAULT_REPLY_FN = reply
 
 
-async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False):
+async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False,
+                                 with_tools: bool | list[dict] = False,
+                                 tool_calls: list[dict] | None = None):
     """Stream sentence chunks from the primary or fallback LLM provider.
-    Yields clean sentence chunks suitable for sentence-chunked TTS.
+    Yields clean sentence chunks suitable for sentence-chunked TTS. Tools the
+    model asks for are appended to `tool_calls` once the stream is complete.
     """
     providers = chat_providers()
     last = "no chat provider configured"
@@ -1798,7 +1804,7 @@ async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False):
             continue
         url = f"{p['base']}/chat/completions"
         headers = {"Authorization": f"Bearer {p['key']}", "Content-Type": "application/json"}
-        body = _chat_body(p, messages, with_tools=False, is_owner=is_owner)
+        body = _chat_body(p, messages, with_tools=with_tools, is_owner=is_owner)
         body["stream"] = True
 
         try:
@@ -1810,6 +1816,7 @@ async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False):
 
                 buffer = ""
                 chunk_count = 0
+                calls: dict[int, dict] = {}  # a call's arguments arrive in fragments
                 abbrev_re = re.compile(r"\b(?:rs|dr|prof|mr|mrs|ms|vs|approx|min|sec|st|e\.g|i\.e)$|\d$", re.I)
 
                 async for line in response.aiter_lines():
@@ -1820,7 +1827,18 @@ async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False):
                         break
                     try:
                         parsed = json.loads(data_str)
-                        delta = parsed["choices"][0].get("delta", {}).get("content", "")
+                        choice = parsed["choices"][0].get("delta") or {}
+                        for tc in choice.get("tool_calls") or []:
+                            idx = tc.get("index")
+                            if idx is None:  # some providers send whole calls, unnumbered
+                                idx = len(calls) if tc.get("id") else max(len(calls) - 1, 0)
+                            call = calls.setdefault(idx, {"id": None, "type": "function",
+                                                        "function": {"name": "", "arguments": ""}})
+                            call["id"] = tc.get("id") or call["id"]
+                            fn = tc.get("function") or {}
+                            call["function"]["name"] += fn.get("name") or ""
+                            call["function"]["arguments"] += fn.get("arguments") or ""
+                        delta = choice.get("content", "")
                         if not delta:
                             continue
                         buffer += delta
@@ -1846,13 +1864,17 @@ async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False):
                     # Never yield an emoji-only or non-speech chunk
                     if rem_clean and re.search(r"[\w\u0900-\u097F]", rem_clean):
                         yield rem_clean
+                if tool_calls is not None:
+                    tool_calls.extend(calls[idx] for idx in sorted(calls))
                 return
         except Exception as e:
             last = f"{p['model']}: {type(e).__name__}: {e}"
             log.warning("Stream provider %s failed: %s", p["model"], last)
 
     # Fallback to non-streaming reply if streaming failed
-    text = await _chat_once(messages, with_tools=False, is_owner=is_owner)
+    text = await _chat_once(messages, with_tools=with_tools, is_owner=is_owner)
+    if tool_calls is not None:
+        tool_calls.extend(text.get("tool_calls") or [])
     content = sanitize_output(fix_gender((text.get("content") or "").strip(), gender), is_owner=is_owner)
     if content:
         yield content
@@ -1872,9 +1894,7 @@ async def reply_stream(phone: str, message: str, history: list[dict] | None = No
         return
 
     # 0ms rule-based pre-router for identity questions
-    b_name = db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or ""
-    o_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or ""
-    o_name_hi = db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or ""
+    b_name, o_name, o_name_hi = db.business_identity()
     gender = agent_gender()
     preroute = identity_guard.check_identity_preroute(
         message, business_name=b_name, owner_name=o_name, owner_name_hindi=o_name_hi, gender=gender, language=customer or "hi"
@@ -1890,6 +1910,8 @@ async def reply_stream(phone: str, message: str, history: list[dict] | None = No
         system = f"{system_prompt(customer)}\n\n{gender_rule(gender)}\n\n{identity_rule()}"
     if kb_context:
         system = f"{system}\n\n{kb_context}"
+    if tools_ctx is not None:
+        system = f"{system}\n\n{LOOKUP_RULE}"
 
     try:
         import adaptive
@@ -1906,8 +1928,38 @@ async def reply_stream(phone: str, message: str, history: list[dict] | None = No
     ]
 
     is_owner = bool((tools_ctx or {}).get("owner"))
-    async for sentence in _stream_chat_sentences(messages, is_owner=is_owner):
-        yield sentence
+    import tools as tools_mod
+    use_tools = tools_mod.schemas(tools_ctx) if tools_ctx is not None else False
+    rounds = 4 if use_tools else 1
+    last_sigs = None
+    said_anything = False
+    for round_no in range(rounds):
+        calls: list[dict] = []
+        spoken = []
+        async for sentence in _stream_chat_sentences(messages, is_owner=is_owner,
+                                                     with_tools=use_tools, tool_calls=calls):
+            spoken.append(sentence)
+            said_anything = True
+            yield sentence
+        if not calls or tools_ctx is None or not use_tools:
+            if round_no and not said_anything:
+                # The call loop speaks its fallback line rather than leaving silence.
+                raise RuntimeError("model gave no spoken answer after its tools ran")
+            return
+        messages.append({"role": "assistant", "content": " ".join(spoken) or None, "tool_calls": calls})
+        sigs = [(c["function"]["name"], c["function"]["arguments"]) for c in calls]
+        if sigs == last_sigs:
+            # Asked for the same thing twice: don't run (or book) it again.
+            for c in calls:
+                messages.append({"role": "tool", "tool_call_id": c.get("id"),
+                                 "content": "Already done. Answer the caller now."})
+            use_tools = False
+        else:
+            await _run_tool_calls(calls, messages, tools_ctx)
+        last_sigs = sigs
+        # Leave the last round for a spoken answer.
+        if round_no >= rounds - 2:
+            use_tools = False
 
 
 # Script detection by Unicode block — good enough to label a conversation on the

@@ -36,4 +36,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t voiceflow-hackmatrix-backend:latest ./backend
-      - run: docker run --rm --network=none voiceflow-hackmatrix-backend:latest python -m pytest --cov=auth --cov=db --cov=main --cov-report=term-missing -v
+      # The names of failed tests also go on the run page, readable without opening the log.
+      - run: |
+          set -o pipefail
+          docker run --rm --network=none -e CI voiceflow-hackmatrix-backend:latest python -m pytest --cov=auth --cov=db --cov=main --cov-report=term-missing -v | tee test.log ||
+            { grep -E "^(FAILED|ERROR) test_" test.log | sed "s/^/::error::/"; exit 1; }

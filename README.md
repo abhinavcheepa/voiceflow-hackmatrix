@@ -118,7 +118,7 @@ flowchart LR
     H["🎙️ Caller / Owner Speech<br/>(STT Transcript)"] --> CTX{"Check Session Context<br/>tools_ctx (webcall.py)"}
 
     CTX -->|"tools_ctx is None<br/>(Untrusted)"| INJ["🚫 Structural Injection Guard<br/>Reject ALL tool_calls"]
-    CTX -->|"Customer Call<br/>owner = False"| CUST["👤 Customer Schemas<br/>• search_knowledge (KB + RAG)<br/>• book_appointment<br/>• escalate_to_human<br/>• check_stock / bills<br/>• transfer_to_agent (if squad)"]
+    CTX -->|"Customer Call<br/>owner = False"| CUST["👤 Customer Schemas<br/>• search_knowledge (KB + RAG)<br/>• book_appointment<br/>• escalate_to_human<br/>• check_stock<br/>• transfer_to_agent (if squad)"]
     CTX -->|"My Assistant<br/>owner = True (PIN verified)"| OWN["👑 Owner Copilot Schemas<br/>(owner_schemas_for_turn pruning)<br/>• send_whatsapp · send_bill<br/>• start_whatsapp_chat<br/>• auto_reply_settings<br/>• find_contact · recent_activity<br/>• create_bill / update_bill / add_stock_entry"]
 
     CUST & OWN --> LLM["🤖 brain._chat_once()<br/>LLM chooses tool + JSON args"]
@@ -208,6 +208,7 @@ flowchart LR
 | **OmniVoice Zero-Shot Voice Cloning** | ✅ Live (Dev) | Consent-verified cloning from a 3–12s recording (**Kaggle T4 GPU** or **local CPU**). Used directly in **WhatsApp voice replies** (bypasses `voice-core`, MP3-encoded) and **gated on live calls** (`omni_live_calls`, disabled above 3s/sentence median latency). |
 | **OpenVoice v2 Local Cloning** | ✅ Live | Local tone-color conversion (`backend/clones/`, `clone:<id>`) layered onto Edge base audio for WebCall and WhatsApp voice replies (`ALLOW_EXTERNAL_TTS` required). |
 | **WhatsApp Web Bridge (`wa-bridge`)** | ✅ Live | QR-paired `whatsapp-web.js` Puppeteer bridge (no Meta KYC required) with text + voice-note replies, allowlist protection, `STOP` opt-out suppression, and owner notifications. |
+| **WhatsApp Inbox (Dashboard)** | ✅ Live | WhatsApp-style inbox on the dashboard **WhatsApp** page: searchable chat list, open a chat to read its messages, "Adapt to my tone" per-contact style, and a per-contact **auto-reply** toggle (adds/removes the number from the allowlist). One-tap **Logout / unlink** (`POST /api/whatsapp/logout`), **delete a message** (`DELETE /api/conversations/{id}/messages/{id}`) and **delete a whole chat** (`DELETE /api/conversations/{id}`). On phones it uses a **list-first layout** — the chat list is the first screen, tap a contact to open the thread, and a back button returns to the list. The SPA shell (`index.html`) is served with `Cache-Control: no-cache` so dashboard updates appear on a normal refresh. |
 | **Event Automation & Job Worker** | ✅ Live | Idempotent `events` + `automation_rules` + Dead-Letter Queue (`automation_dlq`), plus atomic 15s background worker (`retry_reply`, `follow_up`, `reminder`) with dashboard pause toggle. |
 | **Business Operations Suite** | ✅ Live | Manage **Agents** (multi-persona + live handoff), **Adaptive Learning**, **Knowledge Base**, **Bookings**, **Stock/Inventory**, **Bills/Invoices**, **Contacts CRM**, **Campaigns**, and **Analytics**. |
 | **Security & Auth Hardening** | ✅ Live | Argon2id owner passphrase, HMAC-signed `HttpOnly` cookies (`vf_session`), `X-CSRF-Token` (`vf_csrf`), single-use WS tickets, rate limits, outbound policy wrapper (`ALLOW_EXTERNAL_*`), and production fail-fast guards. |

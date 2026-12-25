@@ -9,9 +9,10 @@ Guarantees:
 """
 
 import logging
-import os
 import re
 from typing import Optional
+
+import db
 
 log = logging.getLogger("voiceflow.identity_guard")
 
@@ -87,15 +88,9 @@ def resolve_persona_names(
     """
     a_name = (agent_name or "Front desk").strip()
 
-    if business_name is not None:
-        raw_b = business_name.strip()
-    else:
-        raw_b = (os.getenv("BUSINESS_NAME") or "").strip()
-
-    if owner_name is not None:
-        raw_o = owner_name.strip()
-    else:
-        raw_o = (os.getenv("OWNER_NAME") or "").strip()
+    saved_b, saved_o, _ = db.business_identity() if None in (business_name, owner_name) else ("", "", "")
+    raw_b = saved_b if business_name is None else business_name.strip()
+    raw_o = saved_o if owner_name is None else owner_name.strip()
 
     # Disambiguation: if business is not set, or is equal to agent role name (e.g. "Front desk"),
     # or is generic platform placeholder ("VoiceFlow Demo", "VoiceFlow AI")
@@ -186,7 +181,7 @@ def build_identity_block(
     hi_ident = apply_gender(hi_ident, gender)
     hing_ident = apply_gender(hing_ident, gender)
 
-    owner_line = f"- Owner: {o_name} (Pronunciation/Hindi: {o_name_hi}). Pronounce and write the owner's name strictly according to this pronunciation.\n" if is_owner_set else ""
+    owner_line = f"- Owner: {o_name} (Pronunciation/Hindi: {o_name_hi}). Pronounce and write the owner's name strictly according to this pronunciation. If asked who your owner/malik is, name {o_name}{f', who runs {b_name}' if is_biz_set else ''}.\n" if is_owner_set else ""
 
     return (
         f"MANDATORY IDENTITY & PERSONA INSTRUCTIONS:\n"

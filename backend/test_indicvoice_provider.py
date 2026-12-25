@@ -215,6 +215,11 @@ def test_api_voices_languages_and_hub_routes(monkeypatch: pytest.MonkeyPatch, tm
         monkeypatch.setattr(indicvoice_client.voice_core_client, "enroll_indic_voice", _fake_enroll)
         monkeypatch.setattr(indicvoice_client.voice_core_client, "delete_voice", _fake_delete)
 
+        async def _fake_get(voice_id):
+            return {"voice_id": voice_id, "owner_id": "default"}
+
+        monkeypatch.setattr(indicvoice_client.voice_core_client, "get_voice", _fake_get)
+
         r_enr = client.post(
             "/api/voice/indic/enroll",
             headers=auth_hdr,

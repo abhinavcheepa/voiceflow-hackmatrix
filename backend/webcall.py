@@ -16,8 +16,10 @@ import asyncio
 import logging
 import os
 import re
+import shutil
 import time
 import uuid
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any
 
@@ -30,8 +32,8 @@ import voice
 
 log = logging.getLogger("voiceflow.webcall")
 
-BUSINESS_NAME = os.getenv("BUSINESS_NAME", "")
-OWNER_NAME = os.getenv("OWNER_NAME", "")
+# Set by the System Check around its test call, so that call is never saved.
+diagnostic: ContextVar[bool] = ContextVar("diagnostic", default=False)
 
 # Spoken conversation needs a different brief from WhatsApp: no formatting, no
 # lists, and short enough that the caller isn't left waiting.
@@ -107,10 +109,7 @@ Jarvis for Tony Stark. The person speaking is the OWNER, not a customer.
 
 ASSISTANT_GREETING = "Ji, boliye, kya karna hai?"
 
-GREETING = os.getenv(
-    "WEBCALL_GREETING",
-    f"Namaste! {BUSINESS_NAME} me aapka swagat hai. Main aapki kya madad kar sakti hoon?",
-)
+GREETING = os.getenv("WEBCALL_GREETING", db.DEFAULT_AGENT["greeting"])
 
 # Anything shorter than this is empty or micro-burst — not speech.
 # WebM Opus at 24kbps produces ~400-800 bytes for quick 0.3-0.5s words ("haan", "ji", "bill").
@@ -160,8 +159,9 @@ class Session:
     """One browser call. History lives here, not in the WhatsApp tables."""
 
     def __init__(self, agent_id: int | None = None, caller_key: str | None = None,
-                 assistant: bool = False) -> None:
-        self.id = f"WEB-{uuid.uuid4().hex[:8].upper()}"
+                 assistant: bool = False, phone: str = "") -> None:
+        self.id = f"{'TEL' if phone else 'WEB'}-{uuid.uuid4().hex[:8].upper()}"
+        self.phone = phone  # the caller's number on a real phone call, "" in the browser
         self.history: list[dict] = []
         # The full call, never trimmed: (seconds-in, speaker, text). `history`
         # is cut to six entries for the token budget, so the transcript, the
@@ -177,6 +177,7 @@ class Session:
         self.agents_seen = [self.agent.get("name") or "Agent"]  # grows on each handoff
         self.language = self.agent.get("language", "Hindi")
         self.recorder = recording.Recorder(self.id)
+        self.diagnostic = diagnostic.get()
 
         # A browser-held id, so the same person calling again is remembered.
         self.caller_key = caller_key if caller_key and CALLER_KEY_RE.match(caller_key) else None
@@ -204,14 +205,8 @@ class Session:
     def prompt(self) -> str:
         import identity_guard
         agent_name = self.agent.get("name") or "Front desk"
-        business_name = (
-            self.agent.get("business_name")
-            or db.get_setting("business_name")
-            or os.getenv("BUSINESS_NAME")
-            or ""
-        )
-        owner_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or ""
-        owner_name_hindi = db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or ""
+        business_name, owner_name, owner_name_hindi = db.business_identity()
+        business_name = self.agent.get("business_name") or business_name
         id_block = identity_guard.build_identity_block(
             agent_name=agent_name,
             business_name=business_name,
@@ -219,8 +214,8 @@ class Session:
             owner_name_hindi=owner_name_hindi,
         )
         if self.assistant:
-            base = ASSISTANT_PROMPT.format(owner=OWNER_NAME,
-                                           business=business_name)
+            base = ASSISTANT_PROMPT.format(owner=owner_name or "the owner",
+                                           business=business_name or "their business")
             if self.numbers:
                 said = ", ".join(f"{n[:-10]} {n[-10:-5]} {n[-5:]}" for n in self.numbers)
                 base += (f"\nNUMBERS the owner has said in this call (latest last): {said}. "
@@ -240,8 +235,8 @@ class Session:
         else:
             persona = self.agent.get("prompt", "")
             base = CALL_PROMPT.format(
-                business=business_name,
-                owner=OWNER_NAME,
+                business=business_name or "this business",
+                owner=owner_name or "the owner",
                 persona=f"{persona}\n\n{brain.facts_block(self.agent.get('facts'))}".strip(),
             )
             full = f"{id_block}\n\n{base}"
@@ -307,10 +302,12 @@ class Session:
         return True
 
     def open_record(self) -> None:
+        if self.diagnostic:
+            return
         db.upsert_call(
             self.id,
             id=self.id,
-            phone="Web call",
+            phone=self.phone or "Web call",
             status="active",
             agent_id=self.agent.get("id"),
             caller_key=self.caller_key,
@@ -322,12 +319,15 @@ class Session:
 
     def close_record(self) -> None:
         """Guaranteed minimal record — sync, no network, always runs."""
+        if self.diagnostic:
+            shutil.rmtree(self.recorder.dir, ignore_errors=True)
+            return
         db.upsert_call(
             self.id,
             status="ended",
             duration_sec=round(time.time() - self.started),
             language=self.language,
-            intent="Assistant" if self.assistant else "Web call",
+            intent="Assistant" if self.assistant else "Phone call" if self.phone else "Web call",
             outcome="Answered" if self.turns else "Missed",
             transcript=self.transcript(),
         )
@@ -366,7 +366,7 @@ STT_NAME_HINTS = os.getenv("STT_NAME_HINTS", "1").strip().lower() in ("1", "true
 def stt_vocab(agent: dict, with_contacts: bool = False) -> str:
     """Words speech-to-text should expect: the product, the business, the
     agents and — for the owner — the people they message by name."""
-    names = ["VoiceFlow AI", "WhatsApp", BUSINESS_NAME, OWNER_NAME, agent.get("name") or ""]
+    names = ["VoiceFlow AI", "WhatsApp", *db.business_identity()[:2], agent.get("name") or ""]
     names += [a["name"] for a in db.get_agents()]
     if with_contacts:
         names += ["bill", "rupaye", "rupees", "bhejo", "invoice", "payment", "stock", "stationery", "order", "delivery", "chair"]
@@ -456,6 +456,8 @@ async def finalize(session: "Session") -> None:
     """Everything after hang-up: analysis, the stitched recording, the text
     record. Each step is best-effort and independent — close_record already
     saved the basics, so a failure here never loses the call."""
+    if session.diagnostic:
+        return
     analysis: dict = {}
     if session.turns:
         try:
@@ -504,6 +506,8 @@ async def speak(ws, session: Session, text: str, stt_ms: int = 0) -> None:
         return
     tts_ms = 0
     sentences = [s.strip() for s in re.split(r"(?<=[.!?।])\s+", text) if s.strip()] or [text]
+    if session.phone:
+        sentences = [text]  # it plays while it is being made, so cutting it up only adds gaps
     session._interrupted_turn = False
     try:
         t_tts_0 = time.perf_counter()
@@ -511,6 +515,9 @@ async def speak(ws, session: Session, text: str, stt_ms: int = 0) -> None:
             if getattr(session, "_interrupted_turn", False):
                 log.info("Session %s interrupted during speak(); aborting remaining chunks.", session.id)
                 break
+            if session.phone:
+                await ws.say(chunk)
+                continue
             audio = await voice.synthesize(chunk, session.voice_language, channel="call")
             if not audio:
                 continue
@@ -555,6 +562,9 @@ async def speak_stream(ws, session: Session, sentence_gen, stt_ms: int = 0) -> s
         chunk_idx += 1
 
         try:
+            if session.phone:
+                await ws.say(sentence)
+                continue
             audio_bytes = await voice.synthesize(sentence, session.voice_language, channel="call")
             if not audio_bytes:
                 continue
@@ -681,16 +691,18 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
                 tools_ctx.pop("_pending", None)  # cancelled; the model just acknowledges or applies edit
     else:
         tools_ctx = {"channel": "call", "agent_id": agent_id, "squad": session.squad()}
+        if session.phone[:1].isdigit():  # not a withheld number
+            tools_ctx["phone"] = session.phone
 
     session.active_turn_task = asyncio.current_task()
     try:
         # 0ms rule-based pre-router for identity queries
         import identity_guard
-        b_name = session.agent.get("business_name") or BUSINESS_NAME
-        preroute = identity_guard.check_identity_preroute(heard, business_name=b_name, language=session.language)
+        b_name, o_name, o_name_hi = db.business_identity()
+        preroute = identity_guard.check_identity_preroute(
+            heard, business_name=session.agent.get("business_name") or b_name,
+            owner_name=o_name, owner_name_hindi=o_name_hi, language=session.language)
         if preroute:
-            session.add("user", heard)
-            session.add("assistant", preroute)
             await speak(ws, session, preroute, stt_ms=stt_ms)
             return
 
@@ -719,10 +731,12 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
                 agent_info = db.get_agent(agent_id) if hasattr(db, "get_agent") else None
                 agent_facts = (agent_info.get("facts") if isinstance(agent_info, dict) else []) or []
                 if rag.is_business_query(retrieval_query, facts=agent_facts):
-                    tools_ctx = None
+                    # Tools stay on: "kal 5 baje book karo" lands here too, and
+                    # a customer's tools can only search, book or escalate.
                     kb_context = (
-                        "RULE R1: The caller asked a specific business detail not found in reference documents. "
-                        "Politely state that you will confirm with the owner and never invent facts."
+                        "RULE R1: If the caller asked for a business detail, it was not found in reference documents. "
+                        "Unless a tool gives the answer, politely state that you will confirm with the owner "
+                        "and never invent facts."
                     )
         prompt = session.prompt
         if session.assistant and (p := tools_ctx.get("_pending")):
@@ -738,6 +752,11 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
                                                prompt=prompt, kb_context=kb_context,
                                                tools_ctx=tools_ctx, agent_id=agent_id)
             await speak_stream(ws, session, sentence_gen, stt_ms=stt_ms)
+            # Handoff: the old agent has said "connecting you"; the new one picks up
+            # with the same history, so the caller never repeats themselves.
+            if (target := tools_ctx.get("_handoff")) and session.switch_agent(target):
+                await ws.send_json({"type": "handoff", "agent": session.agent.get("name")})
+                await speak(ws, session, session.greeting)
             return
 
         answer = await brain.reply("", heard, history=history_turns,
@@ -780,9 +799,3 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
         answer = f"{done[-1]} {answer}"
 
     await speak(ws, session, answer, stt_ms=stt_ms)
-
-    # Handoff: the old agent has said "connecting you"; the new one picks up
-    # with the same history, so the caller never repeats themselves.
-    if (target := tools_ctx.get("_handoff")) and session.switch_agent(target):
-        await ws.send_json({"type": "handoff", "agent": session.agent.get("name")})
-        await speak(ws, session, session.greeting)

@@ -13,6 +13,30 @@ first. If you pick up, nothing changes. If you don't, the AI does.
 
 ---
 
+## What is built: Plivo, one number per shop
+
+No Asterisk and no SIP server. `backend/phone_call.py` talks to Plivo directly.
+
+Once, by the main owner:
+
+1. Make a Plivo account with the **India data region** (it cannot be changed later) and finish the KYC.
+2. Put the main account's Auth Token in `backend/.env` as `PLIVO_AUTH_TOKEN` and restart the backend.
+3. In Plivo, create an application with **Answer URL** `https://<your site>/api/phone/answer`, method **POST**.
+
+For every shop:
+
+1. The shop writes its own number on the **Agents** page.
+2. The owner rents an Indian number in Plivo, attaches the application to it, and writes it next to that shop on the **Admin** page.
+3. The shop turns on call forwarding to that number in its phone's call settings, and switches on
+   **Answers phone calls** on one agent.
+
+What happens on a call: Plivo asks our server, the dialled number tells which shop it is, and the agent
+that is switched on picks up. With no agent switched on, a wrong number, ten calls already running or the
+daily limit reached (`PHONE_DAILY_CALLS`, 50 per shop) the call is refused and never answered. A call ends
+after 5 minutes, or after a minute of silence. It is recorded, and shows on that shop's Calls page.
+
+---
+
 ## How it actually works
 
 ```mermaid
