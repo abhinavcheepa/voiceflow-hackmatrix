@@ -1,66 +1,22 @@
-import { useId } from "react";
+import mark from "./voiceguru-mark.webp";
 
-export function LogoMark({ className = "size-7" }) {
-  const gradId = useId();
+export function LogoMark({ className = "" }) {
   return (
-    <svg
-      viewBox="0 0 500 400"
-      fill="none"
-      className={className}
-      xmlns="http://www.w3.org/2000/svg"
-    >
-      <defs>
-        <linearGradient
-          id={gradId}
-          x1="20"
-          y1="200"
-          x2="475"
-          y2="200"
-          gradientUnits="userSpaceOnUse"
-        >
-          <stop offset="0%" stopColor="#3a58cf" />
-          <stop offset="38%" stopColor="#40e5e1" />
-          <stop offset="68%" stopColor="#3990df" />
-          <stop offset="100%" stopColor="#7055dd" />
-        </linearGradient>
-      </defs>
-
-      {/* Waveform flowing into bubble wall */}
-      <path
-        d="M 22 192 L 60 192 C 80 192 92 120 108 120 C 122 120 138 260 153 260 C 168 260 186 52 201 52 C 216 52 234 300 249 300 C 264 300 279 120 293 120 C 307 120 323 250 338 250 C 353 250 365 192 380 192 L 428 192 C 448 192 462 185 466 168"
-        stroke={`url(#${gradId})`}
-        strokeWidth="24"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-
-      {/* Bubble upper arc */}
-      <path
-        d="M 240 52 C 265 38 296 28 335 28 C 408 28 466 85 466 168"
-        stroke={`url(#${gradId})`}
-        strokeWidth="24"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-
-      {/* Bubble lower side with tail (separated by small gap on right side) */}
-      <path
-        d="M 470 218 C 466 250 456 280 448 300 L 462 366 L 434 316 C 395 348 320 348 236 328"
-        stroke={`url(#${gradId})`}
-        strokeWidth="24"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
+    <img
+      src={mark}
+      alt=""
+      width="480"
+      height="194"
+      className={`object-contain ${className}`}
+      draggable="false"
+    />
   );
 }
 
 export function Logo({ className = "" }) {
   return (
     <span className={`inline-flex items-center gap-2 whitespace-nowrap text-[15px] sm:text-[17px] ${className}`}>
-      <span className="grid size-8 sm:size-9 place-items-center rounded-xl bg-panel-2 ring-1 ring-line brand-glow shrink-0">
-        <LogoMark className="size-5 sm:size-6" />
-      </span>
+      <LogoMark className="h-[30px] w-auto shrink-0 brand-glow" />
       <span className="uppercase tracking-tight leading-none">
         <span className="font-bold text-white">VoiceGuru</span>{" "}
         <span className="font-light text-dim">AI</span>
