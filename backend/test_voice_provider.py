@@ -1,5 +1,4 @@
 """Tests for S2 (strict VOICE_PROVIDER validation) and S3 (Sarvam TTS provider)."""
-import base64
 import importlib
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -38,8 +37,7 @@ async def test_sarvam_speak_success_timeout_and_auth_errors(monkeypatch):
     voice.clear_phrase_cache()
 
     fake_mp3 = b"ID3SARVAM_MOCK_MP3"
-    ok_resp = MagicMock(status_code=200)
-    ok_resp.json.return_value = {"audios": [base64.b64encode(fake_mp3).decode("ascii")]}
+    ok_resp = MagicMock(status_code=200, content=fake_mp3)
 
     mock_client = AsyncMock()
     mock_client.post = AsyncMock(return_value=ok_resp)
@@ -64,3 +62,10 @@ async def test_sarvam_speak_success_timeout_and_auth_errors(monkeypatch):
     with patch("voice.httpx.AsyncClient", return_value=mock_client):
         with pytest.raises(RuntimeError, match="did not respond within"):
             await voice._sarvam_speak("Namaste timeout test", "ritu", "hi")
+
+    # One bad moment (a dropped line, a busy server) must not cost the caller a sentence
+    for hiccup in (httpx.ReadError("dropped"), MagicMock(status_code=503, text="busy")):
+        voice.clear_phrase_cache()
+        mock_client.post = AsyncMock(side_effect=[hiccup, ok_resp])
+        with patch("voice.httpx.AsyncClient", return_value=mock_client):
+            assert await voice._sarvam_speak("Namaste phir se", "ritu", "hi") == fake_mp3

@@ -61,6 +61,23 @@ async def test_stt_groq_outlier_language_retries_with_fallback(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_hindi_taken_for_urdu_is_heard_again_as_hindi(monkeypatch):
+    """Seen on a live line: about one Hindi question in eight came back in Urdu script and got no answer."""
+    async def mock_post(client, url, headers=None, files=None, data=None, timeout=None):
+        hindi = data.get("language") == "hi"
+        text = "क्या मैं अपनी माँ को ला सकता हूँ?" if hindi else "کیا میں اپنی ماں کو لا سکتا ہوں"
+        return MagicMock(json=lambda: {"text": text, "language": "hindi" if hindi else "urdu", "duration": 3.1,
+                                       "segments": [{"text": text, "no_speech_prob": 0.01}]})
+
+    monkeypatch.setattr(brain, "_post", mock_post)
+    monkeypatch.setattr(brain, "ALLOW_EXTERNAL_STT", True)
+    monkeypatch.setattr(brain, "stt_backend", lambda: "groq")
+    monkeypatch.setattr(brain, "GROQ_KEY", "gsk_dummy_test_key")
+    heard = await brain.transcribe(b"RIFF" + b"\x00" * 40, "turn.wav", fallback_language="hi")
+    assert heard == "क्या मैं अपनी माँ को ला सकता हूँ?"
+
+
+@pytest.mark.anyio
 async def test_stt_language_hindi_english_hinglish_hints(monkeypatch):
     """Bilingual Hindi/English/Hinglish hints are passed in STT prompt."""
     captured_prompts = []

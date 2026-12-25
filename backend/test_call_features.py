@@ -46,7 +46,7 @@ class FakeWS:
 
 
 def test_every_call_gets_a_stitched_recording_and_a_text_record(monkeypatch):
-    async def fake_tts(text, language=None, as_voice=None):
+    async def fake_tts(text, language=None, as_voice=None, channel=None):
         return _tone(1.0, "mp3")
 
     async def fake_stt(audio, filename="x", **k):
