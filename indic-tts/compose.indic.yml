@@ -1,0 +1,45 @@
+services:
+  indic-tts:
+    build:
+      context: .
+      dockerfile: service/Dockerfile
+    profiles:
+      - gpu
+    restart: unless-stopped
+    expose:
+      - "8300"
+    networks:
+      - indic_internal
+    environment:
+      INDIC_TTS_TOKEN: ${INDIC_TTS_TOKEN:?INDIC_TTS_TOKEN must be set}
+      INDIC_TTS_HOST: 0.0.0.0
+      INDIC_TTS_PORT: 8300
+      INDIC_TTS_DEVICE: ${INDIC_TTS_DEVICE:-cuda}
+      INDIC_TTS_CHECKPOINT: /app/checkpoints/best.pt
+      INDIC_TTS_FRONTEND_CONFIG: /app/configs/frontend.yaml
+      INDIC_TTS_LANGUAGE_STATUS: /app/data/eval/language_status.json
+      INDIC_TTS_MAX_TEXT_CHARS: ${INDIC_TTS_MAX_TEXT_CHARS:-1000}
+      INDIC_TTS_MAX_CONCURRENCY: ${INDIC_TTS_MAX_CONCURRENCY:-1}
+      VOICE_CORE_URL: ${VOICE_CORE_URL:-http://voice-core-api:8200}
+      VOICE_CORE_API_KEY: ${VOICE_CORE_API_KEY:-}
+    volumes:
+      - ./checkpoints:/app/checkpoints:ro
+      - ./data/eval:/app/data/eval:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8300/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+networks:
+  indic_internal:
+    internal: true
+

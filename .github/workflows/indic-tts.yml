@@ -1,0 +1,51 @@
+name: IndicTTS CPU Tests
+
+on:
+  push:
+    paths:
+      - "indic-tts/**"
+      - "backend/indicvoice_client.py"
+      - "backend/voice.py"
+      - "backend/provider_registry.py"
+      - "backend/provider_router.py"
+      - "backend/voice_core_client.py"
+      - "backend/main.py"
+      - "backend/test_indicvoice_provider.py"
+      - "voice-core/**"
+      - ".github/workflows/indic-tts.yml"
+  pull_request:
+    paths:
+      - "indic-tts/**"
+      - "backend/indicvoice_client.py"
+      - "backend/voice.py"
+      - "backend/provider_registry.py"
+      - "backend/provider_router.py"
+      - "backend/voice_core_client.py"
+      - "backend/main.py"
+      - "backend/test_indicvoice_provider.py"
+      - "voice-core/**"
+      - ".github/workflows/indic-tts.yml"
+
+jobs:
+  indic-tts-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - name: Install system audio libs
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg libsndfile1
+      - name: Install pinned CPU dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu \
+            -r indic-tts/requirements.txt \
+            -r indic-tts/service/requirements.txt
+      - name: Run IndicTTS offline CPU test suite (no GPU, no network, no secrets)
+        env:
+          HF_HUB_OFFLINE: "1"
+          TRANSFORMERS_OFFLINE: "1"
+        run: python -m pytest --noconftest indic-tts/tests -q
+

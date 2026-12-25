@@ -142,7 +142,7 @@ const client = new Client({
   puppeteer: {
     headless: "new",
     executablePath: chromePath, // undefined = fall back to Puppeteer's own copy
-    protocolTimeout: 60_000,
+    protocolTimeout: Number(process.env.PUPPETEER_PROTOCOL_TIMEOUT_MS) || 180_000,
     args: [
       "--no-sandbox",
       "--disable-setuid-sandbox",
@@ -162,7 +162,7 @@ async function saveHistory(thread) {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Bridge-Token": TOKEN, "X-Tenant-Id": TENANT },
       body: JSON.stringify({ threads: [thread] }),
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(45_000),
     });
     if (!r.ok) throw new Error(`History delivery returned HTTP ${r.status}`);
     return await r.json();
@@ -186,7 +186,18 @@ function clearPairing() {
   state.pairingCode = null;
   state.pairingError = null;
 }
-setInterval(() => history.run(), 15_000).unref();
+// After a failed pass wait longer each time: 30 s, 1 min, 2 min, up to 5 min.
+let syncFailures = 0;
+let nextAutoSyncAt = 0;
+let autoSyncing = false;
+setInterval(async () => {
+  if (autoSyncing || Date.now() < nextAutoSyncAt) return;
+  autoSyncing = true;
+  await history.run();
+  autoSyncing = false;
+  syncFailures = history.state.status === "error" ? Math.min(syncFailures + 1, 5) : 0;
+  nextAutoSyncAt = syncFailures ? Date.now() + Math.min(300_000, 15_000 * 2 ** syncFailures) : 0;
+}, 15_000).unref();
 
 // Watchdog: recover if bridge remains unready after deadline
 const watchdog = runReadinessWatchdog({

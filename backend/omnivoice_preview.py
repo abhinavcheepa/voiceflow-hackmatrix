@@ -403,7 +403,12 @@ def _enroll_sync(wav_24k: bytes, ref_text: str, sample_path: Path, prompt_path: 
 
 
 def _preview_sync(prompt_path: Path, text: str, language: str) -> bytes:
-    with _lock:
+    if not _lock.acquire(timeout=1.0):
+        raise OmniVoiceError(
+            "OmniVoice synthesis engine is busy with an active CPU job; falling back.",
+            "unavailable",
+        )
+    try:
         import soundfile
         from omnivoice import VoiceClonePrompt
 
@@ -425,6 +430,8 @@ def _preview_sync(prompt_path: Path, text: str, language: str) -> bytes:
         output = io.BytesIO()
         soundfile.write(output, audio, engine.sampling_rate, format="WAV", subtype="PCM_16")
         return output.getvalue()
+    finally:
+        _lock.release()
 
 
 async def _kaggle_request(method: str, path: str, **kwargs) -> httpx.Response:

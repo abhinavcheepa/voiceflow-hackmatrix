@@ -207,10 +207,12 @@ try {
 
 $windowStyle = if ($Hidden) { 'Hidden' } else { 'Normal' }
 
-# A separately installed VoiceStudio supervises its own runtime and model cache.
+# Only spawn desktop VoiceStudio when VoiceStudio is configured as TTS/STT provider
+$ttsProvider = (Get-EnvValue 'VOICE_PROVIDER').ToLower()
+$sttProvider = (Get-EnvValue 'STT_PROVIDER').ToLower()
 $studioExe = $env:VOICESTUDIO_DESKTOP_EXE
 if (-not $studioExe) { $studioExe = Join-Path $env:LOCALAPPDATA 'Programs\VoiceStudio\VoiceStudio.exe' }
-if ((Test-Path -LiteralPath $studioExe -PathType Leaf) -and -not (Get-Process -Name VoiceStudio -ErrorAction SilentlyContinue)) {
+if (($ttsProvider -eq 'voicestudio' -or $sttProvider -eq 'voicestudio' -or $env:LAUNCH_VOICESTUDIO -eq '1') -and (Test-Path -LiteralPath $studioExe -PathType Leaf) -and -not (Get-Process -Name VoiceStudio -ErrorAction SilentlyContinue)) {
     Start-Process -FilePath $studioExe -ArgumentList '--voicestudio-background' -WindowStyle Hidden
 }
 

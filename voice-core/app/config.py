@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     # Production credentials and endpoints: NO insecure defaults in production.
     # Defaults are populated strictly in test mode via model_post_init.
     VOICE_CORE_API_KEY: Optional[str] = None
+    VOICEFLOW_SERVICE_TOKEN: Optional[str] = None
     DATABASE_URL: Optional[str] = None
     REDIS_URL: Optional[str] = None
 

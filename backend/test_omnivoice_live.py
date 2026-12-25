@@ -252,3 +252,14 @@ def test_select_rejects_revoked_and_missing_and_revoke_clears_and_benchmark(omni
     # Missing id also rejected
     with pytest.raises(ValueError, match="not found"):
         voice.select(f"omni:{omni_live_env['tenant']}:{uuid4()}", "Missing")
+
+
+def test_omnivoice_busy_lock_fails_fast_without_starving_threads(omni_live_env):
+    prompt_path = omni_live_env["folder"] / f"{omni_live_env['uuid']}.pt"
+    assert omnivoice_preview._lock.acquire(blocking=False)
+    try:
+        with pytest.raises(omnivoice_preview.OmniVoiceError, match="busy") as exc_info:
+            omnivoice_preview._preview_sync(prompt_path, "Namaste", "hi")
+        assert exc_info.value.kind == "unavailable"
+    finally:
+        omnivoice_preview._lock.release()
