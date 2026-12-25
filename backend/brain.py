@@ -145,7 +145,24 @@ def chat_providers() -> list[dict]:
     fb_model = os.getenv("FALLBACK_MODEL") or FALLBACK_MODEL
     if fb_base and fb_key and fb_model:
         providers.append({"base": fb_base, "key": fb_key, "model": fb_model})
+    # A model whose quota is used up goes last: asking it first costs the caller 1-6 s, every turn.
+    providers.sort(key=lambda p: _spent_until.get(p["model"], 0) > time.monotonic())
     return providers
+
+
+_spent_until: dict[str, float] = {}  # model -> when its quota is back
+
+
+def _spent(model: str, r: httpx.Response) -> bool:
+    """True if this 429 is a used-up quota (back in minutes), not a burst worth waiting out."""
+    try:
+        wait = float(r.headers.get("retry-after") or 0)
+    except ValueError:
+        return False
+    if wait <= MAX_BACKOFF_SECONDS:
+        return False
+    _spent_until[model] = time.monotonic() + wait
+    return True
 
 # Transcription. Two backends, both real:
 #   "groq"  — hosted Whisper, fastest, needs GROQ_API_KEY
@@ -627,13 +644,13 @@ async def _post(client: httpx.AsyncClient, url: str, **kwargs) -> httpx.Response
                     budget[k.lower()[len("x-ratelimit-"):]] = v
             r.raise_for_status()
             return r
-        if attempt == RATE_LIMIT_TRIES - 1:
+        if attempt == RATE_LIMIT_TRIES - 1 or _spent((kwargs.get("json") or {}).get("model", ""), r):
             break
         wait = _rate_limit_wait(r)
         log.warning("rate limited (%s/%s), waiting %.1fs: %s",
                     attempt + 1, RATE_LIMIT_TRIES, wait, _rate_limit_reason(r))
         await asyncio.sleep(wait)
-    raise RuntimeError(f"Rate limited after {RATE_LIMIT_TRIES} tries — {_rate_limit_reason(r)}")
+    raise RuntimeError(f"Rate limited after {attempt + 1} tries — {_rate_limit_reason(r)}")
 
 
 def _local_stt_available() -> bool:
@@ -642,7 +659,9 @@ def _local_stt_available() -> bool:
     return importlib.util.find_spec("faster_whisper") is not None
 
 
-ALLOWED_STT_LANGUAGES = {"hi", "en", "ur", "hindi", "english", "urdu"}
+# Not Urdu: Whisper sometimes takes spoken Hindi for it and writes it in Arabic script, which _clean
+# drops as noise, so the caller got no answer. Outside this set the same sound is heard again as Hindi.
+ALLOWED_STT_LANGUAGES = {"hi", "en", "hindi", "english"}
 
 
 def to_iso_lang(lang: str | None) -> str | None:
@@ -1811,6 +1830,8 @@ async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False,
             async with http().stream("POST", url, headers=headers, json=body, timeout=45) as response:
                 if response.status_code != 200:
                     err_body = await response.aread()
+                    if response.status_code == 429:
+                        _spent(p["model"], response)
                     log.warning("Stream failed on %s (HTTP %d): %s", p["model"], response.status_code, err_body[:100])
                     continue
 

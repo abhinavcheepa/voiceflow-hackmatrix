@@ -86,6 +86,8 @@ async def test_edge_tts_failure_provides_clear_error_message(monkeypatch):
     monkeypatch.setattr(voice, "PROVIDER", "edge")
     monkeypatch.setattr(voice, "ALLOW_EXTERNAL_TTS", True)
     monkeypatch.setenv("NVIDIA_ENABLED", "0")
+    # Real keys in .env must not let another provider answer
+    monkeypatch.setattr("provider_router.order", lambda *a: (["edge"], "manual"))
     with patch("voice._edge_speak", side_effect=RuntimeError("Edge TTS failed (no internet / speech.platform.bing.com unreachable)")):
         with pytest.raises(RuntimeError) as exc_info:
             await voice.synthesize("Hello")

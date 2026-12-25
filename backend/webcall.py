@@ -509,16 +509,19 @@ async def speak(ws, session: Session, text: str, stt_ms: int = 0) -> None:
     if session.phone:
         sentences = [text]  # it plays while it is being made, so cutting it up only adds gaps
     session._interrupted_turn = False
+    # All at once: the second sentence is ready when the first has been spoken.
+    sounds = [] if session.phone else [
+        asyncio.create_task(voice.synthesize(s, session.voice_language, channel="call")) for s in sentences]
     try:
         t_tts_0 = time.perf_counter()
-        for chunk in sentences:
+        for i, chunk in enumerate(sentences):
             if getattr(session, "_interrupted_turn", False):
                 log.info("Session %s interrupted during speak(); aborting remaining chunks.", session.id)
                 break
             if session.phone:
                 await ws.say(chunk)
                 continue
-            audio = await voice.synthesize(chunk, session.voice_language, channel="call")
+            audio = await sounds[i]
             if not audio:
                 continue
             session.recorder.add("agent", audio, voice.OUTPUT_EXT)
@@ -533,6 +536,9 @@ async def speak(ws, session: Session, text: str, stt_ms: int = 0) -> None:
                 await ws.send_json({"type": "warning", "text": "Voice abhi available nahi hai."})
         except Exception:
             pass
+    finally:
+        for s in sounds:
+            s.cancel()
 
     prompt_toks = brain.last_turn_stats.get("prompt_tokens", 0)
     llm_stat = brain.last_turn_stats.get("llm_status", "none")
@@ -542,6 +548,9 @@ async def speak(ws, session: Session, text: str, stt_ms: int = 0) -> None:
 async def speak_stream(ws, session: Session, sentence_gen, stt_ms: int = 0) -> str:
     """Stream sentence chunks to TTS as they arrive from LLM, and send audio chunks to WS.
     Preserves barge-in: aborts remaining TTS if session is interrupted.
+
+    Each sentence is made into sound while the ones before it are still being made or sent, so the
+    caller does not sit through a silence after every sentence. They are sent in order.
     """
     chunks = []
     chunk_idx = 0
@@ -549,39 +558,58 @@ async def speak_stream(ws, session: Session, sentence_gen, stt_ms: int = 0) -> s
     first_audio_sent = False
     session._interrupted_turn = False
 
-    async for sentence in sentence_gen:
-        if getattr(session, "_interrupted_turn", False):
-            log.info("Session %s interrupted during speech streaming; aborting remaining chunks.", session.id)
-            break
+    ready: asyncio.Queue = asyncio.Queue()
+    sounds: list[asyncio.Task] = []
 
-        sentence = brain.sanitize_output(sentence, is_owner=session.assistant)
-        if not sentence.strip():
-            continue
-
-        chunks.append(sentence)
-        chunk_idx += 1
-
+    async def prepare() -> None:
         try:
-            if session.phone:
-                await ws.say(sentence)
-                continue
-            audio_bytes = await voice.synthesize(sentence, session.voice_language, channel="call")
-            if not audio_bytes:
-                continue
-            session.recorder.add("agent", audio_bytes, voice.OUTPUT_EXT)
+            async for sentence in sentence_gen:
+                sentence = brain.sanitize_output(sentence, is_owner=session.assistant)
+                if not sentence.strip():
+                    continue
+                if not session.phone:
+                    sounds.append(asyncio.create_task(
+                        voice.synthesize(sentence, session.voice_language, channel="call")))
+                ready.put_nowait(sentence)
+        finally:
+            ready.put_nowait(None)
 
+    writer = asyncio.create_task(prepare())
+    try:
+        while (sentence := await ready.get()) is not None:
             if getattr(session, "_interrupted_turn", False):
-                log.info("Session %s interrupted after chunk %d synthesis; dropping audio chunk.", session.id, chunk_idx)
+                log.info("Session %s interrupted during speech streaming; aborting remaining chunks.", session.id)
                 break
 
-            await ws.send_bytes(audio_bytes)
+            chunks.append(sentence)
+            chunk_idx += 1
 
-            if not first_audio_sent:
-                first_audio_sent = True
-                ttfa_ms = int((time.perf_counter() - t0) * 1000) + stt_ms
-                log.info("TURN STREAMED TTFA: %d ms (chunk 1) on %s", ttfa_ms, session.id)
-        except Exception as e:
-            log.warning("TTS chunk %d failed on %s: %s", chunk_idx, session.id, mask_error(e))
+            try:
+                if session.phone:
+                    await ws.say(sentence)
+                    continue
+                audio_bytes = await sounds[chunk_idx - 1]
+                if not audio_bytes:
+                    continue
+                session.recorder.add("agent", audio_bytes, voice.OUTPUT_EXT)
+
+                if getattr(session, "_interrupted_turn", False):
+                    log.info("Session %s interrupted after chunk %d synthesis; dropping audio chunk.", session.id, chunk_idx)
+                    break
+
+                await ws.send_bytes(audio_bytes)
+
+                if not first_audio_sent:
+                    first_audio_sent = True
+                    ttfa_ms = int((time.perf_counter() - t0) * 1000) + stt_ms
+                    log.info("TURN STREAMED TTFA: %d ms (chunk 1) on %s", ttfa_ms, session.id)
+            except Exception as e:
+                log.warning("TTS chunk %d failed on %s: %s", chunk_idx, session.id, mask_error(e))
+        else:
+            await writer  # an AI failure is the caller's to answer, not ours to swallow
+    finally:
+        for task in (writer, *sounds):
+            task.cancel()
 
     full_text = " ".join(chunks).strip()
     session.add("assistant", full_text)

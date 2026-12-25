@@ -1109,7 +1109,8 @@ async def synthesize(text: str, language: str | None = None,
             break
         except Exception as e:
             last_err = e
-            log.warning("TTS provider %s failed (%s); trying fallback if budget allows", cand, type(e).__name__)
+            log.warning("TTS provider %s failed (%s: %.120s); trying fallback if budget allows",
+                        cand, type(e).__name__, e)
 
     circuit_breaker.record_failure()
     if last_err is not None:
@@ -1298,38 +1299,39 @@ async def _sarvam_speak(text: str, vid: str, locale: str, prosody: dict | None =
     if len(text) <= 180 and cache_key in _PHRASE_CACHE:
         return _PHRASE_CACHE[cache_key]
 
-    import base64
     import outbound_http
 
-    url = "https://api.sarvam.ai/text-to-speech"
+    # /stream sends plain mp3 at the bitrate we ask for. The other address always sends 128k as
+    # base64, three times the bytes: on a weak line the same sentence took 4-10 s, not 1.5 s.
+    url = "https://api.sarvam.ai/text-to-speech/stream"
     outbound_http.check_outbound_url_policy(url, purpose="tts")
     payload = {
-        "inputs": [text],
+        "text": text,
         "target_language_code": lang_code,
         "speaker": speaker,
         "model": "bulbul:v3",
         "output_audio_codec": "mp3",
+        "output_audio_bitrate": "64k",
     }
     headers = {"api-subscription-key": key}
+    limit = min(TTS_TIMEOUT, 4 + len(text) / 40)  # two tries at a call's sentence fit in its 10 s
     last: Exception | None = None
     for attempt in range(2):
         try:
-            r = await _tts_http().post(url, json=payload, headers=headers)
-            if r.status_code != 200:
-                raise RuntimeError(f"Sarvam TTS error: HTTP {r.status_code} {r.text[:160]}")
-            audios = r.json().get("audios") or []
-            if not audios:
-                raise RuntimeError("Sarvam TTS returned empty audio list")
-            audio_bytes = base64.b64decode(audios[0])
-            if len(text) <= 180:
-                if len(_PHRASE_CACHE) >= _MAX_PHRASE_CACHE:
-                    _PHRASE_CACHE.pop(next(iter(_PHRASE_CACHE)))
-                _PHRASE_CACHE[cache_key] = audio_bytes
-            return audio_bytes
-        except httpx.TimeoutException as e:
-            last = e
-            log.warning("Sarvam TTS timed out after %ss (attempt %s/2)", TTS_TIMEOUT, attempt + 1)
-    raise RuntimeError(f"Sarvam TTS did not respond within {TTS_TIMEOUT}s, twice") from last
+            r = await asyncio.wait_for(_tts_http().post(url, json=payload, headers=headers), limit)
+            if r.status_code == 200 and r.content:
+                if len(text) <= 180:
+                    if len(_PHRASE_CACHE) >= _MAX_PHRASE_CACHE:
+                        _PHRASE_CACHE.pop(next(iter(_PHRASE_CACHE)))
+                    _PHRASE_CACHE[cache_key] = r.content
+                return r.content
+            last = RuntimeError(f"Sarvam TTS error: HTTP {r.status_code} {r.text[:160]}")
+            if r.status_code in (400, 401, 402, 403):
+                break  # the same request will be refused again
+        except (httpx.HTTPError, asyncio.TimeoutError) as e:
+            last = RuntimeError(f"Sarvam TTS did not respond within {limit:.0f}s ({type(e).__name__})")
+        log.warning("Sarvam TTS try %s/2: %s", attempt + 1, last)
+    raise last
 
 
 async def phone_stream(text: str, language: str | None = None):
