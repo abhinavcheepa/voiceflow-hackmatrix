@@ -73,6 +73,8 @@ def test_omnivoice_requires_auth_in_all_envs(omni_client, monkeypatch, env_name)
 def test_omnivoice_tenant_isolation_and_auth(omni_client, monkeypatch, tmp_path):
     # Real per-business sessions (not the shared API_TOKEN): require_strict_principal
     # resolves each to its own tenant, so OmniVoice storage stays isolated per business.
+    db.ensure_tenant_db("tenant_a")
+    db.ensure_tenant_db("tenant_b")
     headers_a = {"Authorization": f"Bearer {auth.issue_session('tenant_a')[0]}"}
     headers_b = {"Authorization": f"Bearer {auth.issue_session('tenant_b')[0]}"}
 
