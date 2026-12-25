@@ -1,5 +1,6 @@
 """A newly signed-up business starts empty and only ever speaks for itself."""
 
+import asyncio
 import uuid
 from contextlib import contextmanager
 
@@ -8,6 +9,7 @@ from starlette.testclient import TestClient
 
 import auth
 import brain
+import cloning
 import db
 import doctor
 import main
@@ -36,9 +38,11 @@ def tenant(monkeypatch, tmp_path):
 @contextmanager
 def inside(tenant):
     tok = db.set_active_db_path(db.tenant_db_path(tenant))
+    who = db.set_active_tenant(tenant)
     try:
         yield
     finally:
+        db.reset_active_tenant(who)
         db.reset_active_db_path(tok)
 
 
@@ -120,3 +124,47 @@ def test_system_check_leaves_no_call_behind(tenant, offline):
         result = doctor.check_webcall()
         assert result["status"] == "OK", result
         assert db.get_calls() == [] and db.get_stats()["totalCalls"] == 0
+
+
+def test_a_cloned_voice_stays_with_the_business_that_recorded_it(tenant, tmp_path, monkeypatch):
+    monkeypatch.setenv("VOICE_PROVIDER", "sarvam")
+    monkeypatch.setattr(voice, "PROVIDER", "sarvam")
+    monkeypatch.setattr(voice, "circuit_breaker", voice.TTSCircuitBreaker())
+    monkeypatch.setattr(cloning, "missing", lambda: None)
+    monkeypatch.setattr(cloning, "_CLONES_DIR", tmp_path)
+    monkeypatch.setattr(cloning, "_normalize_audio_to_wav", lambda clip: clip)
+    monkeypatch.setattr(cloning, "enroll_samples", lambda _paths, cid: cloning._path(cid).write_bytes(b"x"))
+    samples = [("a.webm", b"same recording", "audio/webm")]
+
+    def cloned():
+        return [v["id"] for v in asyncio.run(voice.library()) if v["id"].startswith("clone:")]
+
+    owners = asyncio.run(voice.clone("Owner", samples))
+    with inside(tenant):
+        assert cloned() == []
+        with pytest.raises(ValueError):
+            voice.select(owners, "Owner")
+        with pytest.raises(RuntimeError):
+            asyncio.run(voice.synthesize("Namaste", "Hindi", as_voice=owners))
+        # Chosen before this rule existed: the shop goes back to a ready-made voice.
+        db.set_setting(voice.VOICE_ID_KEY, owners)
+        assert voice.voice_id() == voice.SARVAM_DEFAULT_VOICE
+        assert not voice.profile()["cloned"]
+        # Deleting or replacing it must not touch the owner's recording either.
+        db.set_setting(voice.VOICE_ID_KEY, owners)
+        asyncio.run(voice.delete_clone())
+        db.set_setting(voice.VOICE_ID_KEY, owners)
+        shops = asyncio.run(voice.clone("Ramesh", samples))
+        assert shops != owners and cloned() == [shops] and voice.voice_id() == shops
+    assert cloned() == [owners] and voice.voice_id() == owners
+
+
+def test_voice_library_page_lists_only_the_signed_in_business(tenant, monkeypatch):
+    asked = []
+    monkeypatch.setattr("omnivoice_preview.list_usable_voices", lambda who: asked.append(who) or [])
+    monkeypatch.setattr(voice, "PROVIDER", "sarvam")
+    monkeypatch.setenv("VOICE_PROVIDER", "sarvam")
+    token, _ = auth.issue_session_token(tenant)
+    with TestClient(main.app) as client:
+        r = client.get("/api/voice/library", headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200 and asked == [tenant]

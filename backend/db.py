@@ -96,6 +96,18 @@ def reset_active_tenant(token) -> None:
     _active_tenant.reset(token)
 
 
+@contextmanager
+def business(tenant: str):
+    """Run a block as this business, on its own database."""
+    who = set_active_tenant(tenant)
+    path = set_active_db_path(None if tenant == "default" else tenant_db_path(tenant))
+    try:
+        yield
+    finally:
+        reset_active_db_path(path)
+        reset_active_tenant(who)
+
+
 _TENANTS_DIR = os.path.join(os.path.dirname(DB_PATH) or ".", "tenants")
 
 
@@ -186,6 +198,11 @@ CREATE TABLE IF NOT EXISTS usage_daily (
     day       TEXT NOT NULL,
     calls     INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (tenant_id, day)
+);
+CREATE TABLE IF NOT EXISTS phone_lines (
+    tenant_id  TEXT PRIMARY KEY,
+    own_number TEXT NOT NULL DEFAULT '',
+    number     TEXT UNIQUE
 );
 CREATE TABLE IF NOT EXISTS email_otps (
     email      TEXT PRIMARY KEY,
@@ -327,6 +344,46 @@ def mark_user_verified_by_email(email: str) -> str | None:
             return None
         conn.execute("UPDATE users SET verified = 1 WHERE email = ?", (email,))
         return str(row["tenant_id"])
+
+
+def phone_line(tenant_id: str) -> dict:
+    """The shop's own number, and the number bought for it that its calls are forwarded to."""
+    with _platform_connect() as conn:
+        r = conn.execute("SELECT own_number, number FROM phone_lines WHERE tenant_id = ?", (tenant_id,)).fetchone()
+    return {"ownNumber": r["own_number"], "number": r["number"] or ""} if r else {"ownNumber": "", "number": ""}
+
+
+def phone_lines() -> list[dict]:
+    with _platform_connect() as conn:
+        names = _tenant_names(conn)
+        rows = conn.execute("SELECT * FROM phone_lines ORDER BY number IS NOT NULL, rowid").fetchall()
+    return [{"tenantId": r["tenant_id"], "name": names.get(r["tenant_id"], r["tenant_id"]),
+             "ownNumber": r["own_number"], "number": r["number"] or ""} for r in rows]
+
+
+def set_own_number(tenant_id: str, own_number: str) -> None:
+    with _platform_connect() as conn:
+        conn.execute("INSERT INTO phone_lines (tenant_id, own_number) VALUES (?, ?) "
+                     "ON CONFLICT(tenant_id) DO UPDATE SET own_number = excluded.own_number", (tenant_id, own_number))
+
+
+def assign_phone_number(tenant_id: str, number: str) -> None:
+    """Give a shop the number bought for it; "" takes it back. ValueError if another shop has it."""
+    with _platform_connect() as conn:
+        taken = conn.execute("SELECT 1 FROM phone_lines WHERE number = ? AND tenant_id != ?",
+                             (number, tenant_id)).fetchone()
+        if taken:
+            raise ValueError("Ye number pehle se kisi aur dukaan ke paas hai.")
+        done = conn.execute("UPDATE phone_lines SET number = ? WHERE tenant_id = ?", (number or None, tenant_id))
+        if not done.rowcount:
+            raise LookupError("Is dukaan ne abhi apna number nahi daala hai.")
+
+
+def business_for_number(number: str) -> str | None:
+    """Whose calls arrive on this bought number."""
+    with _platform_connect() as conn:
+        r = conn.execute("SELECT tenant_id FROM phone_lines WHERE number = ?", (number,)).fetchone()
+    return r["tenant_id"] if r else None
 
 
 def check_and_bump_daily_calls(tenant_id: str, limit: int) -> tuple[bool, int]:
@@ -1109,6 +1166,16 @@ def _migrate(conn) -> None:
             (now, "Unread and answered indexes for the chat list and dashboard")
         )
         current_version = 9
+
+    if current_version < 10:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(agents)")}
+        if "answers_calls" not in cols:
+            conn.execute("ALTER TABLE agents ADD COLUMN answers_calls INTEGER NOT NULL DEFAULT 0")
+        conn.execute(
+            "INSERT INTO schema_version (version, applied_at, description) VALUES (10, ?, ?)",
+            (now, "Which agent answers phone calls")
+        )
+        current_version = 10
 
 
 def init(path: str | None = None) -> None:
@@ -2120,6 +2187,7 @@ def _row_to_agent(r) -> dict:
         "voiceId": r["voice_id"] or "",
         "facts": (r["facts"] if "facts" in r.keys() else None) or "",
         "isDefault": bool(r["is_default"]),
+        "answersCalls": bool(r["answers_calls"]),
     }
 
 
@@ -2183,6 +2251,23 @@ def save_agent(agent_id: int | None, *, documents: Sequence[PreparedDocument] = 
             _insert_kb_document(conn, agent_id, **document)
         row = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
         return _row_to_agent(row)
+
+
+def set_answers_calls(agent_id: int, on: bool) -> None:
+    """One agent at a time picks up the phone, so switching one on switches the others off."""
+    with connect() as conn:
+        if not conn.execute("SELECT 1 FROM agents WHERE id = ?", (agent_id,)).fetchone():
+            raise LookupError("Agent not found")
+        if on:
+            conn.execute("UPDATE agents SET answers_calls = (id = ?)", (agent_id,))
+        else:
+            conn.execute("UPDATE agents SET answers_calls = 0 WHERE id = ?", (agent_id,))
+
+
+def answering_agent() -> int | None:
+    with connect() as conn:
+        r = conn.execute("SELECT id FROM agents WHERE answers_calls = 1").fetchone()
+    return r["id"] if r else None
 
 
 def delete_agent(agent_id: int) -> None:

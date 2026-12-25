@@ -73,6 +73,7 @@ import mailer  # noqa: E402
 import secrets  # noqa: E402
 import kb  # noqa: E402
 import opt_out  # noqa: E402
+import phone_call  # noqa: E402
 import rag  # noqa: E402
 import recording  # noqa: E402
 import vapi  # noqa: E402
@@ -1987,11 +1988,11 @@ def voice_profile() -> dict:
 @app.get("/api/voice/library")
 async def voice_library(
     refresh: bool = False,
-    tenant_id: str = Depends(auth.require_principal),
+    _: str = Depends(auth.require_principal),
 ) -> list[dict]:
     """Ready-made and cloned voices selectable across WebCall, WhatsApp, and Agents."""
     try:
-        return await voice.library(refresh, tenant_id=tenant_id)
+        return await voice.library(refresh)
     except RuntimeError as e:
         raise HTTPException(503, str(e))
 
@@ -2962,13 +2963,17 @@ async def web_call(ws: WebSocket) -> None:
             duration_sec = time.time() - call_start_time
             await webcall_gate.gate.release_slot(session.id, client_ip, duration_sec)
         session.close_record()
-        task = asyncio.create_task(_finalize(session))
-        _finalizing.add(task)
-        task.add_done_callback(_finalizing.discard)
+        _finalize_later(session)
         _reset_tenant()
 
 
 _finalizing: set[asyncio.Task] = set()
+
+
+def _finalize_later(session) -> None:
+    task = asyncio.create_task(_finalize(session))
+    _finalizing.add(task)
+    task.add_done_callback(_finalizing.discard)
 
 _LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
@@ -3082,6 +3087,118 @@ async def _finalize(session) -> None:
         events.broadcast("call_update", {"callId": session.id, "status": "ended"})
     except Exception as e:  # noqa: BLE001
         log.warning("post-call processing failed for %s: %s", session.id, e)
+
+
+# --- phone calls (Plivo) ------------------------------------------------
+
+_INDIAN_NUMBER = re.compile(r"91[1-9]\d{9}")
+
+
+def _indian_number(raw: str) -> str:
+    number = db.normalize_phone(raw)
+    if number and not _INDIAN_NUMBER.fullmatch(number):
+        raise HTTPException(422, "10 ank ka sahi number daalein, jaise 98123 45678.")
+    return number
+
+
+@app.get("/api/phone/line")
+def phone_line() -> dict:
+    return db.phone_line(db.current_tenant())
+
+
+@app.put("/api/phone/line")
+def phone_line_save(own_number: str = Body(..., embed=True)) -> dict:
+    db.set_own_number(db.current_tenant(), _indian_number(own_number))
+    return db.phone_line(db.current_tenant())
+
+
+@app.put("/api/agents/{agent_id}/answers-calls")
+def agent_answers_calls(agent_id: int, on: bool = Body(..., embed=True)) -> dict:
+    try:
+        db.set_answers_calls(agent_id, on)
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e
+    return {"ok": True}
+
+
+@app.get("/api/admin/phone-lines", dependencies=[Depends(_owner_only)])
+def admin_phone_lines() -> dict:
+    return {"connected": phone_call.configured(), "lines": db.phone_lines()}
+
+
+@app.put("/api/admin/phone-lines/{tenant}", dependencies=[Depends(_owner_only)])
+def admin_phone_line_assign(tenant: str, number: str = Body(..., embed=True)) -> dict:
+    number = _indian_number(number)
+    if number and number == db.phone_line(tenant)["ownNumber"]:
+        raise HTTPException(422, "Ye to dukaan ka apna number hai. Yahan khareeda hua number daalein.")
+    try:
+        db.assign_phone_number(tenant, number)
+    except (ValueError, LookupError) as e:
+        raise HTTPException(409, str(e)) from e
+    return {"ok": True}
+
+
+@app.post("/api/phone/answer")
+async def phone_answer(request: Request) -> Response:
+    """Plivo asks what to do with a call. Only a shop with an agent switched on picks up."""
+    base = os.getenv("PUBLIC_URL", "").rstrip("/")
+    if not base:
+        base = f"http{'s' if auth.is_https_request(request) else ''}://{request.headers.get('host', '')}"
+    form = {k: str(v) for k, v in (await request.form()).items()}
+    if not phone_call.signed_by_plivo(base + request.url.path, form,
+                                      request.headers.get("x-plivo-signature-v3-nonce", ""),
+                                      request.headers.get("x-plivo-signature-ma-v3", "")):
+        raise HTTPException(403, "Bad signature")
+
+    def answer(xml: str, why: str) -> Response:
+        log.info("phone call %s: %s", form.get("CallUUID"), why)
+        return Response(xml, media_type="application/xml")
+
+    tenant = db.business_for_number(db.normalize_phone(form.get("To", "")))
+    if not tenant:
+        return answer(phone_call.HANG_UP, "this number belongs to no shop")
+    with db.business(tenant):
+        agent_id = db.answering_agent()
+    if not agent_id:
+        return answer(phone_call.HANG_UP, "no agent is switched on")
+    if webcall_gate.gate.active_count >= webcall_gate.MAX_CONCURRENT_WEBCALLS:
+        return answer(phone_call.HANG_UP, "all lines are busy")
+    if not db.check_and_bump_daily_calls(f"phone:{tenant}", int(os.getenv("PHONE_DAILY_CALLS") or 50))[0]:
+        return answer(phone_call.HANG_UP, "this shop's calls for today are used up")
+    caller = db.normalize_phone(form.get("From", ""))
+    # Some networks show the forwarding shop instead of the caller. Then we do not know who it is.
+    if not caller.isdigit() or caller == db.phone_line(tenant)["ownNumber"]:
+        caller = "unknown"
+    ticket = phone_call.issue_ticket(tenant, agent_id, caller)
+    return answer(phone_call.answer_xml(f"{base.replace('http', 'ws', 1)}/api/phone/stream/{ticket}"), "answered")
+
+
+@app.websocket("/api/phone/stream/{ticket}")
+async def phone_stream(ws: WebSocket, ticket: str) -> None:
+    """The caller's voice, for a call phone_answer just accepted."""
+    call = phone_call.take_ticket(ticket)
+    if not call:
+        await ws.close(code=webcall_gate.WS_CLOSE_INVALID_TICKET)
+        return
+    with db.business(call["tenant"]):
+        caller = call["caller"]
+        session = webcall.Session(call["agent_id"], caller_key=None if caller == "unknown" else caller, phone=caller)
+        if not await webcall_gate.gate.acquire_slot(session.id, "phone"):
+            await ws.close(code=webcall_gate.WS_CLOSE_SERVER_BUSY)
+            return
+        try:
+            await ws.accept()
+            session.open_record()
+            db.record_usage_event(call["tenant"], "call", "Phone call")
+            await phone_call.talk(ws, session)
+            await ws.close()  # ends the call on Plivo's side too
+        except (WebSocketDisconnect, asyncio.TimeoutError):
+            pass
+        finally:
+            # 0 seconds: phone calls have their own daily limit and must not use up the web call one.
+            await webcall_gate.gate.release_slot(session.id)
+            session.close_record()
+            _finalize_later(session)
 
 
 # --- vapi webhook -------------------------------------------------------

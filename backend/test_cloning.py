@@ -32,7 +32,7 @@ def _fake(monkeypatch, convert_ok=True):
     monkeypatch.setattr(voice, "ALLOW_EXTERNAL_TTS", True)
     monkeypatch.setattr(voice, "circuit_breaker", voice.TTSCircuitBreaker())
     monkeypatch.setattr(cloning, "missing", lambda: None)
-    monkeypatch.setattr(cloning, "enroll", lambda clips: calls.setdefault("enroll", clips) and "abc123")
+    monkeypatch.setattr(cloning, "enroll", lambda clips, _owner="": calls.setdefault("enroll", clips) and "abc123")
     monkeypatch.setattr(cloning, "delete", lambda cid: calls.setdefault("deleted", cid))
 
     def convert(base, cid, tau=0.20, text="", cache=True):
