@@ -7,7 +7,7 @@ import { Card, Waveform } from "../ui.jsx";
 import { API, getApiToken, getCsrfToken, useApi, post, put, requestResponse } from "../api.js";
 
 const PROMPTS = [
-  "Namaste! VoiceFlow clinic mein aapka swagat hai. Main aapki kaise madad kar sakta hoon?",
+  "Namaste! VoiceGuru clinic mein aapka swagat hai. Main aapki kaise madad kar sakta hoon?",
   "Aapka appointment kal subah gyarah baje confirm kar diya hai.",
   "Sorry, abhi wo item stock mein nahi hai — main aapko kal update kar dunga.",
 ];
@@ -237,7 +237,7 @@ function CloneYourVoice({ profile, onCloned }) {
   // Hindi verbs follow the speaker's gender ("sakti/sakta hoon"), so replies
   // must know who the cloned voice belongs to.
   const [consentPhrase, setConsentPhrase] = useState(
-    "Main VoiceFlow AI ko meri aawaaz clone karne aur automated WhatsApp replies va customer calls par bolne ki anumati deta hoon."
+    "Main VoiceGuru AI ko meri aawaaz clone karne aur automated WhatsApp replies va customer calls par bolne ki anumati deta hoon."
   );
   const [consentRecorded, setConsentRecorded] = useState(false);
   const [consentBlob, setConsentBlob] = useState(null);

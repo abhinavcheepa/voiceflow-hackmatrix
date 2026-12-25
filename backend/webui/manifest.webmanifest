@@ -1,6 +1,6 @@
 {
-  "name": "VoiceFlow AI",
-  "short_name": "VoiceFlow",
+  "name": "VoiceGuru AI",
+  "short_name": "VoiceGuru",
   "description": "AI voice agent dashboard",
   "id": "/app",
   "start_url": "/app",

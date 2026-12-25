@@ -1,4 +1,4 @@
-"""Doctor script for VoiceFlow end-to-end verification.
+"""Doctor script for VoiceGuru end-to-end verification.
 
 Runs local checks across Network, .env, LLM, STT, TTS, ffmpeg/PyAV, Voice Cloning,
 WhatsApp Bridge, Web-call WebSocket, and Security Sanity.
@@ -260,7 +260,7 @@ async def check_stt() -> Dict[str, Any]:
 
 async def check_tts() -> Dict[str, Any]:
     """5. TTS Edge TTS synthesis of Hindi & English sentences, byte size and playable duration."""
-    hindi_phrase = "Namaste! VoiceFlow me aapka swagat hai."
+    hindi_phrase = "Namaste! VoiceGuru me aapka swagat hai."
     en_phrase = "Hello, your appointment has been confirmed."
 
     try:
@@ -686,7 +686,7 @@ def check_cloning_deep() -> Dict[str, Any]:
 
 def main() -> int:
     print("=" * 80, flush=True)
-    print(" VoiceFlow Diagnostic Doctor — System Verification", flush=True)
+    print(" VoiceGuru Diagnostic Doctor — System Verification", flush=True)
     print("=" * 80, flush=True)
 
     if "--cloning" in sys.argv:

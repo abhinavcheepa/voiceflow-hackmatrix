@@ -1,4 +1,4 @@
-# VoiceFlow AI Backend Dockerfile
+# VoiceGuru AI Backend Dockerfile
 FROM python:3.11-slim
 
 # Prevent python from writing pyc files and buffering stdout/stderr

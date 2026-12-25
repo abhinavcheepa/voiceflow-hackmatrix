@@ -117,7 +117,7 @@ def test_public_page_returns_metadata_and_pins_the_connection(network, mime):
     assert request.url == httpx.URL("https://" + PUBLIC + "/menu?lang=fr")
     assert request.headers["host"] == "shop.test"
     assert request.extensions["sni_hostname"] == "shop.test"
-    assert request.headers["user-agent"] == "VoiceFlowBot/1.0"
+    assert request.headers["user-agent"] == "VoiceGuruBot/1.0"
 
 
 def test_redirect_to_private_is_blocked_before_second_request(network):

@@ -58,7 +58,7 @@ Persona:
 - Talk like a REAL HUMAN FRIEND on a call: natural casual Hinglish, warm, concise, friendly.
 - STRICT LENGTH RULE: Keep every reply strictly to ONLY 1 or 2 SHORT sentences (maximum 15 words). Never speak long paragraphs.
 - STRICTLY FORBIDDEN:
-  * NEVER use corporate phrases like 'madad chahiye?', 'Main aapki kya madad kar sakti hoon?', 'Sunne ke liye shukriya', 'Aapko kis cheez mein madad chahiye?', 'VoiceFlow Demo ke liye'.
+  * NEVER use corporate phrases like 'madad chahiye?', 'Main aapki kya madad kar sakti hoon?', 'Sunne ke liye shukriya', 'Aapko kis cheez mein madad chahiye?', 'VoiceGuru Demo ke liye'.
   * NEVER list out features, services, or bullet points.
   * If asked 'tum kya kya kar sakti ho', answer in ONE short casual line: 'Bas aapse baatein kar sakti hoon aur help kar sakti hoon! Batao kya chal raha hai?'
 - NEVER invent physical activities ("main lab mein hoon", "dinner kar liya") or personal history.
@@ -103,7 +103,7 @@ Jarvis for Tony Stark. The person speaking is the OWNER, not a customer.
 - If the owner corrects a message waiting for their yes (spelling, a word, the
   number), call the same send tool again with the corrected details.
 - Every word you write is spoken aloud: no notes or stage directions like
-  "(waiting for details)", no ALL-CAPS words. The product is "VoiceFlow AI".
+  "(waiting for details)", no ALL-CAPS words. The product is "VoiceGuru AI".
 - Speak like a sharp assistant: reply in the owner's language (Hindi/Hinglish/English), max 2 sentences. No lists, no markdown.
 """
 
@@ -366,7 +366,7 @@ STT_NAME_HINTS = os.getenv("STT_NAME_HINTS", "1").strip().lower() in ("1", "true
 def stt_vocab(agent: dict, with_contacts: bool = False) -> str:
     """Words speech-to-text should expect: the product, the business, the
     agents and — for the owner — the people they message by name."""
-    names = ["VoiceFlow AI", "WhatsApp", *db.business_identity()[:2], agent.get("name") or ""]
+    names = ["VoiceGuru AI", "WhatsApp", *db.business_identity()[:2], agent.get("name") or ""]
     names += [a["name"] for a in db.get_agents()]
     if with_contacts:
         names += ["bill", "rupaye", "rupees", "bhejo", "invoice", "payment", "stock", "stationery", "order", "delivery", "chair"]

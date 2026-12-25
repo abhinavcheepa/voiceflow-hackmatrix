@@ -177,7 +177,7 @@ The following corrections have been applied to `docs/voice-core/SECURITY.md`, `d
 
 ## 7. Factual Privacy Notice & External Processors Disclosure (F64)
 
-> **Notice**: **LEGAL REVIEW PENDING**. The following disclosure factually itemizes all external third-party processors utilized by VoiceFlow. VoiceFlow makes no claim that data unconditionally stays within customer-controlled environments or within India when external integrations are enabled.
+> **Notice**: **LEGAL REVIEW PENDING**. The following disclosure factually itemizes all external third-party processors utilized by VoiceGuru. VoiceGuru makes no claim that data unconditionally stays within customer-controlled environments or within India when external integrations are enabled.
 
 | Processor / Service | Operating Entity & Jurisdiction | Data Transmitted | Triggering Feature / Condition | Default State | Policy Gating Switch |
 |---|---|---|---|---|---|

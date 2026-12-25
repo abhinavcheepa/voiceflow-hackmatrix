@@ -1,14 +1,14 @@
-# VoiceFlow AI — Master Brain & System Architecture Documentation (`brain.md`)
+# VoiceGuru AI — Master Brain & System Architecture Documentation (`brain.md`)
 
 > **Comprehensive Engineering & Evolution Guide**  
-> *Project: VoiceFlow AI (HackMatrix)*  
+> *Project: VoiceGuru AI (HackMatrix)*  
 > *Document Purpose*: Project ke start se lekar ab tak jitne bhi components, engines, integrations, aur security systems build hue hain, unka complete deep-dive architecture aur operational reference.
 
 ---
 
 ## 1. Executive Overview & Core Vision
 
-**VoiceFlow AI** ek autonomous, multimodal, enterprise-grade AI Business Assistant platform hai jo businesses ko real-time voice conversations (PSTN/SIP, browser WebCall) aur messaging channels (WhatsApp) par automate karta hai.
+**VoiceGuru AI** ek autonomous, multimodal, enterprise-grade AI Business Assistant platform hai jo businesses ko real-time voice conversations (PSTN/SIP, browser WebCall) aur messaging channels (WhatsApp) par automate karta hai.
 
 Platform ka primary focus:
 1. **Ultra-Low Latency Voice (<1.5s First-Audio)**: Natural Hinglish/Hindi conversation bina lambe pauses ke.
@@ -84,7 +84,7 @@ flowchart TD
 | **Phase 6** | Security Hardening & Gatekeeper | `WebCallGate` (single-use tickets, sliding-window rate limits, daily budget protection) and WhatsApp Default-Deny allowlist gate (ISSUE-12). |
 | **Phase 7** | Opt-Out & Compliance (ISSUE-15) | TCPA/GDPR compliance keyword engine: `STOP`, `UNSUBSCRIBE`, `PAUSE` suppress auto-replies; `START` resubscribes. |
 | **Phase 8** | NVIDIA NIM & Vision Integration | Added NVIDIA NIM failover (`nvidia/nemotron-3.5-lightning-30b-a3b`) and WhatsApp multimodal bill/receipt inspection via `deepseek-ai/deepseek-v4.1-flash`. EXIF privacy stripper. |
-| **Phase 9** | Drishty Persona & Identity Guard | Enforced anti-hallucination, brevity rules (1–2 sentences, max 15 words), stripped corporate `"VoiceFlow Demo"` framing, honesty about AI identity (`"Haan, main AI hoon"`). |
+| **Phase 9** | Drishty Persona & Identity Guard | Enforced anti-hallucination, brevity rules (1–2 sentences, max 15 words), stripped corporate `"VoiceGuru Demo"` framing, honesty about AI identity (`"Haan, main AI hoon"`). |
 | **Phase 10** | WhatsApp Modern Bundle & Session Stability | Fixed breaking changes in WhatsApp Web v2.3000.x+ (`WAWebSocketModel` null crashes, `[data-ref]` QR extraction, pinned `whatsapp-web.js: 1.34.7`, watchdog relaunch loop fix). |
 | **Phase 11** | Idempotency & Split-Brain Prevention | Added `claim_pending_reply` atomic claim to eliminate duplicate sweep sends (ISSUE-13), multi-port collision launcher guard in `start.ps1`, and live dashboard runtime footer. |
 

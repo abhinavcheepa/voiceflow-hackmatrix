@@ -1,10 +1,10 @@
 # voice-core Monorepo Folder Structure & Integration Layout
 
-To maintain a clean boundary between the VoiceFlow web dashboard, backend application server, telephony adapters, and the audio microservice, `voice-core` is organized as a dedicated top-level service within the existing repository.
+To maintain a clean boundary between the VoiceGuru web dashboard, backend application server, telephony adapters, and the audio microservice, `voice-core` is organized as a dedicated top-level service within the existing repository.
 
 ```
 voiceflow-hackmatrix/
-├── backend/                             # VoiceFlow Application Server
+├── backend/                             # VoiceGuru Application Server
 │   ├── main.py                          # App entry point & HTTP router
 │   ├── brain.py                         # LLM agent reasoning & RAG
 │   ├── db.py                            # Application DB (calls, messages, CRM)

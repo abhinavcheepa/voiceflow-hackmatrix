@@ -65,7 +65,7 @@ async def create_voice(
     if (caller_supplied_consent_verified or caller_supplied_wer_score) and not trusted_service:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="consent_verified and wer_score may only be supplied by the trusted VoiceFlow backend service.",
+            detail="consent_verified and wer_score may only be supplied by the trusted VoiceGuru backend service.",
         )
 
     # Production feature flag gate (IndicVoice requires explicit trusted service verified consent)
@@ -73,7 +73,7 @@ async def create_voice(
         if not trusted_service:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="IndicVoice enrollment is restricted to the trusted VoiceFlow backend service.",
+                detail="IndicVoice enrollment is restricted to the trusted VoiceGuru backend service.",
             )
         if not consent_data.get("consent_verified"):
             raise HTTPException(

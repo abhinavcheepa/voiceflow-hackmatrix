@@ -1,7 +1,7 @@
-# Equal AI jaisa live calling assistant — VoiceFlow ke liye research aur build plan
+# Equal AI jaisa live calling assistant — VoiceGuru ke liye research aur build plan
 
 **27 November 2026 · India · Founder aur engineering team ke liye**  
-**Decision:** VoiceFlow ka pehla product existing business number par **busy / no-answer AI receptionist** hona chahiye. Owner apna number rakhega. Caller ordinary phone se call karega. Conversation humare server par chalegi. Android/iPhone app setup, alerts aur human takeover ke liye hogi. Pehla demo do SIP softphones se ban sakta hai. Public mobile number ka pilot tabhi shuru hoga jab Indian operator ke saath number, routing aur permitted use confirm ho.
+**Decision:** VoiceGuru ka pehla product existing business number par **busy / no-answer AI receptionist** hona chahiye. Owner apna number rakhega. Caller ordinary phone se call karega. Conversation humare server par chalegi. Android/iPhone app setup, alerts aur human takeover ke liye hogi. Pehla demo do SIP softphones se ban sakta hai. Public mobile number ka pilot tabhi shuru hoga jab Indian operator ke saath number, routing aur permitted use confirm ho.
 
 ## 1. Equal AI asal mein kaise chalta hai?
 
@@ -12,9 +12,9 @@
 | Kaun sunta, samajhta aur bolta hai? | Equal ki privacy policy **Ultravox/Fixie** ko real-time conversation, **Sarvam** ko Indian-language transcription/LLM, **Google Gemini** ko response generation aur **ElevenLabs** ko speech synthesis ke liye identify karti hai. Sarvam apni case study mein Saaras V3 ko majority transcription workload ka primary model batata hai. Ye vendor roles disclosed hain. Har call par chaaron ka chalna ya ek fixed execution order **publicly verified nahi hai**. [Equal privacy policy, third-party providers](https://www.myequal.ai/privacy-policy) · [Sarvam customer story](https://www.sarvam.ai/stories/equal) · [ElevenLabs customer story](https://elevenlabs.io/blog/equal-ai) |
 | Caller aur owner ko kya experience milta hai? | Assistant caller ka naam/purpose poochta hai. Owner live transcript dekh sakta hai, ongoing call take over kar sakta hai aur baad mein recording/summary review kar sakta hai. Recent updates mein language preferences, category-based muting, pause aur forwarding health check bhi hain. Ye published features hain. Latency ya uptime humne independently measure nahi ki. [How Equal works](https://www.myequal.ai/faqs/android/how-equal-ai-works/) · [Equal release notes](https://www.myequal.ai/updates) |
 | WhatsApp kis number se jata hai? | Equal ki iOS caller FAQ ek limited rollout describe karti hai: eligible saved caller ne assistant se baat ki ho to Equal apne **official business WhatsApp number** se owner ke behalf par confirmation bhej sakta hai. Owner aur caller ke opt-out controls hain. Personal WhatsApp ka remote control iske liye zaroori nahi hai. [Equal caller communication](https://www.myequal.ai/faqs/ios/caller-communication/) |
-| Kya Equal arbitrary outbound sales calls bhi karta hai? Kya uska API use karna hoga? | Android FAQ inbound screening describe karti hai. Callback, post-call suggestions aur live takeover se arbitrary outbound AI dialling ka proof nahi milta. Reviewed public product material mein consumer call-assistant ka public embedding/white-label API verify nahi hua. VoiceFlow ko apna system banane ke liye Equal account/API ki dependency nahi chahiye. [Equal Android FAQ](https://www.myequal.ai/faqs/android/how-equal-ai-works/) · [Equal product overview](https://www.myequal.ai/) |
+| Kya Equal arbitrary outbound sales calls bhi karta hai? Kya uska API use karna hoga? | Android FAQ inbound screening describe karti hai. Callback, post-call suggestions aur live takeover se arbitrary outbound AI dialling ka proof nahi milta. Reviewed public product material mein consumer call-assistant ka public embedding/white-label API verify nahi hua. VoiceGuru ko apna system banane ke liye Equal account/API ki dependency nahi chahiye. [Equal Android FAQ](https://www.myequal.ai/faqs/android/how-equal-ai-works/) · [Equal product overview](https://www.myequal.ai/) |
 
-**Public evidence ki boundary.** Carrier forwarding aur AI vendors verified hain. Equal ka SIP/PSTN supplier, number allocation ratio, PBX, takeover ka transport, internal prompts, tenant database, failure routing aur per-minute contract private hain. Neeche Asterisk, dedicated pilot number aur WebRTC takeover **VoiceFlow ke design choices** hain. Exotel ko Equal ka carrier kehne ka evidence nahi mila.
+**Public evidence ki boundary.** Carrier forwarding aur AI vendors verified hain. Equal ka SIP/PSTN supplier, number allocation ratio, PBX, takeover ka transport, internal prompts, tenant database, failure routing aur per-minute contract private hain. Neeche Asterisk, dedicated pilot number aur WebRTC takeover **VoiceGuru ke design choices** hain. Exotel ko Equal ka carrier kehne ka evidence nahi mila.
 
 ## 2. Phone par permission lene se kya milta hai?
 
@@ -28,9 +28,9 @@
 
 **Teen operating modes alag rakho.** (1) Missed/busy calls handle karni hain to conditional forwarding. (2) Har call par AI ko pehle bolna hai to unconditional forwarding ya direct business DID, phir human transfer. (3) Sirf unknown callers ko pehli ring se rokna hai aur saved contacts ko normal ring deni hai to extra contact policy aur routing chahiye. Plain busy/no-answer forwarding contact list nahi jaanti. Android role-based routing ko selected carriers par prove karo. iOS par pehle decline/no-answer mode do. Server-first mode mein VIP ko ring karane ke liye separate human endpoint chahiye. [Jio forwarding modes](https://www.jio.com/help/faq/mobile/services/hd-voice/what-are-different-types-of-call-forwarding/) · [Android screening contract](https://developer.android.com/reference/android/telecom/CallScreeningService) · [Equal iOS preferences](https://www.myequal.ai/faqs/ios/managing-calls-and-contacts)
 
-## 3. VoiceFlow ka recommended call flow
+## 3. VoiceGuru ka recommended call flow
 
-Ek wholesaler ke paas existing mobile A hai. Use pilot ke liye dedicated Indian receiving number B dete hain. B VoiceFlow ke SIP trunk par terminate hota hai. Customer hamesha A hi dial karta hai.
+Ek wholesaler ke paas existing mobile A hai. Use pilot ke liye dedicated Indian receiving number B dete hain. B VoiceGuru ke SIP trunk par terminate hota hai. Customer hamesha A hi dial karta hai.
 
 ```mermaid
 flowchart TD
@@ -38,7 +38,7 @@ flowchart TD
     N -->|Owner answers| O[Normal mobile call]
     N -->|Enabled forwarding condition| D[Indian receiving number B]
     D --> P[SIP trunk and Asterisk]
-    P --> M[VoiceFlow two-way media service]
+    P --> M[VoiceGuru two-way media service]
     M --> R[Speech recognition]
     R --> A[Shop agent, approved facts and tools]
     A --> T[Stock voice synthesis]
@@ -49,7 +49,7 @@ flowchart TD
     E --> UI[Owner dashboard and notifications]
 ```
 
-**Ek call ka example.** Customer kehta hai “Raj Traders se, bees carton chahiye, kal subah.” B ke basis par VoiceFlow sahi shop aur agent select karta hai. Agent SKU, quantity aur delivery date repeat karta hai. Authorised stock tool se availability leta hai, uncertain price hold karta hai aur **draft order** save karta hai. Owner ko item, quantity, requested delivery aur unresolved price dikhte hain. Caller ke kehne par owner join kar sakta hai. Duplicate network event se doosra order na bane, iske liye order write ko call ID + confirmed action ID se deduplicate karo.
+**Ek call ka example.** Customer kehta hai “Raj Traders se, bees carton chahiye, kal subah.” B ke basis par VoiceGuru sahi shop aur agent select karta hai. Agent SKU, quantity aur delivery date repeat karta hai. Authorised stock tool se availability leta hai, uncertain price hold karta hai aur **draft order** save karta hai. Owner ko item, quantity, requested delivery aur unresolved price dikhte hain. Caller ke kehne par owner join kar sakta hai. Duplicate network event se doosra order na bane, iske liye order write ko call ID + confirmed action ID se deduplicate karo.
 
 ### Kaunsa hissa apna hoga, kaunsa kharidna padega?
 
@@ -71,7 +71,7 @@ flowchart TD
 5. **Owner takeover.** Authenticated owner notification se app/WebRTC leg ya alag verified backup mobile ko call join karao. Human media ready hone ke baad AI mute/remove karo. Original forwarded SIM ko hi default fallback dene se forwarding loop ban sakta hai. Before-answer provider failover aur after-answer human transfer dono ke alag tests chahiye.
 6. **Call close.** Hangup/disconnect par media, streams aur bridges release karo. Summary, draft action aur consent state persist karo. Audio recording optional rakho. Post-call follow-up ko durable queue, unique action key aur receipt ke saath run karo. AI process crash ho to customer order retry se duplicate nahi hona chahiye.
 
-## 4. VoiceFlow repo mein aaj kya available hai?
+## 4. VoiceGuru repo mein aaj kya available hai?
 
 27 November ko working tree inspect kiya. Git HEAD `56b6713` tha aur kuch files par uncommitted work tha. Findings source inspection ki hain. Is research mein live carrier call ya production rollout nahi kiya.
 
@@ -89,7 +89,7 @@ flowchart TD
 1. **Shop aur number verify karo.** Owner OTP se number A verify kare, actual SIM choose kare, shop knowledge/agent set kare aur backup staff endpoint de. OTP number ownership prove karta hai. Sahi forwarding prove karne ke liye separate test call chahiye.
 2. **Dedicated number B reserve karo.** Dashboard par A, B, mode, expected ring behaviour aur disable steps clearly dikhayein. Contacts permission skip karne par bhi missed-call mode chale. Unknown-only ya VIP filtering ke liye optional selected contacts lo.
 3. **Carrier ke supported flow se activate karo.** Jio ke liye MyJio → Profile → Mobile Settings → Service Settings → Call Forwarding → Voice → type → SIM verification → B. Jio destination exceptions list karta hai, isliye B ki eligibility pehle check karo. Airtel bhi network-side forwarding document karta hai. Vi/BSNL, prepaid/postpaid, dual SIM aur roaming ko separately verify karo. DoT ne 2024 mein USSD forwarding temporary suspend karne ka direction diya tha. Isliye kisi universal dial-code ko product dependency mat banao. [Jio activation](https://www.jio.com/help/faq/mobile/services/hd-voice/how-can-i-activate-call-forwarding-service/) · [Jio deactivation](https://www.jio.com/help/faq/mobile/services/hd-voice/how-can-i-deactivate-call-forwarding-service/) · [Airtel guide](https://www.airtel.in/blog/airtel-app/call-forwarding-in-airtel/) · [DoT direction](https://www.dot.gov.in/static/uploads/2026/02/b5de3272e5a3883f735a2505eccae930.pdf)
-4. **Green sirf proof ke baad.** Doosre phone se A dial karo. Owner answer kare to ordinary call. Doosri baar decline/no-answer karo. B par correct tenant, caller audible, spoken reply audible aur summary arrival verify karo. Busy, unreachable, call waiting, voicemail collision aur second SIM ko alag log karo. Network se B tak ka redirect fail ho to VoiceFlow ko event hi nahi milega. Owner ko carrier-level missed call aur system-observed call mein difference dikhayein.
+4. **Green sirf proof ke baad.** Doosre phone se A dial karo. Owner answer kare to ordinary call. Doosri baar decline/no-answer karo. B par correct tenant, caller audible, spoken reply audible aur summary arrival verify karo. Busy, unreachable, call waiting, voicemail collision aur second SIM ko alag log karo. Network se B tak ka redirect fail ho to VoiceGuru ko event hi nahi milega. Owner ko carrier-level missed call aur system-observed call mein difference dikhayein.
 5. **Pause aur offboard.** Pause par already-forwarded caller ke liye alternate human/voicemail route rakho. Permanent disable par carrier forwarding remove karwao aur dobara test karo. B ko turant dusre shop ko reassign mat karo jab tak purane number se redirect band hona prove na ho. [Equal deactivation caveat](https://www.myequal.ai/faqs/android/assistant-setup)
 
 **Minimum data model (proposal).** `business_lines` mein verified owner number, tenant ID, unique DID, agent version, forwarding mode aur backup route. `activation_tests` mein condition, network, observed result aur last success. `call_sessions` mein provider call ID, tenant, joined legs, AI/human state aur timing. `action_outbox` mein draft, approver, recipient permission, unique delivery key aur receipt. Recording aur transcript ko separate retention deadlines aur tenant access controls do.
@@ -122,4 +122,4 @@ AI greeting ka practical example: “Namaste, main Sharma Traders ka AI assistan
 
 **Provider se written answers lene hain:** Kya forwarded mobile-to-DID inbound aur conversational AI permitted hain? Kaunse circles/networks aur destination types supported hain? Original caller ID, called DID aur diversion metadata kab preserve hote hain? Outbound mein kaunsa verified CLI dikhega? Simultaneous channels, codec, DTMF, transfer aur outage fallback ka contract kya hai? KYC per platform ya per merchant? Setup, number rental, per-leg rounding, forwarding charge aur pilot minimum kya hai? In answers ke bina phone-app download ko “live activated” status mat do.
 
-**Bottom line:** Sabse pehle ek real shop call par yeh prove karo: existing number ring hua → owner ne nahi uthaya → VoiceFlow ne sahi shop ke facts se jawab diya → caller ne quantity correct ki → owner ko ek hi sahi draft mila. Is proof ke baad Equal-style onboarding aur richer mobile UI banana justified hoga.
+**Bottom line:** Sabse pehle ek real shop call par yeh prove karo: existing number ring hua → owner ne nahi uthaya → VoiceGuru ne sahi shop ke facts se jawab diya → caller ne quantity correct ki → owner ko ek hi sahi draft mila. Is proof ke baad Equal-style onboarding aur richer mobile UI banana justified hoga.

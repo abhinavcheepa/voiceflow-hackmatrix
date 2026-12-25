@@ -215,7 +215,7 @@ async def test_voice_cloning_and_consent_lifecycle(monkeypatch):
     transport = ASGITransport(app=app)
     sample_wav = _dummy_wav_bytes(duration_sec=5.0)
     consent_wav = _dummy_wav_bytes(duration_sec=5.0)
-    consent_json = json.dumps({"text": "I hereby consent to VoiceFlow AI cloning my voice"})
+    consent_json = json.dumps({"text": "I hereby consent to VoiceGuru AI cloning my voice"})
 
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         # 1. Create voice
@@ -1788,7 +1788,7 @@ async def test_production_mode_tenant_isolation_without_test_fallback():
 
 @pytest.mark.asyncio
 async def test_consent_verified_and_wer_score_require_trusted_service(monkeypatch):
-    """Only trusted VoiceFlow backend service identity may supply consent_verified or wer_score."""
+    """Only trusted VoiceGuru backend service identity may supply consent_verified or wer_score."""
     from unittest.mock import patch
 
     monkeypatch.setattr(settings, "VOICEFLOW_SERVICE_TOKEN", "vf_trusted_service_tok_32chars_00")

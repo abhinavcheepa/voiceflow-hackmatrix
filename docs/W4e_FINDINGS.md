@@ -89,7 +89,7 @@ correct and if the daemon is running: open //./pipe/dockerDesktopLinuxEngine: Th
 - **Raw output (Before & After + LAN IP refusals)**:
   ```
   ---F145 BEFORE (STOPPED)---
-  No VoiceFlow listeners active.
+  No VoiceGuru listeners active.
 
   ---F145 AFTER (STARTED)---
   LocalAddress LocalPort OwningProcess
@@ -97,7 +97,7 @@ correct and if the daemon is running: open //./pipe/dockerDesktopLinuxEngine: Th
   127.0.0.1         5174          3016
   127.0.0.1         8000         14548
   127.0.0.1         8100         20008
-  [PASS] All active VoiceFlow listeners are strictly loopback.
+  [PASS] All active VoiceGuru listeners are strictly loopback.
 
   PORT 5174 on 10.207.137.200: REFUSED (The operation has timed out.)
   PORT 8000 on 10.207.137.200: REFUSED (The operation has timed out.)

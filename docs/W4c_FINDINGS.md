@@ -11,26 +11,26 @@
 
 ### Raw `git log --format="%h %an %ae %ad %s" -20`
 ```
-329b697 VoiceFlow Engineer dev@voiceflow.local Sun Nov 29 02:09:52 2026 +0530 docs(audit): add W4b findings report and reissued F1-F105 ledger
-58bde8d VoiceFlow Engineer dev@voiceflow.local Sun Nov 29 01:56:46 2026 +0530 Integrate OmniVoice development cloning workspace
-8397b91 VoiceFlow Engineer dev@voiceflow.local Sun Nov 29 00:49:42 2026 +0530 fix(monitor): raise telemetry ping timeout to 15s to avoid false ReadTimeout during UI poll storm
-69268e4 VoiceFlow Engineer dev@voiceflow.local Sun Nov 29 00:21:59 2026 +0530 fix(launcher): resolve uvicorn multiprocessing orphan leak and verify socket release before start
-0a468c2 VoiceFlow Engineer dev@voiceflow.local Sat Nov 28 21:31:02 2026 +0530 test(voice-core): skip real audio stt test if customer clip is purged
-13f27d8 VoiceFlow Engineer dev@voiceflow.local Sat Nov 28 21:22:11 2026 +0530 fix(w3e): reconcile compose env guard, pin gitleaks scanner, and remove unsourced provider claims
-8e262ff VoiceFlow Engineer dev@voiceflow.local Sat Nov 28 21:03:30 2026 +0530 Verify OmniVoice prompt reuse and WAV preview encoding
-6377cd5 VoiceFlow Engineer dev@voiceflow.local Sat Nov 28 20:54:55 2026 +0530 Add consented non-commercial OmniVoice cloning previews
-44caf63 VoiceFlow Engineer dev@voiceflow.local Sat Nov 28 10:47:18 2026 +0530 fix(w3d): untrack .coverage, make VOICE_PROVIDER explicit text-only, and address W3d findings
-9e63cd8 VoiceFlow Engineer dev@voiceflow.local Sat Nov 28 02:21:33 2026 +0530 feat(calling): add tenant-scoped Postgres schema and retention jobs
-b311f2d VoiceFlow Engineer dev@voiceflow.local Sat Nov 28 02:14:26 2026 +0530 docs(calling): select SIP ingress and private AudioSocket media
-238aea6 VoiceFlow Engineer dev@voiceflow.local Sat Nov 28 02:12:40 2026 +0530 docs(calling): audit inbound calling paths and verification gaps
-4ca86a3 VoiceFlow Engineer dev@voiceflow.local Fri Nov 27 16:23:10 2026 +0530 fix(remediation): W3c implementation, text degraded mode, central outbound wrapper, and F75-F84 proofs
-51ead08 VoiceFlow Engineer dev@voiceflow.local Wed Nov 25 22:22:11 2026 +0530 fix(privacy): leak enforcement, LLM host gating, dynamic provider registry, and W3b proofs (F60-F74)
-d4a345c VoiceFlow Engineer dev@voiceflow.local Wed Nov 25 20:38:36 2026 +0530 fix(privacy): customer data leak controls and local voice-core STT routing (W3)
-d4ba692 VoiceFlow Engineer dev@voiceflow.local Wed Nov 25 20:38:09 2026 +0530 fix(security): production bootstrap CLI, bind mount removal, worker heartbeat, image pinning, and documentation corrections (W2b)
-c08b091 VoiceFlow Engineer dev@voiceflow.local Tue Nov 24 18:32:46 2026 +0530 fix(security): tenant isolation with per-tenant hashed API keys and query scoping (W2)
-b634648 VoiceFlow Engineer dev@voiceflow.local Tue Nov 24 18:31:29 2026 +0530 fix(infra): compose hardening, timeout enforcement, and audit documentation (W1b)
-d424f6d VoiceFlow Engineer dev@voiceflow.local Mon Nov 23 21:51:03 2026 +0530 fix(security): audio asset indexing, migration 0003, lifespan fresh db, and production safety guards (F23-F27, F30)
-052a8a6 VoiceFlow Engineer dev@voiceflow.local Mon Nov 23 21:50:48 2026 +0530 fix(privacy): untrack audio fixtures and add gitignore rules (F22)
+329b697 VoiceGuru Engineer dev@voiceflow.local Sun Nov 29 02:09:52 2026 +0530 docs(audit): add W4b findings report and reissued F1-F105 ledger
+58bde8d VoiceGuru Engineer dev@voiceflow.local Sun Nov 29 01:56:46 2026 +0530 Integrate OmniVoice development cloning workspace
+8397b91 VoiceGuru Engineer dev@voiceflow.local Sun Nov 29 00:49:42 2026 +0530 fix(monitor): raise telemetry ping timeout to 15s to avoid false ReadTimeout during UI poll storm
+69268e4 VoiceGuru Engineer dev@voiceflow.local Sun Nov 29 00:21:59 2026 +0530 fix(launcher): resolve uvicorn multiprocessing orphan leak and verify socket release before start
+0a468c2 VoiceGuru Engineer dev@voiceflow.local Sat Nov 28 21:31:02 2026 +0530 test(voice-core): skip real audio stt test if customer clip is purged
+13f27d8 VoiceGuru Engineer dev@voiceflow.local Sat Nov 28 21:22:11 2026 +0530 fix(w3e): reconcile compose env guard, pin gitleaks scanner, and remove unsourced provider claims
+8e262ff VoiceGuru Engineer dev@voiceflow.local Sat Nov 28 21:03:30 2026 +0530 Verify OmniVoice prompt reuse and WAV preview encoding
+6377cd5 VoiceGuru Engineer dev@voiceflow.local Sat Nov 28 20:54:55 2026 +0530 Add consented non-commercial OmniVoice cloning previews
+44caf63 VoiceGuru Engineer dev@voiceflow.local Sat Nov 28 10:47:18 2026 +0530 fix(w3d): untrack .coverage, make VOICE_PROVIDER explicit text-only, and address W3d findings
+9e63cd8 VoiceGuru Engineer dev@voiceflow.local Sat Nov 28 02:21:33 2026 +0530 feat(calling): add tenant-scoped Postgres schema and retention jobs
+b311f2d VoiceGuru Engineer dev@voiceflow.local Sat Nov 28 02:14:26 2026 +0530 docs(calling): select SIP ingress and private AudioSocket media
+238aea6 VoiceGuru Engineer dev@voiceflow.local Sat Nov 28 02:12:40 2026 +0530 docs(calling): audit inbound calling paths and verification gaps
+4ca86a3 VoiceGuru Engineer dev@voiceflow.local Fri Nov 27 16:23:10 2026 +0530 fix(remediation): W3c implementation, text degraded mode, central outbound wrapper, and F75-F84 proofs
+51ead08 VoiceGuru Engineer dev@voiceflow.local Wed Nov 25 22:22:11 2026 +0530 fix(privacy): leak enforcement, LLM host gating, dynamic provider registry, and W3b proofs (F60-F74)
+d4a345c VoiceGuru Engineer dev@voiceflow.local Wed Nov 25 20:38:36 2026 +0530 fix(privacy): customer data leak controls and local voice-core STT routing (W3)
+d4ba692 VoiceGuru Engineer dev@voiceflow.local Wed Nov 25 20:38:09 2026 +0530 fix(security): production bootstrap CLI, bind mount removal, worker heartbeat, image pinning, and documentation corrections (W2b)
+c08b091 VoiceGuru Engineer dev@voiceflow.local Tue Nov 24 18:32:46 2026 +0530 fix(security): tenant isolation with per-tenant hashed API keys and query scoping (W2)
+b634648 VoiceGuru Engineer dev@voiceflow.local Tue Nov 24 18:31:29 2026 +0530 fix(infra): compose hardening, timeout enforcement, and audit documentation (W1b)
+d424f6d VoiceGuru Engineer dev@voiceflow.local Mon Nov 23 21:51:03 2026 +0530 fix(security): audio asset indexing, migration 0003, lifespan fresh db, and production safety guards (F23-F27, F30)
+052a8a6 VoiceGuru Engineer dev@voiceflow.local Mon Nov 23 21:50:48 2026 +0530 fix(privacy): untrack audio fixtures and add gitignore rules (F22)
 ```
 
 ### Commit attribution

@@ -1,8 +1,8 @@
 @echo off
-title VoiceFlow [4/4] - Voice & Brain Telemetry
+title VoiceGuru [4/4] - Voice & Brain Telemetry
 cd /d "%~dp0\.."
 echo ===============================================================================
-echo   VoiceFlow [4/4] - Voice, TTS, Brain & Telemetry Monitor
+echo   VoiceGuru [4/4] - Voice, TTS, Brain & Telemetry Monitor
 echo   Streaming live events and engine telemetry...
 echo ===============================================================================
 echo.

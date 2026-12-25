@@ -1,4 +1,4 @@
-"""RAG Evaluation and Baseline Measurement Suite for VoiceFlow AI.
+"""RAG Evaluation and Baseline Measurement Suite for VoiceGuru AI.
 
 Evaluates questions across 5 core categories in Hindi, Hinglish, and English:
 1. in_kb: Direct business facts in KB (pricing, timings, doctor fees, policies)
@@ -37,7 +37,7 @@ db.init()
 
 # Seed KB with typical Indian SMB / Clinic knowledge (synthetic dummy data only)
 SEED_KB_DOC = """
-VoiceFlow Dental & Wellness Clinic Information:
+VoiceGuru Dental & Wellness Clinic Information:
 1. Timings & Schedule:
 - The clinic is open Monday to Saturday from 9:00 AM to 8:00 PM.
 - Sunday is open only for emergency appointments from 10:00 AM to 2:00 PM.
@@ -333,7 +333,7 @@ def run_held_out_only(batch_id="batch_01", reset_lock=False):
 
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(description="VoiceFlow RAG Evaluation Suite")
+    parser = argparse.ArgumentParser(description="VoiceGuru RAG Evaluation Suite")
     parser.add_argument("--dev", action="store_true", help="Run dev set evaluation only")
     parser.add_argument("--held-out", action="store_true", help="Run held-out evaluation only (enforces single-run lock per batch)")
     parser.add_argument("--all", action="store_true", help="Run full evaluation")

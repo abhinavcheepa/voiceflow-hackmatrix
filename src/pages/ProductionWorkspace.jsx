@@ -80,7 +80,7 @@ export default function ProductionWorkspace() {
           </p>
         )}
         <p className="mt-3 text-xs text-dim">
-          To use a studio voice or speech recognizer for VoiceFlow calls and WhatsApp, select its provider in{" "}
+          To use a studio voice or speech recognizer for VoiceGuru calls and WhatsApp, select its provider in{" "}
           <Link to="/app/models" className="text-violet-soft underline">Model Engine</Link>.
         </p>
       </Card>

@@ -10,11 +10,11 @@ import whatsapp
 
 async def main():
     print("=" * 80)
-    print("        W5: LIVE TEST MESSAGE THROUGH VOICEFLOW BACKEND PIPELINE")
+    print("        W5: LIVE TEST MESSAGE THROUGH VOICEGURU BACKEND PIPELINE")
     print("=" * 80)
     
     sender_phone = "918815380060"
-    user_text = "Namaste! Mujhe VoiceFlow AI ke baare mein jaankari chahiye."
+    user_text = "Namaste! Mujhe VoiceGuru AI ke baare mein jaankari chahiye."
     
     print(f"1. Inbound Test Message:")
     print(f"   From:    {sender_phone}")

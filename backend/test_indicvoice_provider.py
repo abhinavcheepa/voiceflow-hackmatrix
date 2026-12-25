@@ -1,4 +1,4 @@
-"""Offline Phase 7 tests for VoiceFlow indicvoice backend integration & upload hardening."""
+"""Offline Phase 7 tests for VoiceGuru indicvoice backend integration & upload hardening."""
 
 from __future__ import annotations
 

@@ -20,7 +20,7 @@ MAGPIE_URL = "https://877104f7-e885-42b9-8de8-f6e4c6303969.invocation.api.nvcf.n
 
 TEST_PHRASES = [
     # Hindi phrases
-    ("Hindi 1", "hi-IN", "नमस्ते, VoiceFlow में आपका स्वागत है।"),
+    ("Hindi 1", "hi-IN", "नमस्ते, VoiceGuru में आपका स्वागत है।"),
     ("Hindi 2", "hi-IN", "आपकी अपॉइंटमेंट कल सुबह दस बजे बुक हो गई है।"),
     ("Hindi 3", "hi-IN", "क्या आप डॉक्टर से बात करना चाहते हैं या रीशेड्यूल करेंगे?"),
     ("Hindi 4", "hi-IN", "हमारा क्लिनिक रविवार को बंद रहता है।"),

@@ -61,7 +61,7 @@ export default function ModelHub() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          text: "Namaste, VoiceFlow AI mein aapka swagat hai.",
+          text: "Namaste, VoiceGuru AI mein aapka swagat hai.",
           language: "Hindi",
           provider: providerId,
         }),

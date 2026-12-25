@@ -2,7 +2,7 @@
 
 ## 1. System Overview & Context
 
-`voice-core` is an independent, enterprise-grade voice microservice purpose-built for VoiceFlow AI. VoiceFlow AI is a voice-agent and WhatsApp automation SaaS serving Indian Small & Medium Businesses (SMBs) where communication occurs across English, Hindi, and regional Indic languages/dialects (Hinglish, Marathi, Tamil, Gujarati, etc.).
+`voice-core` is an independent, enterprise-grade voice microservice purpose-built for VoiceGuru AI. VoiceGuru AI is a voice-agent and WhatsApp automation SaaS serving Indian Small & Medium Businesses (SMBs) where communication occurs across English, Hindi, and regional Indic languages/dialects (Hinglish, Marathi, Tamil, Gujarati, etc.).
 
 ### 1.1 Objectives
 1. **Self-Owned Voice Pipeline**: Transition away from third-party call orchestrators (e.g., Vapi) to an internal speech runtime spanning Speech-to-Text (STT), Text-to-Speech (TTS), and Voice Cloning.
@@ -21,7 +21,7 @@
 | **Async Worker Queue** | Offline and long-running operations: clone embedding generation, audio watermarking, speech normalization, and batch transcription. | Internal Backend VPC | Redis 7 + Celery / ARQ |
 | **Asset Storage (S3/MinIO)** | Encrypted blob storage for raw audio notes, reference samples, synthesized voice responses, and consent evidence. | Object Storage (SSE-S3 / SSE-KMS) | AWS S3 or self-hosted MinIO (Mumbai region) |
 | **Metadata Store** | ACID relational storage for tenants, voices, acoustic consent records, job states, audit logs, and provider metrics. | Internal DB Network | PostgreSQL 16 + pgvector |
-| **VoiceFlow Backend** | Business logic, agent orchestration, CRM / booking database, telephony bridge to Asterisk, and WhatsApp routing. | Private App Tier | Python FastAPI, SQLAlchemy / asyncpg |
+| **VoiceGuru Backend** | Business logic, agent orchestration, CRM / booking database, telephony bridge to Asterisk, and WhatsApp routing. | Private App Tier | Python FastAPI, SQLAlchemy / asyncpg |
 | **Asterisk PBX** | Telephony ingress/egress, SIP trunking, Asterisk REST Interface (ARI) audio channels, and ExternalMedia RTP streaming. | DMZ / Telecom VPC | Asterisk 20 LTS, PJSIP, ARI WebSocket |
 | **wa-bridge** | WhatsApp Web protocol driver and Meta Cloud API integration for text and audio notes. | Isolated Container | Node.js, Puppeteer, whatsapp-web.js |
 
@@ -55,7 +55,7 @@
                           │ WSS (ARI)          │ HTTP (HMAC)       │
                           ▼                    ▼                   ▼
                    ┌───────────────────────────────────────────────────────┐
-                   │             VoiceFlow Backend (FastAPI)               │
+                   │             VoiceGuru Backend (FastAPI)               │
                    │  (Business Logic, RAG, Allowlist Gate, Tool Engine)   │
                    └───────────────────────────┬───────────────────────────┘
                                                │

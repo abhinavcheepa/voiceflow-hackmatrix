@@ -67,7 +67,7 @@ def test_5c_vendor_model_names_never_revealed():
     assert "OpenAI" not in sanitized
     assert "NVIDIA" not in sanitized
     assert "Nemotron" not in sanitized
-    assert "VoiceFlow" in sanitized
+    assert "VoiceGuru" in sanitized
 
     groq_leak = "I am powered by Groq and Llama-3."
     sanitized_en = identity_guard.sanitize_model_output(groq_leak, agent_name="Drishty")

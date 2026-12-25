@@ -1,4 +1,4 @@
-"""Hardening test suite for VoiceFlow AI Phase 0/1.
+"""Hardening test suite for VoiceGuru AI Phase 0/1.
 
 Runs real end-to-end assertions against the FastAPI app and SQLite database:
 1. /api/calls without token -> 401; with token -> 200

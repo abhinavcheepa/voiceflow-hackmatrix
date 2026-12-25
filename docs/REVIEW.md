@@ -2,7 +2,7 @@
 
 **Audit Date**: 2026-11-22  
 **Auditor**: Staff Engineer, Security Reviewer & QA Lead  
-**Scope**: `voice-core` microservice, VoiceFlow Backend integration, data model, and voice consent lifecycle.
+**Scope**: `voice-core` microservice, VoiceGuru Backend integration, data model, and voice consent lifecycle.
 
 ---
 

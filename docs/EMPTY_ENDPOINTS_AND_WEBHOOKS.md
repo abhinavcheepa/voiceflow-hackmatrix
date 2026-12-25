@@ -1,14 +1,14 @@
-# VoiceFlow AI — Empty Endpoints & Webhooks Audit Report
+# VoiceGuru AI — Empty Endpoints & Webhooks Audit Report
 
 **Date:** 2026-10-11  
-**Project:** VoiceFlow AI (`voiceflow-ai`)  
+**Project:** VoiceGuru AI (`voiceflow-ai`)  
 **Scope:** `backend/` (FastAPI), `wa-bridge/` (Node.js Express), `asterisk/`, configuration (`.env`).
 
 ---
 
 ## 1. Executive Summary
 
-Yeh document VoiceFlow AI ke sabhi **Empty Webhooks**, **Unconfigured/Inactive Webhook URLs**, **Stubbed Tool Call Handlers**, aur **503-Blocked API Endpoints** ka complete analysis aur list provide karta hai.
+Yeh document VoiceGuru AI ke sabhi **Empty Webhooks**, **Unconfigured/Inactive Webhook URLs**, **Stubbed Tool Call Handlers**, aur **503-Blocked API Endpoints** ka complete analysis aur list provide karta hai.
 
 Is codebase me "Empty" teen categories me aate hain:
 1. **Unconfigured / Blank Webhook URLs (.env level)**: Webhooks jinke public endpoints ya tokens `.env` me empty hain.

@@ -1,4 +1,4 @@
-# Render Blueprint for VoiceFlow (single service: API + built web UI).
+# Render Blueprint for VoiceGuru (single service: API + built web UI).
 # After creating the service from this file, add your secrets in the Render
 # dashboard:  Environment  ->  "Add from .env"  (paste your local backend/.env).
 # DB_PATH below points the encrypted SQLite DB at the persistent disk, so it

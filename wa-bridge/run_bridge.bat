@@ -1,8 +1,8 @@
 @echo off
-title VoiceFlow [3/4] - WhatsApp Web Bridge (:8100)
+title VoiceGuru [3/4] - WhatsApp Web Bridge (:8100)
 cd /d "%~dp0"
 echo ===============================================================================
-echo   VoiceFlow [3/4] - WhatsApp Web Bridge (Node.js)
+echo   VoiceGuru [3/4] - WhatsApp Web Bridge (Node.js)
 echo   Bridge Port: http://127.0.0.1:8100
 echo ===============================================================================
 echo.

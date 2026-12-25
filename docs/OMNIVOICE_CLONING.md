@@ -1,4 +1,4 @@
-# OmniVoice cloning in VoiceFlow
+# OmniVoice cloning in VoiceGuru
 
 > **DEV ONLY - non-commercial model**: OmniVoice pretrained weights are licensed under **CC-BY-NC** (non-commercial): weights non-commercial; production use requires a commercial licence from the rights holders or our own weights; the architecture code is Apache-2.0. Production startup refuses `ENABLE_OMNIVOICE_PREVIEW=true` and OmniVoice routes are unmounted (`404`) when `APP_ENV=production` or `ENV=production`.
 
@@ -10,7 +10,7 @@ The same saved voice can preview any of the 646 language IDs in OmniVoice 0.2.1.
 
 ```mermaid
 flowchart TD
-    UI["Owner dashboard"] --> API["VoiceFlow backend"]
+    UI["Owner dashboard"] --> API["VoiceGuru backend"]
     WA["WhatsApp bridge"] --> API
     WEB["Browser call"] --> API
     TEL["Asterisk / Vapi events"] --> API

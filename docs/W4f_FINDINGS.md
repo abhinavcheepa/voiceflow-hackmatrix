@@ -1,4 +1,4 @@
-# VoiceFlow AI — W4f Audit Report & Canonical Ledger (F1–F158)
+# VoiceGuru AI — W4f Audit Report & Canonical Ledger (F1–F158)
 
 ## F150 — Docker Preflight
 - `docker version`: Client `29.9.2`, Server `Docker Desktop 4.97.0 (244584)`, Engine `29.9.2`, OS/Arch `linux/amd64`.
@@ -45,9 +45,9 @@
 
 ## F154 — Stricter Exposure Proof
 - `scripts/check_loopback_exposure.ps1`:
-  - Before start: `No VoiceFlow listeners active.`
-  - While running: `127.0.0.1:5174` and `127.0.0.1:8000` -> `[PASS] All active VoiceFlow listeners are strictly loopback.`
-  - After stop: `No VoiceFlow listeners active.`
+  - Before start: `No VoiceGuru listeners active.`
+  - While running: `127.0.0.1:5174` and `127.0.0.1:8000` -> `[PASS] All active VoiceGuru listeners are strictly loopback.`
+  - After stop: `No VoiceGuru listeners active.`
 - `curl.exe -v --max-time 3 http://10.98.0.200:{5174,8000,8100,8200}`: all 4 timed out (`EXIT=28`).
 - Compose published ports: `backend` (`127.0.0.1:8001:8000`), `wa-bridge` (`127.0.0.1:8100:8100`); `caddy` (`80:80`, `443:443`).
 

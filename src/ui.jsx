@@ -62,7 +62,7 @@ export function Logo({ className = "" }) {
         <LogoMark className="size-5 sm:size-6" />
       </span>
       <span className="uppercase tracking-tight leading-none">
-        <span className="font-bold text-white">VoiceFlow</span>{" "}
+        <span className="font-bold text-white">VoiceGuru</span>{" "}
         <span className="font-light text-dim">AI</span>
       </span>
     </span>

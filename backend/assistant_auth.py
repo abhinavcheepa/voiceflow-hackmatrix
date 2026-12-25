@@ -41,6 +41,7 @@ KNOWN_DEFAULTS = {
     "admin",
     "default",
     "voiceflow",
+    "voiceguru",
     "012345",
 }
 

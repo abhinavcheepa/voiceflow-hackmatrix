@@ -1,5 +1,5 @@
 # ==============================================================================
-# VoiceFlow - Local Voice Cloning Prerequisites Installer (Windows PowerShell)
+# VoiceGuru - Local Voice Cloning Prerequisites Installer (Windows PowerShell)
 # ==============================================================================
 # Installs CPU PyTorch, librosa, and OpenVoice V2 converter checkpoints.
 #
@@ -13,7 +13,7 @@
 # Windows Compatibility Note:
 #   - If installing 'openvoice' from PyPI without '--no-deps', it pulls 'pyworld'
 #     which fails with: "error: Microsoft Visual C++ 14.0 or greater is required".
-#     VoiceFlow only uses ToneColorConverter, so we install with --no-deps.
+#     VoiceGuru only uses ToneColorConverter, so we install with --no-deps.
 #   - On Python 3.12+, 'librosa' dependencies (numba, llvmlite) may require pre-built
 #     wheels. Recommended Python version: 3.10 or 3.11.
 # ==============================================================================
@@ -28,7 +28,7 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $CheckpointsDir = Join-Path $ScriptDir "openvoice\checkpoints_v2\converter"
 
 Write-Host "================================================================================" -ForegroundColor Cyan
-Write-Host " VoiceFlow Voice Cloning Installer (Windows)" -ForegroundColor Cyan
+Write-Host " VoiceGuru Voice Cloning Installer (Windows)" -ForegroundColor Cyan
 Write-Host "================================================================================" -ForegroundColor Cyan
 Write-Host "Target Folder: $CheckpointsDir" -ForegroundColor Gray
 
@@ -81,7 +81,7 @@ function Download-WithResume {
 
     $req = [System.Net.HttpWebRequest]::Create($Url)
     $req.Timeout = 60000
-    $req.UserAgent = "VoiceFlow-Cloning-Installer"
+    $req.UserAgent = "VoiceGuru-Cloning-Installer"
     if ($existingBytes -gt 0) {
         $req.AddRange($existingBytes)
     }

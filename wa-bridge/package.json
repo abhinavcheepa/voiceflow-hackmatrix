@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Connects one WhatsApp number to the VoiceFlow backend over WhatsApp Web.",
+  "description": "Connects one WhatsApp number to the VoiceGuru backend over WhatsApp Web.",
   "scripts": {
     "start": "node index.js",
     "test:contract": "node test_wa_contract.js"

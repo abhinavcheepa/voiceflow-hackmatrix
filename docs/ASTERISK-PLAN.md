@@ -21,7 +21,7 @@ it does not need rewriting:
 | Dashboard | `GET /api/calls`, `/api/stats` | Unchanged. |
 
 So the spec's instruction — *"Build Asterisk as the telephony adapter for the
-existing Voice Flow AI system, do not create a second AI platform"* — is already
+existing Voice Guru AI system, do not create a second AI platform"* — is already
 satisfied structurally. What's missing is the adapter itself.
 
 ---

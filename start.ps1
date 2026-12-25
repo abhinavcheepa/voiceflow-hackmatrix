@@ -7,7 +7,7 @@ param(
 )
 
 # ==============================================================================
-# VoiceFlow AI - 1-Click Master Launcher (4 Separate Terminals)
+# VoiceGuru AI - 1-Click Master Launcher (4 Separate Terminals)
 # Starts Backend, Frontend, WhatsApp Bridge, and Voice/TTS/Brain Engine
 # ==============================================================================
 
@@ -47,7 +47,7 @@ function Kill-ProcessTree($procId) {
 }
 
 function Stop-Ours {
-    Write-Host 'Stopping all VoiceFlow AI processes & ports (8000, 5174, 8100)...' -ForegroundColor Yellow
+    Write-Host 'Stopping all VoiceGuru AI processes & ports (8000, 5174, 8100)...' -ForegroundColor Yellow
 
     # 1. Kill by listening ports & resolve orphaned spawn children
     $ports = @(8000, 8001, 5174, 8100)
@@ -102,7 +102,7 @@ function Stop-Ours {
     } catch {
         # Fallback without WMI/CIM if permissions restricted
         Get-Process python, node -ErrorAction SilentlyContinue | Where-Object {
-            $_.MainWindowTitle -like '*VoiceFlow*'
+            $_.MainWindowTitle -like '*VoiceGuru*'
         } | Stop-Process -Force -ErrorAction SilentlyContinue
     }
 
@@ -134,7 +134,7 @@ function Stop-Ours {
         return $false
     }
 
-    Write-Host 'All VoiceFlow services stopped cleanly.' -ForegroundColor Green
+    Write-Host 'All VoiceGuru services stopped cleanly.' -ForegroundColor Green
     return $true
 }
 
@@ -147,7 +147,7 @@ if ($Stop) {
 # -- Preflight Checks ----------------------------------------------------------
 Write-Host ''
 Write-Host '================================================================================' -ForegroundColor Cyan
-Write-Host '               VOICEFLOW AI -- 1-CLICK ALL-SYSTEM LAUNCHER                      ' -ForegroundColor Cyan
+Write-Host '               VOICEGURU AI -- 1-CLICK ALL-SYSTEM LAUNCHER                      ' -ForegroundColor Cyan
 Write-Host '================================================================================' -ForegroundColor Cyan
 
 if (-not (Test-Path $envFile)) {
@@ -164,7 +164,7 @@ if (-not (Test-Path $python)) {
 # Clean existing ports
 $stopped = Stop-Ours
 if (-not $stopped) {
-    Write-Host "`n[FATAL] Unable to stop existing services on VoiceFlow ports. Exiting." -ForegroundColor Red
+    Write-Host "`n[FATAL] Unable to stop existing services on VoiceGuru ports. Exiting." -ForegroundColor Red
     exit 3
 }
 

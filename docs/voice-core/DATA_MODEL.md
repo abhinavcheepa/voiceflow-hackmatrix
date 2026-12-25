@@ -184,7 +184,7 @@ To transition from the current development SQLite (`backend/voiceflow.db`) to th
 ### Phase 1: Dual-Write Compatibility & DB Abstraction
 1. Create `backend/alembic/` configuration targeting PostgreSQL DSN.
 2. Maintain table mapping:
-   - Existing `conversations` and `messages` remain in VoiceFlow DB.
+   - Existing `conversations` and `messages` remain in VoiceGuru DB.
    - `voices`, `voice_consents`, `audio_assets`, and `provider_calls` are managed inside `voice-core`.
 3. Provide an Alembic migration script `0001_voice_core_baseline.py` applying the DDL above.
 

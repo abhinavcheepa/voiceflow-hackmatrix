@@ -1,4 +1,4 @@
-name: VoiceFlow Security & Tests
+name: VoiceGuru Security & Tests
 
 on:
   push:

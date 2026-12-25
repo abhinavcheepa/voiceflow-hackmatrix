@@ -1,4 +1,4 @@
-"""VoiceFlow AI — Live Voice, TTS, Brain & System Engine Monitor.
+"""VoiceGuru AI — Live Voice, TTS, Brain & System Engine Monitor.
 Runs in Terminal 4 to provide real-time telemetry for voice synthesis,
 LLM reasoning turns, speech-to-text, and system health.
 """
@@ -24,7 +24,7 @@ BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000")
 def print_banner():
     os.system("cls" if os.name == "nt" else "clear")
     print("=" * 85)
-    print("  VOICEFLOW AI — VOICE, TTS & BRAIN ENGINE TELEMETRY [TERMINAL 4/4]")
+    print("  VOICEGURU AI — VOICE, TTS & BRAIN ENGINE TELEMETRY [TERMINAL 4/4]")
     print("=" * 85)
     print(f"  * Backend Target : {BACKEND_URL}")
     print(f"  * Primary LLM    : {os.getenv('CHAT_MODEL', 'openai/gpt-oss-20b')}")
