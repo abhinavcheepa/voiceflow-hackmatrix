@@ -1,5 +1,7 @@
 # VoiceFlow ka ₹0 hosting plan
 
+> Ye purana plan hai. Server lagane ke liye [SERVER-SETUP.md](SERVER-SETUP.md) dekho.
+
 **30 November 2026.** Pilot ki duration activation se 30 din hai. Ek owner, ek linked WhatsApp account aur low demo traffic assume kiya hai. Public deployment abhi pending hai.
 
 **Card-free pilot.** MilesWeb India 30 din ka ₹0 Ubuntu-compatible VPS advertise karta hai. Site par trial button paid plans par le gaya. Sales chat se free activation link manga hai. Sirf ₹0 trial activate hone par deploy karo. Isi VM par Caddy, frontend, FastAPI, persistent SQLite aur WhatsApp ka linked Chromium browser chalenge. [Trial aur expiry terms](https://www.milesweb.in/hosting/cloud-hosting/free-cloud-vps)

@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs, { existsSync } from "node:fs";
+import path from "node:path";
 
 export function isPidAlive(pid) {
   if (!pid || isNaN(pid) || pid <= 0) return false;
@@ -11,6 +12,17 @@ export function isPidAlive(pid) {
   }
 }
 
+/** Process numbers start again in a new container, so on Linux a live one counts only if it is a browser on this profile. */
+function holdsProfile(pid, dir) {
+  if (!isPidAlive(pid)) return false;
+  if (process.platform !== "linux") return true;
+  try {
+    return fs.readFileSync(`/proc/${pid}/cmdline`, "utf-8").includes(path.resolve(dir));
+  } catch {
+    return false;
+  }
+}
+
 export function cleanStaleLocks(dir, logFn = console.log) {
   if (!existsSync(dir)) return;
   const targetDir = `${dir}/session`;
@@ -19,11 +31,13 @@ export function cleanStaleLocks(dir, logFn = console.log) {
   const lockFiles = ["SingletonLock", "SingletonCookie", "SingletonSocket"];
   for (const name of lockFiles) {
     const lockPath = `${targetDir}/${name}`;
-    if (!existsSync(lockPath)) continue;
+    // Chrome's Linux lock is a link to a file that never exists, so existsSync() cannot see it.
+    const stat = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+    if (!stat) continue;
 
     let pid = null;
     try {
-      if (fs.lstatSync(lockPath).isSymbolicLink()) {
+      if (stat.isSymbolicLink()) {
         const link = fs.readlinkSync(lockPath);
         const match = link.match(/(\d+)\s*$/);
         if (match) pid = parseInt(match[1], 10);
@@ -34,7 +48,7 @@ export function cleanStaleLocks(dir, logFn = console.log) {
       }
     } catch (_) {}
 
-    if (pid !== null && isPidAlive(pid)) {
+    if (pid !== null && holdsProfile(pid, targetDir)) {
       logFn(`[cleanStaleLocks] Active process (PID: ${pid}) owns lock ${name}; keeping lock.`);
       continue;
     }
