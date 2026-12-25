@@ -24,9 +24,11 @@ from urllib.parse import quote
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from fastapi import HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
+import activity
 import db
 
 log = logging.getLogger("voiceflow.auth")
@@ -131,6 +133,12 @@ def _persistent_media_key() -> bytes:
         return key
     except Exception:
         return _EPHEMERAL_MEDIA_KEY
+
+
+def visitor_id(ip: str, agent: str) -> str:
+    """The same phone or computer for one day, without keeping its address."""
+    seen = f"visitor|{db._usage_day()}|{ip}|{agent}".encode()
+    return hmac.new(_media_signing_key(), seen, hashlib.sha256).hexdigest()[:16]
 
 
 def _media_signing_key() -> bytes:
@@ -526,6 +534,16 @@ class TokenAuthMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
     async def _run(self, record, request, call_next):
+        """Serve the request, then save what the business did for the owner's admin panel."""
+        response = await self._serve(record, request, call_next)
+        if record and record.get("role") != "customer" and response.status_code < 400:
+            did = activity.label(request.method, getattr(request.scope.get("route"), "path", ""))
+            if did:
+                tenant = str(record.get("tenant_id") or "default")
+                await run_in_threadpool(db.record_usage_event, tenant, "action", did, 0)
+        return response
+
+    async def _serve(self, record, request, call_next):
         """Serve the request against the session's OWN tenant DB (physical isolation).
         A missing/default/customer tenant falls back to the default DB file."""
         tenant = ""

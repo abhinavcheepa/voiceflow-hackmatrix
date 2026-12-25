@@ -418,17 +418,45 @@ CREDIT_RATE_INR = 1.0
 
 
 def record_usage_event(tenant_id: str, kind: str, feature: str, credits: int | None = None) -> None:
-    """Log one usage event for a business (keyed by its real tenant_id)."""
+    """Log one usage event for a business (keyed by its real tenant_id). Never raises: the user's work comes first."""
     tenant_id = (tenant_id or "default").strip() or "default"
     kind = (kind or "feature").strip() or "feature"
     feature = ((feature or kind).strip()[:60]) or kind
     if credits is None:
         credits = CREDIT_WEIGHTS.get(kind, 1)
-    with _platform_connect() as conn:
-        conn.execute(
-            "INSERT INTO usage_events (tenant_id, kind, feature, credits, ts) VALUES (?,?,?,?,?)",
-            (tenant_id, kind, feature, int(credits), datetime.now(timezone.utc).isoformat()),
-        )
+    try:
+        with _platform_connect() as conn:
+            conn.execute(
+                "INSERT INTO usage_events (tenant_id, kind, feature, credits, ts) VALUES (?,?,?,?,?)",
+                (tenant_id, kind, feature, int(credits), datetime.now(timezone.utc).isoformat()),
+            )
+    except _dbdriver.Error as e:
+        log.warning("usage event not saved: %s", e)
+
+
+# shortcut: stops counting new visitors at this many a day, so a flood cannot fill the disk; raise it with real traffic
+VISITORS_PER_DAY = 5000
+
+
+def record_visit(visitor: str, page: str) -> None:
+    """Log a page opened by someone who may have no login: once per visitor, page and day. Never raises."""
+    today = f"visitor:{_usage_day()}:"
+    try:
+        with _platform_connect() as conn:
+            known = conn.execute("SELECT feature FROM usage_events WHERE tenant_id = ?", (today + visitor,)).fetchall()
+            if page in [r["feature"] for r in known]:
+                return
+            if not known and _visitors(conn, today) >= VISITORS_PER_DAY:
+                return
+            conn.execute("INSERT INTO usage_events (tenant_id, kind, feature, credits, ts) VALUES (?, 'visit', ?, 0, ?)",
+                         (today + visitor, page, datetime.now(timezone.utc).isoformat()))
+    except _dbdriver.Error as e:
+        log.warning("visit not saved: %s", e)
+
+
+def _visitors(conn, prefix: str) -> int:
+    return conn.execute("SELECT COUNT(DISTINCT tenant_id) FROM usage_events WHERE tenant_id GLOB ?",
+                        (prefix + "*",)).fetchone()[0]
 
 
 def _tenant_names(conn) -> dict:
@@ -438,30 +466,42 @@ def _tenant_names(conn) -> dict:
     return names
 
 
-def admin_usage_summary(days: int = 30) -> dict:
+def admin_usage_summary(days: int = 30, recent_rows: int = 40) -> dict:
     """Cross-tenant credits/cost/feature rollup for the owner's admin dashboard."""
     days = max(1, min(int(days or 30), 365))
     since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     with _platform_connect() as conn:
         names = _tenant_names(conn)
+        accounts = {r["tenant_id"]: r for r in conn.execute("SELECT tenant_id, verified, created_at FROM users")}
+        last_seen = dict(conn.execute(
+            "SELECT tenant_id, MAX(ts) FROM usage_events WHERE kind != 'visit' GROUP BY tenant_id").fetchall())
+        visitors = [dict(r) for r in conn.execute(
+            "SELECT substr(tenant_id, 9, 10) AS day, COUNT(DISTINCT tenant_id) AS n FROM usage_events "
+            "WHERE kind = 'visit' GROUP BY day ORDER BY day DESC LIMIT ?", (days,))]
         grouped = conn.execute(
-            "SELECT tenant_id, feature, SUM(credits) AS credits, COUNT(*) AS n "
-            "FROM usage_events WHERE ts >= ? GROUP BY tenant_id, feature",
+            "SELECT tenant_id, feature, SUM(credits) AS credits, SUM(kind = 'feature') AS pages "
+            "FROM usage_events WHERE ts >= ? AND kind != 'visit' GROUP BY tenant_id, feature",
             (since,),
         ).fetchall()
         recent = conn.execute(
             "SELECT tenant_id, kind, feature, credits, ts FROM usage_events "
-            "ORDER BY id DESC LIMIT 40"
+            "ORDER BY id DESC LIMIT ?", (recent_rows,)
         ).fetchall()
 
-    per_user: dict = {}
+    per_user: dict = {
+        t: {"tenant_id": t, "name": names.get(t, t), "credits": 0, "pages": 0, "last_seen": last_seen.get(t),
+            "joined": accounts[t]["created_at"] if t in accounts else None,
+            "verified": bool(accounts[t]["verified"]) if t in accounts else True, "_feat": {}}
+        for t in {**accounts, **last_seen}
+    }
     per_feature: dict = {}
     for r in grouped:
-        t, f, c = r["tenant_id"], r["feature"], int(r["credits"] or 0)
-        u = per_user.setdefault(t, {"tenant_id": t, "name": names.get(t, t), "credits": 0, "_feat": {}})
+        f, c, u = r["feature"], int(r["credits"] or 0), per_user[r["tenant_id"]]
         u["credits"] += c
-        u["_feat"][f] = u["_feat"].get(f, 0) + c
-        per_feature[f] = per_feature.get(f, 0) + c
+        u["pages"] += r["pages"]
+        if c:  # an action saved without credits is history, not a page people like
+            u["_feat"][f] = u["_feat"].get(f, 0) + c
+            per_feature[f] = per_feature.get(f, 0) + c
 
     users = []
     for u in per_user.values():
@@ -469,15 +509,15 @@ def admin_usage_summary(days: int = 30) -> dict:
         u["cost_inr"] = round(u["credits"] * CREDIT_RATE_INR, 2)
         u.pop("_feat", None)
         users.append(u)
-    users.sort(key=lambda x: x["credits"], reverse=True)
+    users.sort(key=lambda x: (x["last_seen"] or "", x["joined"] or ""), reverse=True)
 
     top_features = sorted(
         ({"feature": k, "credits": v} for k, v in per_feature.items()),
         key=lambda x: x["credits"], reverse=True,
     )
     recent_out = [
-        {"name": names.get(r["tenant_id"], r["tenant_id"]), "kind": r["kind"],
-         "feature": r["feature"], "credits": r["credits"], "ts": r["ts"]}
+        {"name": "Visitor" if r["kind"] == "visit" else names.get(r["tenant_id"], r["tenant_id"]),
+         "kind": r["kind"], "feature": r["feature"], "credits": r["credits"], "ts": r["ts"]}
         for r in recent
     ]
     return {
@@ -490,7 +530,43 @@ def admin_usage_summary(days: int = 30) -> dict:
             "credits": sum(u["credits"] for u in users),
             "cost_inr": round(sum(u["cost_inr"] for u in users), 2),
             "users": len(users),
+            "visitors_today": next((v["n"] for v in visitors if v["day"] == _usage_day()), 0),
         },
+        "visitors": visitors,
+    }
+
+
+STORED = {
+    "Calls": "calls", "WhatsApp chats": "conversations", "WhatsApp messages": "messages", "Contacts": "contacts",
+    "Bookings": "bookings", "Bills": "bills", "Stock ki cheezein": "stock", "Agents": "agents",
+    "Agent ki jaankari": "kb_docs", "Campaigns": "campaigns", "Awaaz ki files": "cloned_audios",
+    "Seekhe hue jawab": "learned_answers",
+}
+
+
+def admin_user_history(tenant_id: str, rows: int = 200) -> dict | None:
+    """One business for the owner's admin panel: pages opened, how much is stored, the newest events.
+
+    Counts only: what its customers said or wrote stays in the business's own login.
+    """
+    with _platform_connect() as conn:
+        user = conn.execute("SELECT username, email, verified, created_at FROM users WHERE tenant_id = ?",
+                            (tenant_id,)).fetchone()
+        if not user and tenant_id != "default":
+            return None
+        pages = conn.execute("SELECT feature, COUNT(*) AS n FROM usage_events WHERE tenant_id = ? AND kind = 'feature' "
+                             "GROUP BY feature ORDER BY n DESC", (tenant_id,)).fetchall()
+        events = conn.execute("SELECT id, kind, feature, ts FROM usage_events WHERE tenant_id = ? "
+                              "ORDER BY id DESC LIMIT ?", (tenant_id, rows)).fetchall()
+    stored = []
+    if tenant_id == "default" or os.path.exists(tenant_db_path(tenant_id)):
+        with business(tenant_id), connect() as conn:
+            stored = [{"label": label, "count": conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]}
+                      for label, table in STORED.items()]
+    return {
+        "name": user["username"] if user else "Owner (you)", "email": user["email"] if user else "",
+        "verified": bool(user["verified"]) if user else True, "joined": user["created_at"] if user else None,
+        "pages": [dict(r) for r in pages], "stored": stored, "events": [dict(r) for r in events],
     }
 
 
@@ -2906,6 +2982,17 @@ def delete_conversation(conversation_id: int) -> None:
         norm = normalize_phone(row["phone"])
         if norm:
             _invalidate_tone_cache(norm, row["tenant_id"])
+
+
+def delete_all_conversations(tenant_id: str) -> int:
+    """Delete every saved chat of one business and the tone learned from them, all or nothing."""
+    mine = "COALESCE(tenant_id, 'default') = ?"
+    with connect() as conn:
+        conn.execute(f"DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE {mine})", (tenant_id,))
+        conn.execute(f"DELETE FROM contact_styles WHERE {mine}", (tenant_id,))
+        deleted = conn.execute(f"DELETE FROM conversations WHERE {mine}", (tenant_id,)).rowcount
+    _invalidate_tone_cache(None, tenant_id)
+    return deleted
 
 
 def delete_message(conversation_id: int, message_id: int) -> bool:

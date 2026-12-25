@@ -293,6 +293,8 @@ def auth_login(payload: LoginRequest, request: Request, response: Response) -> d
                 429, "Bahut baar galat koshish. Thodi der baad try karein.",
                 headers={"Retry-After": str(lockout)},
             )
+        if user:
+            db.record_usage_event(str(user["tenant_id"]), "account", "Login nahi hua: galat password", 0)
         # Deliberately vague (don't reveal which of the two is wrong).
         raise HTTPException(401, detail={"field": "both", "message": "Email/username ya password galat hai"})
 
@@ -303,6 +305,7 @@ def auth_login(payload: LoginRequest, request: Request, response: Response) -> d
     tenant = str(user["tenant_id"])
     if tenant != "default":
         db.ensure_tenant_db(tenant)  # make sure this business's own workspace file exists
+    db.record_usage_event(tenant, "account", "Login kiya", 0)
     tok, csrf_tok, ttl = auth.issue_session(tenant)
     _set_session_cookies(response, request, tok, csrf_tok, ttl)
     return {
@@ -364,6 +367,7 @@ def auth_signup(payload: SignupRequest, request: Request, response: Response) ->
     otp_on = mailer.otp_enabled()
     if not db.create_user(email, username, pw_hash, tenant, verified=0 if otp_on else 1):
         raise HTTPException(409, detail={"field": "email", "message": "Account pehle se mojood hai"})
+    db.record_usage_event(tenant, "account", "Account banaya", 0)
 
     if otp_on:
         code = f"{secrets.randbelow(1000000):06d}"
@@ -411,6 +415,7 @@ def auth_verify_otp(payload: VerifyOtpRequest, request: Request, response: Respo
     auth.clear_login_failures(rl_key)
     if not tenant:
         raise HTTPException(400, detail={"field": "code", "message": "Account nahi mila"})
+    db.record_usage_event(tenant, "account", "Email verify kiya", 0)
     if tenant != "default":
         db.ensure_tenant_db(tenant)
     tok, csrf_tok, ttl = auth.issue_session(tenant)
@@ -487,6 +492,7 @@ def auth_google(payload: GoogleLoginRequest, request: Request, response: Respons
         raise HTTPException(403, "This Google account is not an authorised owner.")
 
     auth.clear_login_failures(rl_key)
+    db.record_usage_event(tenant, "account", "Google se login kiya", 0)
     tok, csrf_tok, ttl = auth.issue_session(tenant)
     _set_session_cookies(response, request, tok, csrf_tok, ttl)
     return {"authenticated": True, "sessionToken": tok, "csrfToken": csrf_tok,
@@ -1700,11 +1706,18 @@ async def whatsapp_sync(request: Request, tasks: BackgroundTasks, chats: int = B
 
 
 @app.post("/api/whatsapp/logout")
-async def whatsapp_logout(tenant_id: str = Depends(auth.require_principal)) -> dict:
+async def whatsapp_logout(
+    delete_chats: bool = Body(False, embed=True), tenant_id: str = Depends(auth.require_principal)
+) -> dict:
     if whatsapp.PROVIDER != "web":
         raise HTTPException(400, "Only the WhatsApp Web provider can log out")
-    await whatsapp_web.logout()
-    return {"ok": True}
+    try:
+        unlinked = await whatsapp_web.logout()
+    except Exception as e:
+        log.warning("WhatsApp logout failed: %s", e)
+        raise HTTPException(502, "WhatsApp unlink nahi hua, dobara koshish karein. Chats nahi hataye gaye.")
+    deleted = await asyncio.to_thread(db.delete_all_conversations, tenant_id) if delete_chats else 0
+    return {"ok": True, "unlinked": unlinked, "chats_deleted": deleted}
 
 
 @app.post("/api/whatsapp/pair")
@@ -2579,9 +2592,18 @@ def track_usage(feature: str = Body("", embed=True), kind: str = Body("feature",
 
 
 @app.get("/api/admin/usage", dependencies=[Depends(_admin_panel_only)])
-def admin_usage(days: int = 30) -> dict:
+def admin_usage(days: int = 30, recent: int = Query(40, ge=1, le=20000)) -> dict:
     """Cross-tenant credits / cost / feature rollup. Owner ('default') only."""
-    return db.admin_usage_summary(days)
+    return db.admin_usage_summary(days, recent)
+
+
+@app.get("/api/admin/users/{tenant}", dependencies=[Depends(_admin_panel_only)])
+def admin_user(tenant: str, rows: int = Query(200, ge=1, le=20000)) -> dict:
+    """What one business did, newest first."""
+    found = db.admin_user_history(tenant, rows)
+    if not found:
+        raise HTTPException(404, "Ye account nahi mila")
+    return found
 
 
 @app.get("/api/admin/latency", dependencies=[Depends(_admin_panel_only)])
@@ -2910,6 +2932,8 @@ async def web_call(ws: WebSocket) -> None:
     call_start_time = time.time()
     frame_times: list[float] = []
     session.open_record()
+    if login:
+        db.record_usage_event(tenant, "call", "Assistant se baat ki" if assistant else "Web call ki")
     await ws.send_json(
         {"type": "connected", "callId": session.id, "agent": session.agent.get("name", "")}
     )
@@ -3391,12 +3415,18 @@ if os.path.isdir(_WEBUI):
     if os.path.isdir(_assets_dir):
         app.mount("/assets", BuiltFiles(directory=_assets_dir), name="assets")
 
+    _PAGES = {"app": "App khola", "me": "Customer page khola"}
+
     @app.get("/{full_path:path}")
-    def _serve_spa(full_path: str):
+    def _serve_spa(full_path: str, request: Request):
         # Real API 404s stay 404; everything else falls back to the SPA shell.
         if full_path.startswith("api/") or full_path == "health":
             return JSONResponse({"detail": "Not Found"}, status_code=404)
         target = os.path.normpath(os.path.join(_WEBUI, full_path))
         if full_path and target.startswith(_WEBUI + os.sep) and os.path.isfile(target):
             return FileResponse(target)
+        agent = request.headers.get("user-agent", "")
+        if "Mozilla" in agent and not re.search("bot|crawl|spider", agent, re.I) and not _from_this_computer(request):
+            db.record_visit(auth.visitor_id(webcall_gate.get_real_client_ip(request), agent),
+                            _PAGES.get(full_path.split("/")[0], "Website ka pehla page"))
         return FileResponse(os.path.join(_WEBUI, "index.html"), headers={"Cache-Control": "no-cache"})

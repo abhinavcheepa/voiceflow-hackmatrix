@@ -271,7 +271,14 @@ client.on("auth_failure", (m) => {
   console.error("Auth failed:", m);
 });
 
+let loggingOut = false; // the owner unlinked this number: it must not bring itself back
+let phoneUnlinked = false;
+
 client.on("disconnected", (reason) => {
+  if (loggingOut) {
+    if (reason === "LOGOUT") phoneUnlinked = true;
+    return;
+  }
   linkedAt = 0;
   history.setConnected(false);
   state.me = null;
@@ -358,6 +365,7 @@ async function killBrowser() {
  * straight to the log file, so the replacement keeps logging even detached.
  */
 async function relaunch(why) {
+  if (loggingOut) return;
   log(`Relaunching in a fresh process (${why})`);
 
   // Leave nothing behind for the replacement to trip over: a surviving Chrome
@@ -391,7 +399,7 @@ const READY_GRACE_MS = 120_000;
 let initStartedAt = Date.now();
 
 async function recover(why) {
-  if (recovering) return;
+  if (recovering || loggingOut) return;
 
   // Hard cap: once we hit needs_qr, never auto-recover again. The owner must
   // click "Unlink" in the dashboard and re-scan. This prevents the 32-restart
@@ -426,7 +434,7 @@ async function recover(why) {
   }
 
   // Check again after back-off: a parallel trigger could have flipped needs_qr.
-  if (state.status === "needs_qr") {
+  if (loggingOut || state.status === "needs_qr") {
     recovering = false;
     return;
   }
@@ -874,19 +882,30 @@ app.post("/logout", async (req, res) => {
   // explicitly passes ?wipe=true (dashboard "Unlink" button). A plain
   // /logout (e.g. from a restart script) disconnects the socket cleanly
   // WITHOUT deleting the session directory, so the next start re-uses it.
+  // Either way this worker ends: the manager has given its slot away.
   const wipe = req.query.wipe === "true";
+  const session = `${SESSION_DIR}/session`;
+  loggingOut = true;
+  history.setConnected(false);
+  log(wipe ? "[logout] unlinking the number and deleting its session" : "[logout] stopping, session preserved");
+  res.on("finish", () => setTimeout(() => process.exit(0), 500));
   if (wipe) {
-    log("[logout] wipe=true — calling client.logout() which will delete the session directory");
-    await client.logout().catch((e) => log("[logout] logout() error:", e.message));
-  } else {
-    log("[logout] wipe not requested — destroying socket only, session preserved");
-    await client.destroy().catch((e) => log("[logout] destroy() error:", e.message));
+    await withTimeout(client.logout(), 20_000, "logout")
+      .then(() => { phoneUnlinked = true; })
+      .catch((e) => log("[logout] logout() error:", e.message));
+  }
+  await killBrowser().catch(() => {});
+  try {
+    // logout() deletes this too, but fails on Windows while Chrome still holds a file.
+    if (wipe) fs.rmSync(session, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  } catch (e) {
+    log("[logout] session not deleted:", e.message);
+    return res.status(500).json({ error: "session not deleted" });
   }
   state.status = "disconnected";
   state.me = null;
   clearPairing();
-  history.setConnected(false);
-  res.json({ ok: true, wiped: wipe });
+  res.json({ ok: true, wiped: wipe, unlinked: phoneUnlinked });
 });
 
 /**
