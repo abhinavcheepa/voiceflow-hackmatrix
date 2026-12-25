@@ -437,10 +437,12 @@ def check_webcall() -> Dict[str, Any]:
     from starlette.testclient import TestClient
     import main
     import brain
+    import webcall
 
     brain._pool = None
 
     client = TestClient(main.app)
+    unsaved = webcall.diagnostic.set(True)
     try:
         r = client.get("/api/web-call/ticket", headers={"Origin": "http://localhost:5174"})
         if r.status_code != 200:
@@ -518,6 +520,8 @@ def check_webcall() -> Dict[str, Any]:
             "message": f"WebSocket turn failed{code_str}: {e}",
             "fix": "Check ALLOWED_ORIGINS, ticket validation, and audio format requirements in webcall.py.",
         }
+    finally:
+        webcall.diagnostic.reset(unsaved)
 
 
 def check_security() -> Dict[str, Any]:

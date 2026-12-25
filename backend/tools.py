@@ -1040,7 +1040,7 @@ def _recent_activity(args: dict, ctx: dict) -> str:
                 for c in db.get_calls(5)]
     elif kind == "whatsapp":
         rows = [f"{c['name']} ({c['phone']}): {c['last']} — {c['time']}, {c['unread']} unread"
-                for c in db.get_conversations()[:5]]
+                for c in db.get_conversations(summary=True)[:5]]
     else:
         rows = [f"{s['name']}: {s['quantity']} {s['unit']} left (min {s['minStock']})"
                 for s in db.get_stock_items() if s["lowStock"]]

@@ -23,7 +23,7 @@ RAG_CACHE_TTL = int(os.getenv("RAG_CACHE_TTL", "300"))
 RAG_MAX_CACHE_SIZE = 256
 
 # T0 In-Memory Cache: (agent_id, normalized_query, language) -> (answer, citations, tier, timestamp)
-_RAG_CACHE: dict[tuple[int, str, str], tuple[dict[str, Any], float]] = {}
+_RAG_CACHE: dict[tuple[str, int, str, str], tuple[dict[str, Any], float]] = {}
 
 # ---------------------------------------------------------------------------
 # Router Keywords (Business vs General)
@@ -398,7 +398,8 @@ def answer_query(
     # -----------------------------------------------------------------------
     # T0 Cache: Normalized-query LRU with TTL
     # -----------------------------------------------------------------------
-    cache_key = (agent_id, clean_q, language)
+    # Agent ids repeat across businesses: each has its own DB file.
+    cache_key = (db.current_db_path(), agent_id, clean_q, language)
     now = time.time()
     cache = _RAG_CACHE
     cached = cache.get(cache_key)

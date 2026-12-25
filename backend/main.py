@@ -79,6 +79,7 @@ import vapi  # noqa: E402
 import voice  # noqa: E402
 import studio  # noqa: E402
 import omnivoice_preview  # noqa: E402
+import request_guard  # noqa: E402
 import webcall
 import webcall_gate  # noqa: E402
 import upload_security  # noqa: E402
@@ -141,6 +142,7 @@ async def surface_errors(request: Request, call_next):
 
 
 app.add_middleware(TokenAuthMiddleware)
+app.add_middleware(request_guard.RequestGuard)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:5174,http://127.0.0.1:5174").split(",") if o.strip()],
@@ -193,6 +195,12 @@ class BootstrapRequest(BaseModel):
     username: str = ""
     passphrase: str
     tenant_id: str = "default"
+
+
+def _owner_only() -> None:
+    """For what every business shares. 403, not 401: a 401 would sign the dashboard out."""
+    if db.current_tenant() != "default":
+        raise HTTPException(403, "Owner only")
 
 
 def _set_session_cookies(response: Response, request: Request, tok: str, csrf_tok: str, ttl: int) -> None:
@@ -298,6 +306,10 @@ def auth_login(payload: LoginRequest, request: Request, response: Response) -> d
     }
 
 
+SIGNUPS_PER_HOUR = 20  # per address: a whole office or class can share one
+_SIGNUPS: dict[str, list[float]] = {}
+
+
 @app.post("/api/auth/signup", status_code=201)
 def auth_signup(payload: SignupRequest, request: Request, response: Response) -> dict:
     """Open signup: anyone can create a business account with its own isolated workspace."""
@@ -325,6 +337,12 @@ def auth_signup(payload: SignupRequest, request: Request, response: Response) ->
     if db.username_exists(username):
         auth.record_login_failure(rl_key)
         raise HTTPException(409, detail={"field": "username", "message": "Ye username pehle se liya gaya hai"})
+
+    ip = webcall_gate.get_real_client_ip(request)
+    recent = [t for t in _SIGNUPS.get(ip, []) if t > time.time() - 3600]
+    if len(recent) >= SIGNUPS_PER_HOUR:
+        raise HTTPException(429, "Bahut saare signup. Ek ghante baad try karein.", headers={"Retry-After": "3600"})
+    _SIGNUPS[ip] = [*recent, time.time()]
 
     tenant = "t_" + os.urandom(8).hex()
     db.ensure_tenant_db(tenant)  # brand-new empty workspace for this business
@@ -615,6 +633,11 @@ async def startup() -> None:
             raise RuntimeError("FATAL: WA_BRIDGE_TOKEN is too weak (< 32 characters)! Backend refuses to start with an insecure token (fail-closed).")
     db.init()
     db.init_platform()  # central users + sessions store for multi-tenant login
+    for tenant in db.tenant_ids():  # a login lasts 30 days, too long to wait for a schema upgrade
+        try:
+            db.ensure_tenant_db(tenant)
+        except Exception as e:
+            log.warning("workspace %s could not be upgraded: %s", tenant, e)
     db.fail_interrupted_targets()
     try:
         startup_purged = db.purge_old_non_allowed_messages()
@@ -668,7 +691,7 @@ async def shutdown() -> None:
     await brain.close_http()
 
 
-@app.get("/api/system/info")
+@app.get("/api/system/info", dependencies=[Depends(_owner_only)])
 def get_system_info(request: Request) -> dict:
     """System diagnostics — requires owner Bearer token.
 
@@ -764,7 +787,7 @@ def _effective_tts_provider() -> str:
     return (getattr(voice, "PROVIDER", "") or "edge").strip().lower() or "edge"
 
 
-@app.get("/api/models/hub")
+@app.get("/api/models/hub", dependencies=[Depends(_owner_only)])
 def get_models_hub() -> dict:
     import secrets_store
     active_llm = brain.CHAT_MODEL
@@ -864,7 +887,7 @@ def get_models_routing() -> dict:
     return provider_router.routing_summary()
 
 
-@app.put("/api/models/routing")
+@app.put("/api/models/routing", dependencies=[Depends(_owner_only)])
 def put_models_routing(request: Request, payload: dict = Body(...)) -> dict:
     _require_key_management_allowed(request)
     import provider_router
@@ -876,7 +899,7 @@ def put_models_routing(request: Request, payload: dict = Body(...)) -> dict:
     return provider_router.routing_summary()
 
 
-@app.post("/api/models/switch")
+@app.post("/api/models/switch", dependencies=[Depends(_owner_only)])
 def switch_model(request: Request, payload: dict = Body(...)) -> dict:
     # 1. Bearer token auth check
     if auth.API_TOKEN and not auth.check_auth(request):
@@ -966,7 +989,7 @@ def _require_key_management_allowed(request: Request) -> None:
     auth.require_strict_principal(request)
 
 
-@app.put("/api/models/{model_id:path}/key")
+@app.put("/api/models/{model_id:path}/key", dependencies=[Depends(_owner_only)])
 def set_model_key(model_id: str, request: Request, payload: dict = Body(...)) -> dict:
     import secrets_store
     _require_key_management_allowed(request)
@@ -987,7 +1010,7 @@ def set_model_key(model_id: str, request: Request, payload: dict = Body(...)) ->
     return {"ok": True, "keyEnv": key_env, "keyStatus": secrets_store.status(key_env)}
 
 
-@app.delete("/api/models/{model_id:path}/key")
+@app.delete("/api/models/{model_id:path}/key", dependencies=[Depends(_owner_only)])
 def delete_model_key(model_id: str, request: Request) -> dict:
     import secrets_store
     _require_key_management_allowed(request)
@@ -1001,7 +1024,7 @@ def delete_model_key(model_id: str, request: Request) -> dict:
     return {"ok": True, "keyEnv": key_env, "keyStatus": secrets_store.status(key_env)}
 
 
-@app.post("/api/models/{model_id:path}/test")
+@app.post("/api/models/{model_id:path}/test", dependencies=[Depends(_owner_only)])
 async def test_model_provider(model_id: str, request: Request) -> dict:
     _require_key_management_allowed(request)
     entry = PROVIDER_REGISTRY.get(model_id)
@@ -1079,7 +1102,7 @@ async def test_model_provider(model_id: str, request: Request) -> dict:
         return {"ok": False, "latencyMs": latency_ms, "error": safe_err}
 
 
-@app.post("/api/models/benchmark")
+@app.post("/api/models/benchmark", dependencies=[Depends(_owner_only)])
 async def run_models_benchmark(request: Request) -> dict:
     """Measure latency across configured TTS providers and save summary."""
     _require_key_management_allowed(request)
@@ -1155,13 +1178,14 @@ def system_status() -> dict:
     return {
         "automation": worker.automation_enabled(),
         "whatsappAutoReply": db.auto_reply_global(),
+        "isMainOwner": db.current_tenant() == "default",
         "worker": worker.state(),
         "pendingJobs": db.get_pending_jobs_count(),
         "recentJobs": db.get_recent_jobs(10),
     }
 
 
-@app.get("/api/doctor")
+@app.get("/api/doctor", dependencies=[Depends(_owner_only)])
 async def get_doctor_diagnostics(request: Request) -> dict:
     """Run full diagnostic doctor checks and return results for the dashboard System Check card."""
     auth.require_auth(request)
@@ -1196,8 +1220,9 @@ def stats() -> dict:
 
 
 @app.get("/api/calls")
-def calls(limit: int = 50, tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
-    items = db.get_calls(limit, tenant_id=tenant_id)
+def calls(limit: int = Query(50, ge=1), q: str = "", outcome: str = "",
+          tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    items = db.get_calls(limit, tenant_id=tenant_id, q=q, outcome=outcome)
     for item in items:
         if item.get("recordingUrl") and item["recordingUrl"].startswith("/api/"):
             item["recordingUrl"] = auth.sign_media_url(item["recordingUrl"], tenant_id=tenant_id)
@@ -1306,7 +1331,7 @@ async def outbound(number: str = Body(..., embed=True)) -> dict:
         raise HTTPException(503, str(e))
 
 
-@app.post("/api/vapi/sip-number")
+@app.post("/api/vapi/sip-number", dependencies=[Depends(_owner_only)])
 async def sip_number(sip_uri: str = Body(..., embed=True)) -> dict:
     """One-time setup: give our own PBX a Vapi SIP endpoint to dial."""
     try:
@@ -1914,9 +1939,7 @@ def get_business_profile(request: Request) -> dict:
     auth.require_auth(request)
     default_agent = db.get_agent() or {}
     agent_name = default_agent.get("name", "Front desk")
-    raw_b = (db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or "").strip()
-    owner_name = (db.get_setting("owner_name") or os.getenv("OWNER_NAME") or "").strip()
-    owner_name_hindi = (db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or "").strip()
+    raw_b, owner_name, owner_name_hindi = db.business_identity()
     is_set = bool(raw_b) and (raw_b.lower() != agent_name.lower())
     return {
         "business_name": raw_b if is_set else "",
@@ -1944,9 +1967,9 @@ def update_business_profile(request: Request, payload: dict | None = None) -> di
             f"business_name cannot be the same as agent role/name ('{agent_name}'). Please provide your real business or shop name."
         )
 
-    if b_name:
+    if "business_name" in data:
         db.set_setting("business_name", b_name)
-    if o_name:
+    if "owner_name" in data:
         db.set_setting("owner_name", o_name)
     if "owner_name_hindi" in data:
         db.set_setting("owner_name_hindi", o_name_hi)
@@ -2334,8 +2357,9 @@ def agent_delete(agent_id: int) -> dict:
 # --- contacts -----------------------------------------------------------
 
 @app.get("/api/contacts")
-def contacts(tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
-    return db.filter_rows_by_tenant("contacts", db.get_contacts(), tenant_id)
+def contacts(limit: int = Query(200, ge=1), q: str = "",
+             tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
+    return db.filter_rows_by_tenant("contacts", db.get_contacts(limit, q), tenant_id)
 
 
 @app.get("/api/customer/overview")
@@ -2530,12 +2554,16 @@ def track_usage(feature: str = Body("", embed=True), kind: str = Body("feature",
     return {"ok": True}
 
 
-@app.get("/api/admin/usage")
+@app.get("/api/admin/usage", dependencies=[Depends(_owner_only)])
 def admin_usage(days: int = 30) -> dict:
     """Cross-tenant credits / cost / feature rollup. Owner ('default') only."""
-    if db.current_tenant() != "default":
-        raise HTTPException(403, "Owner only")
     return db.admin_usage_summary(days)
+
+
+@app.get("/api/admin/latency", dependencies=[Depends(_owner_only)])
+def admin_latency() -> dict:
+    """How fast each part of the server answers, slowest first."""
+    return request_guard.report()
 
 
 # --- stock management ---------------------------------------------------
@@ -2825,7 +2853,10 @@ async def web_call(ws: WebSocket) -> None:
     agent_id = ticket_data.get("agent_id") or ws.query_params.get("agent")
     mode = ticket_data.get("mode") or ws.query_params.get("mode")
     assistant = mode == "assistant"
-    tenant = "default"
+    # The login middleware covers http only, so read the session here too: a
+    # signed-in business must reach its OWN agents, not the main owner's.
+    login = auth.verify_session_record(ws.cookies.get(auth.SESSION_COOKIE_NAME)) or {}
+    tenant = str(login.get("tenant_id") or "default")
     if assistant:
         tenant = await _owner_ok(ws)
         if not tenant:
@@ -2954,12 +2985,18 @@ def _get_loopback_set() -> set[str]:
 async def _owner_ok(ws: WebSocket) -> str | None:
     """Tenant for a socket allowed to drive the owner assistant, else None.
 
-    Loopback on this machine is the main owner (tenant "default"). From anywhere
-    else (phone, LAN, ngrok, proxied) the owner's own dashboard login authorises
-    it: the same-origin session cookie carries that login's tenant, so a business
-    can only ever reach its OWN assistant and data. A session token — or a legacy
+    The dashboard login authorises it: the same-origin session cookie carries that
+    login's tenant, so a business can only ever reach its OWN assistant and data.
+    Without a login, loopback on this machine is the main owner (tenant
+    "default"). A session token — or a legacy
     ASSISTANT_PIN-exchanged token — in the first message is also accepted.
     """
+    # The dashboard login cookie travels with the same-origin WS handshake. It
+    # comes first, so a business signed in on this machine still gets its own.
+    cookie_tenant = auth.verify_session_token(ws.cookies.get(auth.SESSION_COOKIE_NAME))
+    if cookie_tenant:
+        return cookie_tenant
+
     loopback_set = _get_loopback_set()
     host_hdr = ws.headers.get("host", "").split(":")[0].strip().lower()
     is_host_loopback = host_hdr in loopback_set
@@ -2967,11 +3004,6 @@ async def _owner_ok(ws: WebSocket) -> str | None:
     fwd = ws.headers.get("x-forwarded-for", "")
     if real_ip in loopback_set and is_host_loopback and (not fwd or all(p.strip() in loopback_set for p in fwd.split(","))):
         return "default"
-
-    # The dashboard login cookie travels with the same-origin WS handshake.
-    cookie_tenant = auth.verify_session_token(ws.cookies.get(auth.SESSION_COOKIE_NAME))
-    if cookie_tenant:
-        return cookie_tenant
 
     # Fallback: a token in the first message — a dashboard session token, or a
     # legacy ASSISTANT_PIN-exchanged token (which maps to the main owner).
@@ -3193,13 +3225,32 @@ def _run_tools(msg: dict) -> list[dict]:
 
 # ---- Serve the built web UI (single-service deploy). Keep at the very end so
 # every API and WebSocket route is matched before this SPA fallback. ----
+import mimetypes  # noqa: E402
+
 from fastapi.staticfiles import StaticFiles  # noqa: E402
+
+mimetypes.add_type("image/webp", ".webp")  # missing from Python's list on Windows
+
+
+class BuiltFiles(StaticFiles):
+    """The website's build output. File names change with their content, so browsers keep them for a year."""
+
+    async def get_response(self, path: str, scope):
+        accepts = dict(scope["headers"]).get(b"accept-encoding", b"")
+        small = b"br" in accepts and self.lookup_path(path + ".br")[1]  # written by the website build
+        response = await super().get_response(path + ".br" if small else path, scope)
+        if small:
+            response.headers["Content-Encoding"] = "br"
+        response.headers["Vary"] = "Accept-Encoding"
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
 
 _WEBUI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "webui")
 if os.path.isdir(_WEBUI):
     _assets_dir = os.path.join(_WEBUI, "assets")
     if os.path.isdir(_assets_dir):
-        app.mount("/assets", StaticFiles(directory=_assets_dir), name="assets")
+        app.mount("/assets", BuiltFiles(directory=_assets_dir), name="assets")
 
     @app.get("/{full_path:path}")
     def _serve_spa(full_path: str):

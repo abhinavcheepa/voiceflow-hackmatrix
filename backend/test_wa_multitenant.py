@@ -8,12 +8,9 @@ Run: backend/venv/Scripts/python.exe test_wa_multitenant.py
 """
 import os
 
-_here = os.path.dirname(os.path.abspath(__file__))
-for _line in open(os.path.join(_here, ".env"), encoding="utf-8"):
-    _line = _line.strip()
-    if "=" in _line and not _line.startswith("#"):
-        _k, _v = _line.split("=", 1)
-        os.environ.setdefault(_k, _v)
+if __name__ == "__main__":  # under pytest this would hand the live keys to every other test
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
 import db
 

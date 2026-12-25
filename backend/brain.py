@@ -159,8 +159,6 @@ WHISPER_MODEL = os.getenv("WHISPER_MODEL") or os.getenv("LOCAL_STT_MODEL") or "b
 WHISPER_COMPUTE = os.getenv("WHISPER_COMPUTE") or "int8"
 LOCAL_STT_MODEL = WHISPER_MODEL
 
-BUSINESS_NAME = os.getenv("BUSINESS_NAME", "")
-OWNER_NAME = os.getenv("OWNER_NAME", "")
 
 STYLE_KEY = "writing_style"
 
@@ -302,12 +300,9 @@ def system_prompt(customer: str | None = None, agent: dict | None = None,
     style = db.get_setting(STYLE_KEY) or DEFAULT_STYLE
     agent = agent or db.get_agent() or {}
     agent_name = (agent.get("name") or "Front desk").strip()
-    owner_name = (db.get_setting("owner_name") or os.getenv("OWNER_NAME") or "").strip()
-    owner_name_hindi = (db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or "").strip()
+    raw_business, owner_name, owner_name_hindi = db.business_identity()
     if agent and "business_name" in agent:
         raw_business = (agent.get("business_name") or "").strip()
-    else:
-        raw_business = (db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or "").strip()
 
     a_name, business, owner_name, o_name_hi, is_biz_set, is_owner_set = identity_guard.resolve_persona_names(
         agent_name, raw_business, owner_name, owner_name_hindi
@@ -545,8 +540,8 @@ async def check_llm_health() -> dict:
 def get_degraded_llm_reply(phone: str, message: str) -> str:
     """Safe fallback reply when LLM is unavailable or offline."""
     import datetime
-    owner_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or "Abhinav"
-    biz_name = db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or "VoiceFlow"
+    biz_name, owner_name, _ = db.business_identity()
+    owner = ", ".join(n for n in (owner_name, biz_name) if n)
     log.warning("LLM unavailable. Triggering safe degraded response and notifying owner for %s", db.mask_phone(phone))
     try:
         import events
@@ -561,7 +556,7 @@ def get_degraded_llm_reply(phone: str, message: str) -> str:
         log.warning("Failed to broadcast owner handoff notification: %s", notify_err)
     return (
         f"Namaste! Hamara automated assistant abhi maintenance mein hai. "
-        f"Aapka sandesh store owner ({owner_name}, {biz_name}) ko forward kar diya gaya hai, wo jald hi aapse sampark karenge."
+        f"Aapka sandesh store owner{f' ({owner})' if owner else ''} ko forward kar diya gaya hai, wo jald hi aapse sampark karenge."
     )
 
 
@@ -1373,9 +1368,7 @@ import identity_guard
 
 def identity_rule() -> str:
     """Explicit guard forcing business persona over pre-trained base model identity."""
-    b_name = db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or ""
-    o_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or ""
-    o_name_hi = db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or ""
+    b_name, o_name, o_name_hi = db.business_identity()
     return identity_guard.build_identity_block("Front desk", b_name, o_name, o_name_hi, gender=agent_gender())
 
 
@@ -1547,9 +1540,7 @@ def sanitize_output(text: str, is_owner: bool = False) -> str:
     res = " ".join(cleaned_sentences).strip()
 
     # 6. Sanitize model identity leaks using unified Identity Guard
-    b_name = db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or ""
-    o_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or ""
-    o_name_hi = db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or ""
+    b_name, o_name, o_name_hi = db.business_identity()
     res = identity_guard.sanitize_model_output(
         res, business_name=b_name, owner_name=o_name, owner_name_hindi=o_name_hi
     )
@@ -1708,9 +1699,7 @@ async def reply(phone: str, message: str, history: list[dict] | None = None,
     import tools as tools_mod
 
     # 0ms rule-based pre-router for identity questions
-    b_name = db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or ""
-    o_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or ""
-    o_name_hi = db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or ""
+    b_name, o_name, o_name_hi = db.business_identity()
     gender = agent_gender()
     preroute = identity_guard.check_identity_preroute(
         message, business_name=b_name, owner_name=o_name, owner_name_hindi=o_name_hi, gender=gender, language=customer or "hi"
@@ -1905,9 +1894,7 @@ async def reply_stream(phone: str, message: str, history: list[dict] | None = No
         return
 
     # 0ms rule-based pre-router for identity questions
-    b_name = db.get_setting("business_name") or os.getenv("BUSINESS_NAME") or ""
-    o_name = db.get_setting("owner_name") or os.getenv("OWNER_NAME") or ""
-    o_name_hi = db.get_setting("owner_name_hindi") or os.getenv("OWNER_NAME_HINDI") or ""
+    b_name, o_name, o_name_hi = db.business_identity()
     gender = agent_gender()
     preroute = identity_guard.check_identity_preroute(
         message, business_name=b_name, owner_name=o_name, owner_name_hindi=o_name_hi, gender=gender, language=customer or "hi"
