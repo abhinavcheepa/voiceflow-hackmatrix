@@ -204,6 +204,32 @@ def test_main_owner_still_reaches_the_shared_settings(site):
     assert site.get("/api/system/status", headers=_as(TENANT)).json()["isMainOwner"] is False
 
 
+def test_admin_panel_answers_only_on_this_computer(site):
+    owner, public = _as("default"), {"Host": "shop.ngrok-free.dev", "X-Forwarded-For": "203.0.113.7"}
+    for method, path in (("get", "/api/admin/usage"), ("get", "/api/admin/latency"), ("get", "/api/admin/phone-lines"),
+                         ("put", f"/api/admin/phone-lines/{TENANT}")):
+        call = lambda extra: getattr(site, method)(path, headers={**owner, **extra}, **({"json": {"number": ""}} if method == "put" else {})).status_code
+        assert call({"Host": "localhost:8000"}) in (200, 409), path  # 409: this shop has no phone line yet
+        assert call(public) == 404, path  # the right login, but over the public link
+        assert call({**public, "Host": "localhost:8000"}) == 404, path
+        assert call({**public, "X-Forwarded-For": "127.0.0.1"}) == 404, path
+        assert call({**public, "Host": "localhost", "X-Forwarded-For": "127.0.0.1, 203.0.113.7"}) == 404, path
+    assert site.get("/api/admin/usage", headers={"Host": "localhost:8000"}).status_code == 401  # still needs the login
+
+
+def test_new_owner_password_works_and_leaves_shops_alone(site):
+    from set_owner_password import set_password
+
+    db.create_user("owner@example.com", "owner", auth.hash_passphrase("purana-password"), "default", verified=1)
+    shop = db.get_user_by_login("shop")["password_hash"]
+    with pytest.raises(SystemExit):
+        set_password("chhota")
+    assert set_password("naya-password-1") == "owner"
+    login = lambda pw: site.post("/api/auth/login", json={"identifier": "owner", "password": pw}).status_code
+    assert (login("naya-password-1"), login("purana-password")) == (200, 401)
+    assert db.get_user_by_login("shop")["password_hash"] == shop
+
+
 def test_a_customer_login_opens_only_the_customer_page(site):
     customer = _as("default", role="customer", phone="919800012345")
     assert site.get("/api/customer/me", headers=customer).status_code == 200
