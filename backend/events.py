@@ -23,13 +23,15 @@ from typing import Any
 from fastapi import HTTPException, Request
 from starlette.responses import StreamingResponse
 
+import db
+
 log = logging.getLogger("voiceflow.events")
 
-# All currently-connected SSE clients.
-_clients: set[asyncio.Queue] = set()
+# Every connected SSE client and the business it belongs to.
+_clients: dict[asyncio.Queue, str] = {}
 
-# In-memory single-use tickets: {ticket: expiry_timestamp}
-_tickets: dict[str, float] = {}
+# In-memory single-use tickets: {ticket: (expiry_timestamp, business)}
+_tickets: dict[str, tuple[float, str]] = {}
 
 HEARTBEAT_INTERVAL = 15  # seconds
 TICKET_TTL = 60.0  # seconds
@@ -37,23 +39,23 @@ TICKET_TTL = 60.0  # seconds
 
 def _cleanup_tickets() -> None:
     now = time.time()
-    expired = [t for t, exp in _tickets.items() if exp < now]
+    expired = [t for t, (exp, _) in _tickets.items() if exp < now]
     for t in expired:
         _tickets.pop(t, None)
 
 
 def create_ticket() -> str:
-    """Generate a cryptographically secure 60s single-use ticket."""
+    """Generate a cryptographically secure 60s single-use ticket for the signed-in business."""
     _cleanup_tickets()
     ticket = secrets.token_urlsafe(32)
-    _tickets[ticket] = time.time() + TICKET_TTL
+    _tickets[ticket] = (time.time() + TICKET_TTL, db.current_tenant())
     return ticket
 
 
-def verify_and_consume_ticket(ticket: str | None) -> bool:
-    """Validate and consume a single-use ticket atomically."""
+def verify_and_consume_ticket(ticket: str | None) -> str | None:
+    """Consume a single-use ticket; returns the business it was issued to, None if invalid."""
     if not ticket:
-        return False
+        return None
     _cleanup_tickets()
     matched_key = None
     for active_ticket in list(_tickets.keys()):
@@ -61,23 +63,31 @@ def verify_and_consume_ticket(ticket: str | None) -> bool:
             matched_key = active_ticket
             break
     if matched_key:
-        _tickets.pop(matched_key, None)
-        return True
-    return False
+        return _tickets.pop(matched_key)[1]
+    return None
+
+
+def connect_client(tenant: str) -> asyncio.Queue:
+    queue: asyncio.Queue = asyncio.Queue(maxsize=256)
+    _clients[queue] = tenant
+    return queue
 
 
 def broadcast(event_type: str, data: Any = None) -> None:
-    """Push an event to every connected client. Fire-and-forget, never blocks."""
+    """Push an event to the current business's open dashboards. Fire-and-forget, never blocks."""
     payload = json.dumps(data) if data is not None else "{}"
     message = f"event: {event_type}\ndata: {payload}\n\n"
     dead: list[asyncio.Queue] = []
-    for q in _clients:
+    current = db.current_tenant()
+    for q, tenant in list(_clients.items()):
+        if tenant != current:
+            continue
         try:
             q.put_nowait(message)
         except asyncio.QueueFull:
             dead.append(q)
     for q in dead:
-        _clients.discard(q)
+        _clients.pop(q, None)
 
 
 async def _event_generator(request: Request, queue: asyncio.Queue):
@@ -93,7 +103,7 @@ async def _event_generator(request: Request, queue: asyncio.Queue):
                 # Heartbeat — SSE comment line keeps proxies and browsers alive.
                 yield f": heartbeat {int(time.time())}\n\n"
     finally:
-        _clients.discard(queue)
+        _clients.pop(queue, None)
         log.debug("SSE client disconnected (%d remaining)", len(_clients))
 
 
@@ -104,13 +114,13 @@ async def sse_endpoint(request: Request) -> StreamingResponse:
     """
     import auth
 
+    tenant = "default"
     if auth.API_TOKEN or not auth._no_login_needed():
-        ticket = request.query_params.get("ticket")
-        if not verify_and_consume_ticket(ticket):
+        tenant = verify_and_consume_ticket(request.query_params.get("ticket"))
+        if not tenant:
             raise HTTPException(401, "Invalid or expired SSE ticket")
 
-    queue: asyncio.Queue = asyncio.Queue(maxsize=256)
-    _clients.add(queue)
+    queue = connect_client(tenant)
     log.debug("SSE client connected (%d total)", len(_clients))
 
     # Send an initial connected event so the client knows it's working.

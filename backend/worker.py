@@ -151,6 +151,10 @@ async def run_forever() -> None:
                     except Exception as pe:
                         log.warning("[privacy] daily purge error: %s", pe)
 
+                if _state.get("last_backup_date") != now_date:
+                    _state["last_backup_date"] = now_date  # a failed one is retried after a restart or tomorrow
+                    log.info("daily backup saved in %s", await asyncio.to_thread(db.backup_all))
+
                 # Crash recovery: revert orphaned jobs stuck in 'running' for >5 min
                 recovered = db.recover_stuck_jobs(max_attempts=3, timeout_minutes=5)
                 if recovered > 0:

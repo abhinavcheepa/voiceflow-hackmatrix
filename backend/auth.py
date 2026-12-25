@@ -516,6 +516,9 @@ class TokenAuthMiddleware(BaseHTTPMiddleware):
                 if not configured and _no_login_needed():
                     return await self._run(record, request, call_next)  # dev-open: dev only, no owner credential
                 return JSONResponse({"detail": "Authentication required"}, status_code=401)
+            # Many routes rely on this check alone, and a customer's session names the shop's own workspace.
+            if record.get("role") == "customer" and path != "/api/customer/me":
+                return JSONResponse({"detail": "Owner only"}, status_code=403)
             return await self._run(record, request, call_next)
 
         # Non-API paths (SPA shell, static assets) pass through.

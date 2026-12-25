@@ -6,6 +6,7 @@ Swap the DSN for Postgres when there's a reason to; nothing here needs it yet.
 
 import logging
 import os
+import shutil
 import sqlite3
 from collections.abc import Sequence
 from contextlib import contextmanager
@@ -110,13 +111,52 @@ def tenant_db_path(tenant_id: str) -> str:
 def ensure_tenant_db(tenant_id: str) -> str:
     """Create + initialise a tenant's own DB file if missing; returns its path."""
     path = tenant_db_path(tenant_id)
-    # init() runs connect()-based setup (e.g. default agent); point those at this file too.
+    # init() runs connect()-based setup (e.g. foreign key checks); point those at this file too.
     tok = set_active_db_path(path)
     try:
         init(path)  # idempotent: CREATE TABLE IF NOT EXISTS + migrations
     finally:
         reset_active_db_path(tok)
     return path
+
+
+def tenant_ids() -> list[str]:
+    """Every signed-up business that has its own workspace file."""
+    if not os.path.isdir(_TENANTS_DIR):
+        return []
+    return sorted(f[:-3] for f in os.listdir(_TENANTS_DIR) if f.endswith(".db"))
+
+
+def backup_all(keep: int = 7) -> str:
+    """Copy every database into backups/<today>/ and keep the newest `keep` days. Returns the folder.
+
+    Copies stay encrypted, so restoring them needs the same DB_ENCRYPTION_KEY.
+    shortcut: same disk as the originals, copy the folder elsewhere once real customers depend on it.
+    """
+    root = os.path.join(os.path.dirname(DB_PATH) or ".", "backups")
+    folder = os.path.join(root, datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+    if os.path.isdir(folder):
+        return folder
+    partial = os.path.join(root, "partial")  # renamed only when complete
+    shutil.rmtree(partial, ignore_errors=True)
+    os.makedirs(partial)
+    for path in [DB_PATH, PLATFORM_DB_PATH, *(tenant_db_path(t) for t in tenant_ids())]:
+        if not os.path.exists(path):
+            continue
+        copy = os.path.join(partial, os.path.basename(path))
+        for source, statement, args in ((path, "VACUUM INTO ?", (copy,)), (copy, "PRAGMA quick_check", ())):
+            conn = _open(source, timeout=30, isolation_level=None)
+            try:
+                result = conn.execute(statement, args).fetchone()
+            finally:
+                conn.close()
+        if result[0] != "ok":
+            raise RuntimeError(f"backup of {os.path.basename(path)} is damaged: {result[0]}")
+    os.rename(partial, folder)
+    days = sorted(d for d in os.listdir(root) if _re.fullmatch(r"\d{4}-\d{2}-\d{2}", d))
+    for old in days[:-keep]:
+        shutil.rmtree(os.path.join(root, old), ignore_errors=True)
+    return folder
 
 
 # --- Central platform DB: user accounts + auth sessions (shared across tenants) ---
@@ -1061,6 +1101,15 @@ def _migrate(conn) -> None:
         )
         current_version = 8
 
+    if current_version < 9:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_unread ON messages(conversation_id) WHERE sender = 'them' AND read = 0")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_answered ON messages(conversation_id) WHERE sender = 'us' AND failed = 0")
+        conn.execute(
+            "INSERT INTO schema_version (version, applied_at, description) VALUES (9, ?, ?)",
+            (now, "Unread and answered indexes for the chat list and dashboard")
+        )
+        current_version = 9
+
 
 def init(path: str | None = None) -> None:
     # Use isolation_level=None with BEGIN IMMEDIATE to serialize concurrent startup
@@ -1081,7 +1130,8 @@ def init(path: str | None = None) -> None:
         raw_conn.close()
 
     check_foreign_keys_safe()
-    ensure_default_agent()
+    if path is None:  # a signed-up business creates its own agents
+        ensure_default_agent()
 
 
 def get_setting(key: str, default: str = "") -> str:
@@ -1099,6 +1149,31 @@ def set_setting(key: str, value: str) -> None:
         )
 
 
+def business_identity() -> tuple[str, str, str]:
+    """(business, owner, owner in Hindi) for the active workspace; "" when unknown.
+
+    OWNER_NAME/BUSINESS_NAME in the environment describe the main owner only. A
+    signed-up business falls back to its own username, never to those.
+    """
+    with connect() as conn:
+        saved = dict(conn.execute(
+            "SELECT key, value FROM settings WHERE key IN ('business_name', 'owner_name', 'owner_name_hindi')"
+        ).fetchall())
+    business, owner, owner_hindi = (
+        (saved.get(k) or "").strip() for k in ("business_name", "owner_name", "owner_name_hindi"))
+    if current_db_path() == DB_PATH:
+        business = business or os.getenv("BUSINESS_NAME", "").strip()
+        if not owner:
+            owner = os.getenv("OWNER_NAME", "").strip()
+            owner_hindi = owner_hindi or os.getenv("OWNER_NAME_HINDI", "").strip()
+    elif not owner:
+        tenant = os.path.splitext(os.path.basename(current_db_path()))[0]
+        with _platform_connect() as conn:
+            user = conn.execute("SELECT username FROM users WHERE tenant_id = ?", (tenant,)).fetchone()
+        owner = user[0].replace("_", " ") if user else ""
+    return business, owner, owner_hindi
+
+
 # --- reads --------------------------------------------------------------
 
 def get_stats() -> dict:
@@ -1113,8 +1188,8 @@ def get_stats() -> dict:
         # A conversation counts as "responded" once we've sent at least one
         # message that actually went out — a logged failure is not a response.
         answered = conn.execute(
-            """SELECT COUNT(DISTINCT conversation_id) FROM messages
-               WHERE sender = 'us' AND failed = 0"""
+            """SELECT COUNT(*) FROM conversations c WHERE EXISTS (
+                 SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.sender = 'us' AND m.failed = 0)"""
         ).fetchone()[0]
         total_convs = conn.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
 
@@ -1162,18 +1237,18 @@ def get_languages() -> list[dict]:
     ]
 
 
-def get_calls(limit: int = 50, tenant_id: str = "default") -> list[dict]:
+def get_calls(limit: int = 50, tenant_id: str = "default", q: str = "", outcome: str = "") -> list[dict]:
+    where, args = ["instr(lower(name || ' ' || phone || ' ' || intent || ' ' || language), ?) > 0"], [q.strip().lower()]
+    if outcome:
+        where.append("outcome = ?")
+        args.append(outcome)
     with connect() as conn:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(calls)")}
-        if "tenant_id" in cols:
-            rows = conn.execute(
-                """SELECT * FROM calls WHERE tenant_id = ? ORDER BY started_at DESC LIMIT ?""",
-                (tenant_id, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """SELECT * FROM calls ORDER BY started_at DESC LIMIT ?""", (limit,)
-            ).fetchall()
+        if "tenant_id" in {r[1] for r in conn.execute("PRAGMA table_info(calls)")}:
+            where.append("tenant_id = ?")
+            args.append(tenant_id)
+        rows = conn.execute(
+            f"SELECT * FROM calls WHERE {' AND '.join(where)} ORDER BY started_at DESC LIMIT ?", (*args, limit)
+        ).fetchall()
     return [
         {
             "id": r["id"],
@@ -1328,29 +1403,26 @@ def get_thread_messages(conversation_id: int, limit: int) -> dict:
 def get_conversations(summary: bool = False) -> list[dict]:
     allowlist = get_allowlist()
     with connect() as conn:
-        convs = conn.execute("SELECT * FROM conversations ORDER BY updated_at DESC, id DESC").fetchall()
+        convs = conn.execute(
+            """SELECT c.*, l.kind, l.seconds, l.body,
+                      (SELECT m.created_at FROM messages m WHERE m.conversation_id = c.id AND m.sender = 'them'
+                        ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS last_inbound,
+                      (SELECT COUNT(*) FROM messages m
+                        WHERE m.conversation_id = c.id AND m.sender = 'them' AND m.read = 0) AS unread
+               FROM conversations c
+               LEFT JOIN messages l ON l.id = (SELECT m.id FROM messages m WHERE m.conversation_id = c.id
+                                                ORDER BY m.created_at DESC, m.id DESC LIMIT 1)
+               ORDER BY c.updated_at DESC, c.id DESC"""
+        ).fetchall()
+        opted_out = {r[0] for r in conn.execute("SELECT phone FROM opt_outs")}
+        threads: dict[int, list[dict]] = {}
+        if not summary:
+            for m in conn.execute("SELECT * FROM messages ORDER BY created_at, id"):
+                threads.setdefault(m["conversation_id"], []).append(_dashboard_message(m))
         out = []
         for c in convs:
-            cid = (c["id"],)
-            if summary:
-                last = conn.execute(
-                    "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC, id DESC LIMIT 1", cid
-                ).fetchone()
-                last_inbound = conn.execute(
-                    "SELECT created_at FROM messages WHERE conversation_id = ? AND sender = 'them' ORDER BY created_at DESC, id DESC LIMIT 1", cid
-                ).fetchone()
-                unread = conn.execute(
-                    "SELECT COUNT(*) FROM messages WHERE conversation_id = ? AND sender = 'them' AND read = 0", cid
-                ).fetchone()[0]
-            else:
-                msgs = conn.execute(
-                    "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at, id", cid
-                ).fetchall()
-                unread = sum(1 for m in msgs if m["sender"] == "them" and not m["read"])
-                last = msgs[-1] if msgs else None
-                last_inbound = next((m for m in reversed(msgs) if m["sender"] == "them"), None)
             in_al = "@" not in c["phone"] and is_in_allowlist(c["phone"], allowlist)
-            is_opted = is_opted_out(c["phone"], conn=conn)
+            is_opted = normalize_phone(c["phone"]) in opted_out
             raw_phone = (c["phone"] or "").lower()
             is_grp = ("@g.us" in raw_phone or "-g.us" in raw_phone or "@broadcast" in raw_phone or raw_phone == "status@broadcast")
 
@@ -1366,9 +1438,6 @@ def get_conversations(summary: bool = False) -> list[dict]:
             raw_name = (c["name"] or "").strip()
             display_name = raw_name if (raw_name and raw_name != c["phone"]) else f"Unknown ({c['phone']})"
 
-            last_inbound_time = _clock(last_inbound["created_at"]) if last_inbound else None
-            last_inbound_iso = last_inbound["created_at"] if last_inbound else None
-
             out.append(
                 {
                     "id": c["id"],
@@ -1376,17 +1445,17 @@ def get_conversations(summary: bool = False) -> list[dict]:
                     "rawName": c["name"] if c["name"] != c["phone"] else None,
                     "phone": c["phone"],
                     "language": c["language"],
-                    "unread": unread,
+                    "unread": c["unread"],
                     "autoReply": bool(c["auto_reply"]) and in_al,
                     "isAllowlisted": in_al,
                     "isOptedOut": is_opted,
                     "isGroup": is_grp,
                     "badge": badge,
-                    "last": _preview(last),
+                    "last": _preview(c if c["kind"] else None),
                     "time": _ago(c["updated_at"], short=True),
-                    "lastInboundTime": last_inbound_time,
-                    "lastInboundIso": last_inbound_iso,
-                    **({} if summary else {"messages": [_dashboard_message(m) for m in msgs]}),
+                    "lastInboundTime": _clock(c["last_inbound"]) if c["last_inbound"] else None,
+                    "lastInboundIso": c["last_inbound"],
+                    **({} if summary else {"messages": threads.get(c["id"], [])}),
                 }
             )
     return out
@@ -2055,7 +2124,7 @@ def _row_to_agent(r) -> dict:
 
 
 def ensure_default_agent() -> None:
-    """Every install needs one agent, or calls have no persona to run."""
+    """The main install needs one agent, or calls have no persona to run."""
     with connect() as conn:
         if conn.execute("SELECT COUNT(*) FROM agents").fetchone()[0]:
             return
@@ -2089,7 +2158,8 @@ def save_agent(agent_id: int | None, *, documents: Sequence[PreparedDocument] = 
                remove_document_ids: Sequence[int] = (), **fields) -> dict:
     """Commit the profile and changes to its own reference documents together."""
     with connect() as conn:
-        if fields.pop("is_default", False):
+        first = not conn.execute("SELECT 1 FROM agents").fetchone()
+        if fields.pop("is_default", False) or first:
             conn.execute("UPDATE agents SET is_default = 0")
             fields["is_default"] = 1
         if agent_id is not None:
@@ -2176,7 +2246,7 @@ def find_candidate_contacts(tokens: list[str]) -> list[dict]:
         return [dict(r) for r in rows]
 
 
-def get_contacts(limit: int = 200) -> list[dict]:
+def get_contacts(limit: int = 200, q: str = "") -> list[dict]:
     with connect() as conn:
         rows = conn.execute(
             """SELECT c.*,
@@ -2184,8 +2254,10 @@ def get_contacts(limit: int = 200) -> list[dict]:
                       (SELECT COUNT(*) FROM messages m
                          JOIN conversations v ON v.id = m.conversation_id
                         WHERE v.phone = c.phone)                                    AS messages
-               FROM contacts c ORDER BY c.last_seen_at DESC LIMIT ?""",
-            (limit,),
+               FROM contacts c
+               WHERE instr(lower(COALESCE(c.name, 'Unknown') || ' ' || c.phone || ' ' || c.status), ?) > 0
+               ORDER BY c.last_seen_at DESC LIMIT ?""",
+            (q.strip().lower(), limit),
         ).fetchall()
     return [
         {
