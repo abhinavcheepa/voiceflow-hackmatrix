@@ -38,7 +38,7 @@ function Nav() {
           to="/app"
           className="flex items-center gap-1.5 rounded-full bg-violet px-4 py-2 text-sm font-medium text-white transition hover:bg-violet-soft"
         >
-          Open dashboard <ArrowRight className="size-4" />
+          <span className="sm:hidden">Dashboard</span><span className="hidden sm:inline">Open dashboard</span> <ArrowRight className="size-4" />
         </Link>
       </div>
     </header>

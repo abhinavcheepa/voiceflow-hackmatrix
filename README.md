@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/media/voiceguru_logo.jpg" alt="VoiceGuru AI Logo" width="140" />
+  <img src="docs/media/voiceguru-icon.png" alt="VoiceGuru AI Logo" width="140" />
 </p>
 
 <h1 align="center">VoiceGuru AI</h1>
