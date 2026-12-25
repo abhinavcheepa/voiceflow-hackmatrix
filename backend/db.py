@@ -2816,13 +2816,22 @@ def add_booking(item: str, name: str | None = None, phone: str | None = None,
                 channel: str = "call", escalated: bool = False) -> dict:
     if phone:
         phone = normalize_phone(phone)
+    now = datetime.now(timezone.utc)
     with connect() as conn:
+        # "haan, kar do" makes the model book again: same caller, same words, minutes apart.
+        # shortcut: exact words only ("5 baje" / "paanch baje" still makes two), compare parsed times if owners see doubles.
+        same = conn.execute(
+            """SELECT id FROM bookings WHERE phone = ? AND item = ? COLLATE NOCASE
+               AND COALESCE(when_text, '') = COALESCE(?, '') AND created_at > ?""",
+            (phone, item, when_text, (now - timedelta(minutes=10)).isoformat()),
+        ).fetchone()
+        if same:
+            return {"id": same["id"], "item": item, "name": name, "when": when_text}
         cur = conn.execute(
             """INSERT INTO bookings (phone, name, item, when_text, notes, channel,
                                      escalated, created_at)
                VALUES (?,?,?,?,?,?,?,?)""",
-            (phone, name, item, when_text, notes, channel, int(escalated),
-             datetime.now(timezone.utc).isoformat()),
+            (phone, name, item, when_text, notes, channel, int(escalated), now.isoformat()),
         )
         booking_id = cur.lastrowid
     # A booking is real CRM activity — surface the caller as a contact too.

@@ -88,6 +88,30 @@ def test_repeated_tool_call_books_once(monkeypatch):
     assert len(db.get_bookings()) == 1
 
 
+def test_same_booking_said_twice_is_saved_once():
+    first = db.add_booking("Haircut", phone="9190000 00001", when_text="kal 5 baje")
+    assert db.add_booking("haircut", phone="919000000001", when_text="kal 5 baje")["id"] == first["id"]
+    db.add_booking("haircut", phone="919000000001", when_text="kal 6 baje")
+    db.add_booking("haircut", phone="919000000002", when_text="kal 5 baje")
+    db.add_booking("haircut", when_text="kal 5 baje")
+    db.add_booking("haircut", when_text="kal 5 baje")  # no number: may be two people
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM bookings").fetchone()[0] == 5
+        conn.execute("UPDATE bookings SET created_at = '2026-01-01T00:00:00+00:00'")
+    assert db.add_booking("haircut", phone="919000000001", when_text="kal 5 baje")["id"] != first["id"]
+
+
+@pytest.mark.parametrize("state, result", [
+    ({"status": "offline"}, "ok"),  # bridge is up, this account never linked a WhatsApp
+    ({"status": "offline", "error": "connection refused"}, "fail"),
+])
+def test_unlinked_whatsapp_is_not_a_dead_bridge(monkeypatch, state, result):
+    import whatsapp_web
+    monkeypatch.setattr(whatsapp, "PROVIDER", "web")
+    monkeypatch.setattr(whatsapp_web, "status", AsyncMock(return_value=state))
+    assert asyncio.run(main.run_startup_self_check())["whatsapp"]["status"] == result
+
+
 def test_silent_model_still_gets_a_spoken_line(monkeypatch):
     sent, _ = _web_turn(monkeypatch, webcall.Session(), "Chair book kar do please",
                         _call("book_appointment", '{"item": "chair"}'), [{"content": ""}])
