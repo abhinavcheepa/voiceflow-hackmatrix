@@ -401,3 +401,29 @@ def test_visitors_without_a_login_are_counted_once_a_day_and_not_identifiable(si
     with db._platform_connect() as conn:
         saved = " ".join(str(tuple(r)) for r in conn.execute("SELECT * FROM usage_events"))
     assert "203.0.113" not in saved
+
+
+def test_many_logins_at_once_do_not_fill_the_memory(monkeypatch):
+    """One Argon2 check takes 64 MB: 20 at once used 1.4 GB, more than a small server has."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    lock, running, most = threading.Lock(), 0, 0
+
+    class Slow:
+        def verify(self, *_):
+            nonlocal running, most
+            with lock:
+                running += 1
+                most = max(most, running)
+            time.sleep(0.02)
+            with lock:
+                running -= 1
+            return True
+
+        hash = verify
+
+    monkeypatch.setattr(auth, "_PASSWORD_HASHER", Slow())
+    with ThreadPoolExecutor(12) as pool:
+        checks = list(pool.map(lambda i: auth.verify_passphrase("x", "y") if i % 2 else auth.hash_passphrase("x"), range(12)))
+    assert all(checks) and most <= 2

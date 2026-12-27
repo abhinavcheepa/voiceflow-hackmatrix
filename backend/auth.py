@@ -151,6 +151,8 @@ CSRF_COOKIE_NAME = "vf_csrf"
 SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", str(30 * 24 * 3600)))
 
 _PASSWORD_HASHER = PasswordHasher()
+# One password check takes 64 MB, so only two run at a time; the others wait their turn.
+_HASH_SLOTS = threading.BoundedSemaphore(2)
 
 LOGIN_MAX_ATTEMPTS = int(os.getenv("LOGIN_MAX_ATTEMPTS", "5"))
 LOGIN_WINDOW_SECONDS = int(os.getenv("LOGIN_WINDOW_SECONDS", "300"))
@@ -161,7 +163,8 @@ _LOGIN_ATTEMPTS: dict[str, dict] = {}
 
 def hash_passphrase(passphrase: str) -> str:
     """Hash an owner passphrase with Argon2id."""
-    return _PASSWORD_HASHER.hash(passphrase)
+    with _HASH_SLOTS:
+        return _PASSWORD_HASHER.hash(passphrase)
 
 
 def verify_passphrase(passphrase: str, password_hash: str) -> bool:
@@ -169,7 +172,8 @@ def verify_passphrase(passphrase: str, password_hash: str) -> bool:
     if not passphrase or not password_hash:
         return False
     try:
-        return bool(_PASSWORD_HASHER.verify(password_hash, passphrase))
+        with _HASH_SLOTS:
+            return bool(_PASSWORD_HASHER.verify(password_hash, passphrase))
     except (VerifyMismatchError, InvalidHashError, VerificationError):
         return False
 
