@@ -23,6 +23,9 @@ WORKDIR /app
 
 # Install python dependencies
 COPY requirements.txt requirements-test.txt ./
+# LIGHT=1 (Railway's free 512 MB server): leave out voice cloning and the local AI models; the app runs without them.
+ARG LIGHT=
+RUN if [ -n "$LIGHT" ]; then sed -i -E '/^(torch|librosa|omnivoice|transformers|faster-whisper|fastembed)/d' requirements.txt requirements-test.txt; fi
 RUN pip install --no-cache-dir --default-timeout=300 --retries 10 -r requirements.txt -r requirements-test.txt
 
 # Directory for persistent SQLite storage and application recordings/clones
