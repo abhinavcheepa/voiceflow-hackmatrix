@@ -12,6 +12,7 @@ either way, so switching is one line in .env.
 """
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -129,6 +130,7 @@ VOICE_SOURCE_KEY = "voice_source"  # "library" | "cloned"
 # words, the converter turns them into the owner's timbre.
 CLONE_PREFIX = "clone:"
 CLONE_OWNER_SEP = "__"  # "clone:<business>__<id>"; the main owner's have no business part
+SARVAM_CLONE_KEY = "sarvam_clone"  # {"id": "clone:svc-...", "name", "gender"}; one per business
 OMNI_PREFIX = "omni:"
 INDIC_PREFIX = "indic:"
 _OMNI_TENANT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -224,6 +226,7 @@ LIBRARY_LANGUAGES = os.getenv("VOICE_LIBRARY_LANGUAGES", "hi,ta,te,en").split(",
 # ── Sarvam AI (Bulbul v3) ───────────────────────────────────────────────
 
 SARVAM_MODEL = "sarvam"
+SARVAM_URL = "https://api.sarvam.ai"
 SARVAM_DEFAULT_VOICE = "ritu"
 SARVAM_SPEAKERS = {
     "ritu", "priya", "neha", "pooja", "simran", "kavya", "ishita", "shreya",
@@ -293,8 +296,20 @@ def configured() -> bool:
     return bool(_cartesia_key())
 
 
+def _saved_clone() -> dict:
+    """This business's voice cloned at Sarvam. Kept while another voice is in use."""
+    return json.loads(db.get_setting(SARVAM_CLONE_KEY) or "{}")
+
+
+def _sarvam_clone_id(vid: str) -> str:
+    """The id Sarvam gave a cloned voice, "" for every other voice."""
+    return vid[len(CLONE_PREFIX):] if vid.startswith(CLONE_PREFIX + "svc-") else ""
+
+
 def _usable_here(vid: str) -> bool:
     """A cloned voice is a real person's voice: only the business that recorded it may use it."""
+    if _sarvam_clone_id(vid):
+        return vid == _saved_clone().get("id")
     if vid.startswith(CLONE_PREFIX):
         owner, named, _ = vid[len(CLONE_PREFIX):].partition(CLONE_OWNER_SEP)
         return (owner if named else "default") == db.current_tenant()
@@ -380,6 +395,8 @@ def profile() -> dict:
         "canClone": bool(API_KEY) if prov == "cartesia" else _clone_missing() is None,
         # Why local cloning can't run yet (what to install), or None.
         "cloneMissing": None if prov == "cartesia" else _clone_missing(),
+        "myClone": _saved_clone().get("name"),
+        "cloneConsent": _clone_consent(),
         "cloneLastError": _clone_last_error(),
         "omniReady": omni_ready,
         "omniLastError": omni_last_err,
@@ -414,6 +431,8 @@ def gender(vid: str | None = None) -> str:
         stored = db.get_setting(VOICE_GENDER_KEY)
         if stored in ("female", "male"):
             return stored
+    if _sarvam_clone_id(vid):
+        return _saved_clone().get("gender") or "female"
     for v in sum(_library_cache.values(), []):
         if v["id"] == vid and (g := _gender_from_text(v.get("description", ""))):
             return g
@@ -476,6 +495,10 @@ def _local_clone_voices() -> list[dict]:
     clones: list[dict] = []
     saved_vid = db.get_setting(VOICE_ID_KEY) or ""
     saved_name = db.get_setting(VOICE_NAME_KEY) or ""
+
+    if mine := _saved_clone():
+        clones.append({"id": mine["id"], "name": mine["name"], "language": "hi",
+                       "description": f"{mine['gender'].title()} · Your own voice"})
 
     try:
         import cloning
@@ -844,6 +867,8 @@ async def _speak_with(
 ) -> bytes:
     if provider == studio.TTS:
         return await _timed_tts(studio.TTS, locale, studio.speak(text, vid, locale))
+    if _sarvam_clone_id(vid):
+        return await _timed_tts(SARVAM_MODEL, locale, _sarvam_speak(text, vid, locale))
     if vid.startswith(CLONE_PREFIX):
         log.info("Reply voice requested: clone %s (locale: %s)", vid, locale)
         return await _timed_tts("openvoice", locale, _clone_speak(text, vid, locale, prosody=prosody))
@@ -1073,9 +1098,14 @@ async def synthesize(text: str, language: str | None = None,
             audio = await _speak_with(active_provider, text, vid, locale, effective_prosody)
             circuit_breaker.record_success()
             return audio
-        except Exception:
-            circuit_breaker.record_failure()
-            raise
+        except Exception as e:
+            if not _sarvam_clone_id(vid):
+                circuit_breaker.record_failure()
+                raise
+            log.warning("cloned voice failed (%s: %.160s); a ready-made voice speaks", type(e).__name__, e)
+            vid = "shubh" if gender(vid) == "male" else SARVAM_DEFAULT_VOICE
+            if active_provider != SARVAM_MODEL:
+                vid = _default_voice_for(active_provider, locale, vid)
 
     import provider_router
     candidates, _ = provider_router.order("tts", locale)
@@ -1138,10 +1168,21 @@ async def warm_up() -> None:
         log.info("Voice warm-up skipped: %s", e)
 
 
+def _sarvam_clones() -> bool:
+    return bool(_sarvam_key()) and _allow_external_tts()
+
+
 def _clone_missing() -> str | None:
     import cloning
 
-    return cloning.missing()
+    return None if _sarvam_clones() else cloning.missing()
+
+
+def _clone_consent() -> str:
+    """What the owner of a voice says in the recording before it is cloned."""
+    import consent_challenge
+
+    return consent_challenge._BASE_PHRASES["hi"]
 
 
 def _clone_last_error() -> str | None:
@@ -1287,14 +1328,28 @@ def _tts_http() -> "httpx.AsyncClient":
     return _tts_client
 
 
+def _sarvam_request(text: str, speaker: str, language: str, **sound) -> tuple[str, dict]:
+    """Address and body for Sarvam speech. A cloned voice has its own address and takes a form.
+
+    /stream sends plain mp3 at the bitrate we ask for. The other address always sends 128k as
+    base64, three times the bytes: on a weak line the same sentence took 4-10 s, not 1.5 s.
+    """
+    if speaker.startswith("svc-"):
+        # shortcut: Sarvam takes 1,000 characters here; a longer reply is refused and a ready-made voice speaks it. Split it if replies grow.
+        form = {"text": text, "voice_id": speaker, "language_code": language, **sound}
+        return SARVAM_URL + "/voices/clone/stream", {"files": {k: (None, str(v)) for k, v in form.items()}}
+    return SARVAM_URL + "/text-to-speech/stream", {"json": {
+        "text": text, "target_language_code": language, "speaker": speaker, "model": "bulbul:v3", **sound}}
+
+
 async def _sarvam_speak(text: str, vid: str, locale: str, prosody: dict | None = None) -> bytes:
-    """Synthesize fluent Hindi/Indic speech via Sarvam AI Bulbul v3 (MP3)."""
+    """Hindi/Indic speech from Sarvam (MP3), in a ready-made or a cloned voice."""
     if not _allow_external_tts():
         raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false).")
     key = _sarvam_key()
     if not key:
         raise RuntimeError("SARVAM_API_KEY is not configured in backend/.env")
-    speaker = vid.lower() if (vid and vid.lower() in SARVAM_SPEAKERS) else SARVAM_DEFAULT_VOICE
+    speaker = _sarvam_clone_id(vid) or (vid.lower() if (vid and vid.lower() in SARVAM_SPEAKERS) else SARVAM_DEFAULT_VOICE)
     lang_code = SARVAM_LOCALES.get(locale, "hi-IN")
     cache_key = ("sarvam", speaker, lang_code, text)
     if len(text) <= 180 and cache_key in _PHRASE_CACHE:
@@ -1302,24 +1357,14 @@ async def _sarvam_speak(text: str, vid: str, locale: str, prosody: dict | None =
 
     import outbound_http
 
-    # /stream sends plain mp3 at the bitrate we ask for. The other address always sends 128k as
-    # base64, three times the bytes: on a weak line the same sentence took 4-10 s, not 1.5 s.
-    url = "https://api.sarvam.ai/text-to-speech/stream"
+    url, body = _sarvam_request(text, speaker, lang_code, output_audio_codec="mp3", output_audio_bitrate="64k")
     outbound_http.check_outbound_url_policy(url, purpose="tts")
-    payload = {
-        "text": text,
-        "target_language_code": lang_code,
-        "speaker": speaker,
-        "model": "bulbul:v3",
-        "output_audio_codec": "mp3",
-        "output_audio_bitrate": "64k",
-    }
     headers = {"api-subscription-key": key}
     limit = min(TTS_TIMEOUT, 4 + len(text) / 40)  # two tries at a call's sentence fit in its 10 s
     last: Exception | None = None
     for attempt in range(2):
         try:
-            r = await asyncio.wait_for(_tts_http().post(url, json=payload, headers=headers), limit)
+            r = await asyncio.wait_for(_tts_http().post(url, headers=headers, **body), limit)
             if r.status_code == 200 and r.content:
                 if len(text) <= 180:
                     if len(_PHRASE_CACHE) >= _MAX_PHRASE_CACHE:
@@ -1336,11 +1381,14 @@ async def _sarvam_speak(text: str, vid: str, locale: str, prosody: dict | None =
 
 
 def sarvam_voice(language: str | None = None) -> tuple[str, str] | None:
-    """(speaker, locale) if the saved voice can be sent piece by piece: only Sarvam's own can."""
-    vid = voice_id().lower()
-    if _current_provider() != SARVAM_MODEL or vid not in SARVAM_SPEAKERS or not _sarvam_key() or not _allow_external_tts():
+    """(speaker, locale) if the saved voice can be sent piece by piece: Sarvam's own, or one cloned there."""
+    vid = voice_id()
+    clone_id = _sarvam_clone_id(vid)
+    if not clone_id and (_current_provider() != SARVAM_MODEL or vid.lower() not in SARVAM_SPEAKERS):
         return None
-    return vid, SARVAM_LOCALES.get(LANGUAGE_CODES.get(language or "", DEFAULT_LANGUAGE), "hi-IN")
+    if not _sarvam_clones():
+        return None
+    return clone_id or vid.lower(), SARVAM_LOCALES.get(LANGUAGE_CODES.get(language or "", DEFAULT_LANGUAGE), "hi-IN")
 
 
 def remember_sound(key: tuple, sound: bytes) -> None:
@@ -1361,17 +1409,15 @@ async def phone_stream(text: str, language: str | None = None):
         return
     import outbound_http
 
-    url = "https://api.sarvam.ai/text-to-speech/stream"
+    url, body = _sarvam_request(text, *saved, output_audio_codec="mulaw", speech_sample_rate=8000)
     outbound_http.check_outbound_url_policy(url, purpose="tts")
-    payload = {"text": text, "target_language_code": saved[1], "speaker": saved[0],
-               "model": "bulbul:v3", "output_audio_codec": "mulaw", "speech_sample_rate": 8000}
-    cache_key = ("sarvam-phone", payload["speaker"], payload["target_language_code"], text)
+    cache_key = ("sarvam-phone", *saved, text)
     if cache_key in _PHRASE_CACHE:
         yield _PHRASE_CACHE[cache_key]
         return
     sound = b""
     try:
-        async with _tts_http().stream("POST", url, json=payload, timeout=4,  # a stuck line is worse than a retry
+        async with _tts_http().stream("POST", url, **body, timeout=4,  # a stuck line is worse than a retry
                                       headers={"api-subscription-key": _sarvam_key()}) as r:
             r.raise_for_status()
             async for piece in r.aiter_bytes(1600):  # 200 ms
@@ -1456,7 +1502,61 @@ async def _magpie_speak(text: str, vid: str = "", locale: str = "hi-IN") -> byte
 
 
 # ── cloning ─────────────────────────────────────────────────────────────
-# Local (cloning.py, free, default) unless Cartesia is the provider.
+# Cartesia if it is the provider, else Sarvam if its key is set, else local (cloning.py, free).
+
+_CLIP_FAULTS = {
+    "volume": "Awaaz bahut dheemi hai. Mic ke paas bolkar dobara record kijiye.",
+    "single_speaker": "Recording mein ek se zyada log bol rahe hain. Sirf ek vyakti bole.",
+    "clipping": "Awaaz phat rahi hai. Mic se thoda door rehkar dobara record kijiye.",
+    **dict.fromkeys(("duration", "vocal_duration", "speech_ratio", "trailing_silence"),
+                    "Recording chhoti hai. 10-15 second lagataar bolkar dobara record kijiye."),
+}
+
+
+async def _sarvam_clone(samples: list[bytes], gender_: str) -> str:
+    """Clone at Sarvam: about 6 s, and no server of ours has to run. Only with the owner's spoken consent.
+
+    shortcut: Sarvam's starter plan keeps 50 voices for all businesses together, take a bigger plan near that.
+    """
+    import consent_challenge
+    import recording
+
+    clip = await asyncio.to_thread(recording.one_wav, samples)
+    if not clip:
+        raise ValueError("Recording khul nahi payi. Dobara record kijiye.")
+    headers = {"api-subscription-key": _sarvam_key()}
+    try:
+        async with httpx.AsyncClient(timeout=90) as client:
+            r = await client.post(SARVAM_URL + "/voices/create", headers=headers, files={"file": ("voice.wav", clip, "audio/wav")},
+                                  data={"name": db.current_tenant(), "language": "hi-IN", "gender": gender_})  # no person's name
+        if r.status_code == 422:
+            checks = r.json().get("error", {}).get("failed_checks") or [""]
+            raise ValueError(_CLIP_FAULTS.get(checks[0], "Recording saaf nahi hai. Shaant jagah par dobara record kijiye."))
+        r.raise_for_status()
+        made = r.json()["data"]
+    except httpx.HTTPError as e:
+        # The answer names the reason: credits used up, or all 50 voices of the plan taken.
+        log.error("Sarvam cloning failed: %s %.200s", type(e).__name__, getattr(getattr(e, "response", None), "text", ""))
+        raise RuntimeError("Awaaz abhi clone nahi ho payi. Thodi der baad dobara koshish kijiye.") from e
+    heard = made.get("reference_text") or ""
+    if "अनुमति" not in heard or not consent_challenge.consent_phrase_matches(heard, _clone_consent()):
+        await _sarvam_forget(made["voice_id"])
+        raise ValueError("Anumati wali line saaf sunai nahi di. Pehle wahi line poori padhiye, phir dobara koshish kijiye.")
+    return CLONE_PREFIX + made["voice_id"]
+
+
+async def _sarvam_forget(clone_id: str) -> bool:
+    """Delete a cloned voice at Sarvam. False if it may still be there."""
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            r = await client.delete(f"{SARVAM_URL}/voices/delete/{clone_id}", headers={"api-subscription-key": _sarvam_key()})
+        gone = r.status_code in (204, 404)
+    except httpx.HTTPError:
+        gone = False
+    if not gone:
+        log.error("cloned voice %s could not be deleted at Sarvam", clone_id)
+    return gone
+
 
 async def clone(name: str, samples: list[tuple[str, bytes, str]],
                 language: str | None = None, gender_: str = "female") -> str:
@@ -1478,6 +1578,14 @@ async def clone(name: str, samples: list[tuple[str, bytes, str]],
             )
             r.raise_for_status()
             vid = r.json()["id"]
+    elif _sarvam_clones():
+        gender_ = "male" if gender_ == "male" else "female"
+        old = _saved_clone()
+        vid = await _sarvam_clone([data for _, data, _ in samples], gender_)
+        db.set_setting(SARVAM_CLONE_KEY, json.dumps({"id": vid, "name": name, "gender": gender_}))
+        if old:
+            on_voice_removed(old["id"])
+            await _sarvam_forget(_sarvam_clone_id(old["id"]))
     else:
         import cloning
 
@@ -1504,6 +1612,12 @@ async def delete_clone() -> None:
     """Forget the clone locally, and best-effort remove it upstream."""
     if PROVIDER == studio.TTS:
         raise ValueError("Manage VoiceStudio voice profiles in the production workspace.")
+    if mine := _saved_clone():
+        if not await _sarvam_forget(_sarvam_clone_id(mine["id"])):
+            raise RuntimeError("Awaaz abhi delete nahi ho payi. Thodi der baad dobara koshish kijiye.")
+        on_voice_removed(mine["id"])
+        db.set_setting(SARVAM_CLONE_KEY, "")
+        return
     vid = db.get_setting(VOICE_ID_KEY)
     source = db.get_setting(VOICE_SOURCE_KEY)
     for key in (VOICE_ID_KEY, VOICE_NAME_KEY, VOICE_SOURCE_KEY, VOICE_GENDER_KEY):

@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from datetime import datetime
 
 log = logging.getLogger("voiceflow.recording")
@@ -40,6 +41,28 @@ def ffmpeg_status() -> dict:
     if exe and os.path.exists(exe):
         return {"status": "ok", "path": exe, "detail": f"ffmpeg available at {exe}"}
     return {"status": "fail", "reason": "ffmpeg not found in PATH or imageio_ffmpeg"}
+
+
+def one_wav(clips: list[bytes]) -> bytes:
+    """Recordings in any format as one 24 kHz mono WAV of at most a minute; b"" if they cannot be read."""
+    with tempfile.TemporaryDirectory() as folder:
+        args = [ffmpeg_exe() or "ffmpeg", "-v", "error"]
+        for i, clip in enumerate(clips):
+            name = os.path.join(folder, str(i))
+            with open(name, "wb") as f:
+                f.write(clip)
+            args += ["-i", name]
+        out = os.path.join(folder, "out.wav")
+        joined = "".join(f"[{i}:a]aresample=24000,aformat=channel_layouts=mono[a{i}];" for i in range(len(clips)))
+        joined += "".join(f"[a{i}]" for i in range(len(clips))) + f"concat=n={len(clips)}:v=0:a=1[out]"
+        args += ["-filter_complex", joined, "-map", "[out]", "-c:a", "pcm_s16le", "-t", "60", out]
+        try:
+            subprocess.run(args, capture_output=True, check=True, timeout=60)
+            with open(out, "rb") as f:
+                return f.read()
+        except (subprocess.SubprocessError, OSError) as e:
+            log.warning("recordings could not be joined: %s", (getattr(e, "stderr", b"") or b"").decode(errors="replace")[-200:] or e)
+            return b""
 
 
 def path(call_id: str, ext: str) -> str:

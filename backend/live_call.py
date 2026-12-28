@@ -219,9 +219,12 @@ class Mouth:
         self.free: list = []
 
     async def _connect(self):
-        ws = await _connect("wss://api.sarvam.ai/text-to-speech/ws?model=bulbul:v3&send_completion_event=true")
+        cloned = self.speaker.startswith("svc-")
+        ws = await _connect("wss://api.sarvam.ai/" + (
+            "voices/clone/ws?" if cloned else "text-to-speech/ws?model=bulbul:v3&") + "send_completion_event=true")
         await ws.send(json.dumps({"type": "config", "data": {
-            "language_code": self.language, "target_language_code": self.language, "speaker": self.speaker,
+            "language_code": self.language, "target_language_code": self.language,
+            "voice_id" if cloned else "speaker": self.speaker,
             "output_audio_codec": "mulaw", "speech_sample_rate": self.rate}}))
         return ws
 

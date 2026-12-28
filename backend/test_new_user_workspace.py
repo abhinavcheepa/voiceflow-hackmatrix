@@ -131,6 +131,7 @@ def test_a_cloned_voice_stays_with_the_business_that_recorded_it(tenant, tmp_pat
     monkeypatch.setenv("VOICE_PROVIDER", "sarvam")
     monkeypatch.setattr(voice, "PROVIDER", "sarvam")
     monkeypatch.setattr(voice, "circuit_breaker", voice.TTSCircuitBreaker())
+    monkeypatch.setattr(voice, "_sarvam_clones", lambda: False)
     monkeypatch.setattr(cloning, "missing", lambda: None)
     monkeypatch.setattr(cloning, "_CLONES_DIR", tmp_path)
     monkeypatch.setattr(cloning, "_normalize_audio_to_wav", lambda clip: clip)
