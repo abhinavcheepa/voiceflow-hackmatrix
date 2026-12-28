@@ -166,6 +166,23 @@ def test_going_on_right_after_the_agent_began_is_one_question_not_two(call):
     assert [d["again"] for d in call.ws.got if not isinstance(d, bytes) and d["type"] == "caller"] == [False, True, True]
 
 
+@pytest.mark.parametrize("on_phone", [False, True])
+def test_a_quick_answer_on_the_phone_comes_without_a_ji_first(call, monkeypatch, on_phone):
+    async def slow(self, text):
+        await asyncio.sleep(0.3)
+        yield b"answer"
+
+    async def run():
+        monkeypatch.setattr(live_call, "NOD_AFTER", 0.05)
+        monkeypatch.setattr(live_call.LiveCall, "speech", slow)
+        call.on_phone, call.nod_sounds = on_phone, [b"ji", b"haan ji"]
+        await says(call, "batasha ka rate kya hai", live_call.DONE)
+        await asyncio.sleep(0.6)
+        assert [d for d in call.ws.got if isinstance(d, bytes)][0] == (b"answer" if on_phone else b"haan ji")
+
+    asyncio.run(run())
+
+
 def test_a_cough_is_not_a_turn(call):
     async def run():
         for _ in range(12):

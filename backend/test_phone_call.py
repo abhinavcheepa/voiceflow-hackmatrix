@@ -9,6 +9,7 @@ import hmac
 import json
 import math
 import re
+import time
 
 import httpx
 import pytest
@@ -19,10 +20,12 @@ import adaptive
 import auth
 import brain
 import db
+import live_call
 import main
 import phone_call
 import tools
 import voice
+import webcall_gate
 from test_new_user_workspace import _agent, inside, offline, tenant  # noqa: F401
 
 BOUGHT, OWN, CALLER = "918045678901", "919811111111", "919822222222"
@@ -161,8 +164,8 @@ def talk(monkeypatch):
     """The model and the voices, as sound the phone can carry."""
     heard = []
 
-    async def transcribe(audio, *_a, **_k):
-        assert audio.startswith(b"RIFF")
+    async def transcribe(audio, *_a, language=None, **_k):
+        assert audio.startswith(b"RIFF") and brain.to_iso_lang(language) == "hi"  # never left to guess
         heard.append(audio)
         return "Table ka rate kya hai"
 
@@ -176,6 +179,7 @@ def talk(monkeypatch):
     monkeypatch.setattr(brain, "analyse_call", analyse)
     monkeypatch.setattr(adaptive, "extract_learnings", analyse)
     monkeypatch.setattr(voice, "synthesize", synthesize)
+    monkeypatch.setattr(live_call, "available", lambda: False)  # the older way, unless a test says otherwise
     return heard
 
 
@@ -208,6 +212,63 @@ def test_a_call_from_greeting_to_record(shop, client, talk):
             assert "Table ka rate kya hai" in conn.execute("SELECT transcript FROM calls").fetchone()[0]
         assert [c["phone"] for c in db.get_contacts()] == [CALLER]
     assert db.get_calls() == [] and db.get_contacts() == []  # nothing leaks to the main owner
+
+
+def test_a_call_is_heard_by_the_live_line_when_there_is_one(shop, client, talk, monkeypatch):
+    lines = []
+
+    class Ears(live_call.Ears):
+        def __init__(self, *args):
+            super().__init__(*args)
+            lines.append(self.url)
+
+        async def run(self):
+            await asyncio.sleep(60)
+
+        def stop(self):
+            super().stop()
+            self.heard[self.begun - 1], self.finished = "Table ka rate kya hai", self.begun
+
+    async def nothing():
+        pass
+
+    monkeypatch.setattr(live_call, "available", lambda: True)
+    monkeypatch.setattr(live_call, "Ears", Ears)
+    monkeypatch.setattr(live_call, "_shake_hands", nothing)
+    monkeypatch.setattr(voice, "sarvam_voice", lambda *_: None)  # synthesize() speaks instead
+    with _pick_up(client) as ws:
+        ws.send_json({"event": "start", "start": {"streamId": "s-1"}})
+        assert len(base64.b64decode(_next(ws, "playAudio")["media"]["payload"])) == pytest.approx(1600, abs=200)
+        _say(ws, QUIET * 60 + _voice(1) + QUIET * 45)
+        assert len(base64.b64decode(_next(ws, "playAudio")["media"]["payload"])) > 20000
+        _say(ws, _voice(1) + QUIET * 45)
+        assert _next(ws, "clearAudio")["streamId"] == "s-1"
+        ws.send_json({"event": "stop"})
+        with pytest.raises(WebSocketDisconnect):
+            while True:
+                ws.receive_json()
+    assert "sample_rate=8000" in lines[0] and not talk  # Whisper, which heard Hindi as Czech, was not asked
+    with inside(shop):
+        [call] = _calls(client)
+        assert (call["phone"], call["outcome"]) == (CALLER, "Answered")
+        with db.connect() as conn:
+            assert "Table ka rate kya hai" in conn.execute("SELECT transcript FROM calls").fetchone()[0]
+
+
+def test_a_silent_phone_call_is_hung_up(shop, client, talk, monkeypatch):
+    monkeypatch.setattr(live_call, "available", lambda: True)
+    monkeypatch.setattr(live_call.Ears, "run", lambda self: asyncio.sleep(60))
+    monkeypatch.setattr(live_call, "_shake_hands", lambda: asyncio.sleep(0))
+    monkeypatch.setattr(voice, "sarvam_voice", lambda *_: None)
+    monkeypatch.setattr(webcall_gate, "WEBCALL_IDLE_TIMEOUT_SECONDS", 0.5)
+    with _pick_up(client) as ws:
+        ws.send_json({"event": "start", "start": {"streamId": "s-1"}})
+        _next(ws, "playAudio")
+        assert webcall_gate.gate.active_count == 1
+        for _ in range(30):
+            _say(ws, QUIET * 5)
+            time.sleep(0.05)
+        assert webcall_gate.gate.active_count == 0
 
 
 def test_speech_starts_playing_before_it_is_finished(tenant, monkeypatch):  # noqa: F811

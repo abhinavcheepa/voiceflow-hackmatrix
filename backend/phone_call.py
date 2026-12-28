@@ -2,7 +2,8 @@
 
 A shop forwards its own number to the number bought for it. Plivo asks us what to
 do with each call (answer_xml), then sends the caller's voice over a WebSocket and
-plays back what we send. The conversation itself is webcall's, same as in the browser.
+plays back what we send. live_call holds the conversation, same as in the browser. Without Sarvam's
+live speech-to-text the older way below does: whole turns, with webcall.
 """
 
 import asyncio
@@ -131,11 +132,37 @@ class Listener:
         return done
 
 
+class PlivoSocket:
+    """Plivo's messages, in the shape of a browser's socket."""
+
+    def __init__(self, ws, stream_id: str) -> None:
+        self.ws, self.stream_id = ws, stream_id
+
+    async def receive(self) -> dict:
+        while True:
+            message = json.loads(await self.ws.receive_text())
+            if message.get("event") == "media":
+                return {"type": "websocket.receive", "bytes": base64.b64decode(message["media"]["payload"])}
+            if message.get("event") == "stop":
+                return {"type": "websocket.disconnect"}
+
+    async def send_bytes(self, sound: bytes) -> None:
+        await self.ws.send_json({"event": "playAudio", "media": {
+            "contentType": "audio/x-mulaw", "sampleRate": RATE, "payload": base64.b64encode(sound).decode()}})
+
+    async def send_json(self, data: dict) -> None:
+        if data["type"] == "hush":  # a phone has no screen for the rest
+            await self.ws.send_json({"event": "clearAudio", "streamId": self.stream_id})
+
+    async def close(self, code: int = 1000) -> None:
+        """main hangs up as soon as the talk is over."""
+
+
 class PhoneLine:
     """Stands in for the browser's socket in webcall, and voices its sentences on the phone."""
 
-    def __init__(self, ws, session: webcall.Session, stream_id: str) -> None:
-        self.ws, self.session, self.stream_id = ws, session, stream_id
+    def __init__(self, ws: PlivoSocket, session: webcall.Session) -> None:
+        self.ws, self.session = ws, session
         self.playing_until = 0.0
         self.busy = False  # an answer is being prepared
         self.cut_off = False  # the caller spoke over it, so the rest is not played
@@ -179,8 +206,7 @@ class PhoneLine:
             log.info("%s: first sound %.1f s after the caller's turn", self.session.id, now - self.asked_at)
             self.asked_at = 0.0
         self.playing_until = max(now, self.playing_until) + len(sound) / RATE
-        await self.ws.send_json({"event": "playAudio", "media": {
-            "contentType": "audio/x-mulaw", "sampleRate": RATE, "payload": base64.b64encode(sound).decode()}})
+        await self.ws.send_bytes(sound)
         return True
 
     async def learn_to_nod(self) -> None:
@@ -190,7 +216,7 @@ class PhoneLine:
     async def hush(self) -> None:
         self.cut_off = True
         self.playing_until = 0.0
-        await self.ws.send_json({"event": "clearAudio", "streamId": self.stream_id})
+        await self.ws.send_json({"type": "hush"})
 
 
 async def _answer(line: PhoneLine, listener: Listener, turns: asyncio.Queue) -> None:
@@ -223,20 +249,23 @@ async def talk(ws, session: webcall.Session) -> None:
     message = {}
     while message.get("event") != "start":
         message = json.loads(await asyncio.wait_for(ws.receive_text(), 10))
-    line = PhoneLine(ws, session, message["start"]["streamId"])
+    ws = PlivoSocket(ws, message["start"]["streamId"])
+    import live_call  # it needs this module's sound helpers
+
+    if live_call.available():
+        return await live_call.talk(ws, session, on_phone=True)
+    line = PhoneLine(ws, session)
     listener, turns, rest = Listener(), asyncio.Queue(), b""
     answering = asyncio.create_task(_answer(line, listener, turns))
     nodding = asyncio.create_task(line.learn_to_nod())
     started = last_heard = time.monotonic()
     try:
         while not answering.done():
-            message = json.loads(await asyncio.wait_for(ws.receive_text(), idle))
+            message = await asyncio.wait_for(ws.receive(), idle)
             now = time.monotonic()
-            if message.get("event") == "stop" or now - started > webcall_gate.MAX_WEBCALL_DURATION_SECONDS:
+            if message["type"] == "websocket.disconnect" or now - started > webcall_gate.MAX_WEBCALL_DURATION_SECONDS:
                 return
-            if message.get("event") != "media":
-                continue
-            rest += base64.b64decode(message["media"]["payload"])
+            rest += message["bytes"]
             while len(rest) >= FRAME:
                 frame, rest = rest[:FRAME], rest[FRAME:]
                 finished = listener.feed(frame, line.talking())

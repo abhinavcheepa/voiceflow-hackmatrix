@@ -46,6 +46,9 @@ CALL_PROMPT = """You are answering a phone call for {business}, on behalf of {ow
   No bullet points, no markdown, no numbered lists.
   You may use at most one emoji per reply (emojis are automatically converted to vocal tone).
   Never write out descriptions of emojis like 'smiling face' or '*smile*'.
+- Talk the way people talk at a shop counter: answer what was just asked, in everyday words.
+  Do not keep asking how you can help, and do not start every reply with "ji".
+- Asked who is speaking, say only your name and the business. Leave VoiceGuru AI out unless they ask who made you.
 - Only state facts given above. If a fact was not given to you, you do not know it. Never guess.
 - NEVER list out features, services, or tools. If asked what you can do, answer in one short sentence.
 - If the caller says goodbye, close warmly in one short line.
@@ -653,7 +656,8 @@ async def handle_turn(ws, session: Session, audio: bytes) -> None:
         # (e.g. strict_language: True). Otherwise use None (auto-detect) plus the
         # Hinglish vocab prompt hint to prevent language lockouts.
         cfg_lang = (session.agent or {}).get("language")
-        is_strict = bool((session.agent or {}).get("strict_language") or (session.agent or {}).get("strict_single_language"))
+        is_strict = bool((session.agent or {}).get("strict_language") or (session.agent or {}).get("strict_single_language")
+                         or session.phone)  # left to guess, Whisper heard telephone Hindi as Czech
         stt_lang = brain.to_iso_lang(cfg_lang) if (is_strict and cfg_lang) else None
         brain.last_stt_status = "rejected"
         heard = await brain.transcribe(

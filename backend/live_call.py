@@ -1,6 +1,6 @@
-"""A browser call that listens and thinks while the caller is still speaking.
+"""A call that listens and thinks while the caller is still speaking.
 
-The browser sends the microphone without a break. The words come back from speech-to-text as they
+The browser, or the phone line (phone_call.py), sends the microphone without a break. The words come back from speech-to-text as they
 are said, and at every short pause an answer to them is begun. It is kept only if the caller was
 really done, so the wait after their last word is mostly over before it starts. The conversation
 itself is webcall's, same as everywhere else.
@@ -28,11 +28,12 @@ import db
 import voice
 import webcall
 import webcall_gate
+import phone_call
 from phone_call import MIN_LOUDNESS, to_phone_sound, to_wav
 
 log = logging.getLogger("voiceflow.live")
 
-RATE = 16000  # mu-law both ways: 16000 bytes a second, half of what plain sound needs
+RATE = 16000  # mu-law both ways: 16000 bytes a second, half of what plain sound needs. A phone line has 8000.
 FRAME = RATE // 50  # 20 ms
 
 # Counted in frames of 20 ms.
@@ -48,6 +49,7 @@ NO_WORDS = 60  # 1.2 s: it was a cough or a door
 
 STUCK_SECONDS = 2  # no new word for this long in a room that never gets quiet also ends a turn
 NOD_AFTER = 0.15
+NOD_AFTER_ON_PHONE = 1.5  # only for a slow answer: a "ji" after every sentence annoyed the first real caller
 TAKE_BACK_SECONDS = 1.2  # speaking up this soon means they had only paused
 LANGUAGES = {"English": "en-IN", "Marathi": "mr-IN", "Tamil": "ta-IN", "Telugu": "te-IN"}  # else Hindi, which knows English too
 
@@ -97,11 +99,11 @@ def patience(words: str) -> int:
     return DONE
 
 
-def without_lead_in(sound: bytes) -> bytes:
+def without_lead_in(sound: bytes, frame: int = FRAME) -> bytes:
     """Speech is made with up to 0.4 s of silence in front, which the caller would sit through."""
-    for at in range(0, len(sound) - FRAME + 1, FRAME):
-        if audioop.rms(audioop.ulaw2lin(sound[at:at + FRAME], 2), 2) > 250:
-            return sound[max(0, at - 3 * FRAME):]
+    for at in range(0, len(sound) - frame + 1, frame):
+        if audioop.rms(audioop.ulaw2lin(sound[at:at + frame], 2), 2) > 250:
+            return sound[max(0, at - 3 * frame):]
     return b""
 
 
@@ -118,12 +120,13 @@ def is_echo(words: str, agent_text: str) -> bool:
 class Ears:
     """Speech-to-text that hands over words while they are being said."""
 
-    def __init__(self, language: str, names: str) -> None:
+    def __init__(self, language: str, names: str, rate: int = RATE) -> None:
         query = {"language_code": language, "stream_type": "fast", "endpointing": "manual",
-                 "encoding": "mulaw", "sample_rate": RATE,
+                 "encoding": "mulaw", "sample_rate": rate,
                  "keyterms": json.dumps([n.strip()[:64] for n in names.split(",") if n.strip()][:50], ensure_ascii=False)}
         self.url = f"wss://api.sarvam.ai/speech-to-text-realtime/ws?{urlencode(query)}"
         self.out: asyncio.Queue = asyncio.Queue()
+        self.piece = 3 * rate // 50  # 60 ms
         self.sound = bytearray()
         self.heard: dict[int, str] = {}  # piece of speech -> its words
         self.first = self.begun = self.finished = 0
@@ -137,7 +140,7 @@ class Ears:
 
     def feed(self, sound: bytes) -> None:
         self.sound += sound
-        if len(self.sound) >= 3 * FRAME:
+        if len(self.sound) >= self.piece:
             self._pass_on()
 
     def stop(self) -> None:
@@ -204,15 +207,15 @@ class Ears:
 class Mouth:
     """Sarvam's live voice. The first sound comes in half a second, not after the whole sentence."""
 
-    def __init__(self, speaker: str, language: str) -> None:
-        self.speaker, self.language = speaker, language
+    def __init__(self, speaker: str, language: str, rate: int = RATE) -> None:
+        self.speaker, self.language, self.rate = speaker, language, rate
         self.free: list = []
 
     async def _connect(self):
         ws = await _connect("wss://api.sarvam.ai/text-to-speech/ws?model=bulbul:v3&send_completion_event=true")
         await ws.send(json.dumps({"type": "config", "data": {
             "language_code": self.language, "target_language_code": self.language, "speaker": self.speaker,
-            "output_audio_codec": "mulaw", "speech_sample_rate": RATE}}))
+            "output_audio_codec": "mulaw", "speech_sample_rate": self.rate}}))
         return ws
 
     async def warm(self) -> None:
@@ -222,7 +225,7 @@ class Mouth:
             log.warning("live voice not ready: %s", webcall.mask_error(e))
 
     async def speak(self, text: str):
-        key = ("sarvam-live", self.speaker, self.language, text)
+        key = ("sarvam-live", self.speaker, self.language, self.rate, text)
         if key in voice._PHRASE_CACHE:
             yield voice._PHRASE_CACHE[key]
             return
@@ -240,7 +243,7 @@ class Mouth:
                 if m["type"] == "audio":
                     piece = base64.b64decode(m["data"]["audio"])
                     if not sound:
-                        piece = without_lead_in(piece)
+                        piece = without_lead_in(piece, self.rate // 50)
                     if piece:
                         sound += piece
                         yield piece
@@ -311,7 +314,7 @@ class Line:
             await self.confirmed.wait()
         finally:
             if self.confirmed.is_set():
-                self.call.session.recorder.add("agent", to_wav(sound, RATE) if sound else b"", "wav")
+                self.call.session.recorder.add("agent", to_wav(sound, self.call.rate) if sound else b"", "wav")
 
     async def _pass_on(self, item) -> None:
         if self.cut_off:
@@ -347,12 +350,13 @@ class Line:
 
 
 class LiveCall:
-    def __init__(self, ws, session: webcall.Session) -> None:
-        self.ws, self.session = ws, session
+    def __init__(self, ws, session: webcall.Session, on_phone: bool = False) -> None:
+        self.ws, self.session, self.on_phone = ws, session, on_phone
+        self.rate = phone_call.RATE if on_phone else RATE
         session.live = True
-        self.ears = Ears(LANGUAGES.get(session.voice_language, "hi-IN"), session.vocab)
+        self.ears = Ears(LANGUAGES.get(session.voice_language, "hi-IN"), session.vocab, self.rate)
         saved = voice.sarvam_voice(session.voice_language)
-        self.mouth = Mouth(*saved) if saved else None
+        self.mouth = Mouth(*saved, self.rate) if saved else None
         self.nods = ("Okay.", "Sure.") if session.voice_language == "English" else ("जी।", "हाँ जी।")
         self.nod_sounds: list[bytes] = []
         self.before: deque[bytes] = deque(maxlen=PRE_ROLL)
@@ -380,7 +384,7 @@ class LiveCall:
                 if self.done_at and self.line and self.line.sound_at:
                     log.info("%s: answer %.2f s after the turn ended", self.session.id, now - self.done_at)
                     self.done_at = 0.0
-                self.playing_until = max(now, self.playing_until) + len(item) / RATE
+                self.playing_until = max(now, self.playing_until) + len(item) / self.rate
                 await self.ws.send_bytes(item)
             else:
                 await self.ws.send_json(item)
@@ -404,7 +408,7 @@ class LiveCall:
                 if begun:
                     return
         if audio := await voice.synthesize(text, self.session.voice_language, channel="call"):
-            yield await asyncio.to_thread(to_phone_sound, audio, RATE)
+            yield await asyncio.to_thread(to_phone_sound, audio, self.rate)
 
     async def learn_to_nod(self) -> None:
         if self.mouth:
@@ -478,7 +482,7 @@ class LiveCall:
             if self.quiet >= (DONE if self.ears.lost else DONE + LATE_WORDS) and (
                     self.ears.lost or not self.ears.settled()):
                 words = await self._listen_again()
-            elif len(self.turn) > 10 * RATE or (self.quiet >= NO_WORDS and self.ears.settled()):
+            elif len(self.turn) > 10 * self.rate or (self.quiet >= NO_WORDS and self.ears.settled()):
                 return self._forget_turn()
             if not words:
                 return
@@ -502,10 +506,12 @@ class LiveCall:
 
     async def _listen_again(self) -> str:
         """The live line broke or fell silent, so the recording of the turn is transcribed instead."""
-        sound = to_wav(bytes(self.turn), RATE)
+        sound = to_wav(bytes(self.turn), self.rate)
         self.ears.lost = False
         try:
-            words = await brain.transcribe(sound, "turn.wav", vocab=self.session.vocab, fallback_language="hi")
+            # The language is given: left to guess, Whisper heard telephone Hindi as Czech.
+            words = await brain.transcribe(sound, "turn.wav", vocab=self.session.vocab,
+                                           language=LANGUAGES.get(self.session.voice_language, "hi-IN")[:2])
         except Exception as e:  # noqa: BLE001 - they can say it once more
             log.warning("listening again failed on %s: %s", self.session.id, webcall.mask_error(e))
             words = ""
@@ -542,7 +548,7 @@ class LiveCall:
 
     async def answer(self, words: str) -> None:
         """The caller is done: let the answer out."""
-        self.session.recorder.add("caller", to_wav(bytes(self.turn), RATE), "wav")
+        self.session.recorder.add("caller", to_wav(bytes(self.turn), self.rate), "wav")
         self._forget_turn()
         self.done_at = time.monotonic()
         await self.send({"type": "thinking"})
@@ -558,7 +564,7 @@ class LiveCall:
 
     async def _nod(self, line: Line) -> None:
         """A short "ji", so they know they were heard, if the answer needs a moment longer."""
-        await asyncio.sleep(NOD_AFTER)
+        await asyncio.sleep(NOD_AFTER_ON_PHONE if self.on_phone else NOD_AFTER)
         if line is self.line and not line.sound_at and not line.cut_off and not self.turn:
             self.nod_sounds.append(self.nod_sounds.pop(0))
             await self.send(self.nod_sounds[0])
@@ -606,14 +612,16 @@ class LiveCall:
             self.mouth.close()
 
 
-async def talk(ws, session: webcall.Session) -> None:
+async def talk(ws, session: webcall.Session, on_phone: bool = False) -> None:
     """The call, from the greeting until either side ends it."""
     fast = brain.fast_call.set(not session.assistant)  # the owner's orders stay with the model they were tested on
-    call = LiveCall(ws, session)
+    call = LiveCall(ws, session, on_phone)
+    frame_size = call.rate // 50
     listening = asyncio.create_task(call.ears.run())
     spawn(call.learn_to_nod())
     spawn(_shake_hands())
     started, received, rest = time.monotonic(), 0, b""
+    last_sound = started
     try:
         await call.greet()
         while not call.over:
@@ -630,12 +638,17 @@ async def talk(ws, session: webcall.Session) -> None:
                 return await ws.close(code=webcall_gate.WS_CLOSE_DURATION_EXCEEDED)
             if sound := message.get("bytes"):
                 received += len(sound)
-                if received > RATE * (lasted + 10):  # nobody speaks faster than time passes, and sound costs money
+                if received > call.rate * (lasted + 10):  # nobody speaks faster than time passes, and sound costs money
                     return await ws.close(code=webcall_gate.WS_CLOSE_FRAME_TOO_LARGE)
                 rest += sound
-                while len(rest) >= FRAME:
-                    frame, rest = rest[:FRAME], rest[FRAME:]
+                while len(rest) >= frame_size:
+                    frame, rest = rest[:frame_size], rest[frame_size:]
                     await call.hear(frame)
+                if call.turn or call.answering():
+                    last_sound = time.monotonic()
+                elif on_phone and time.monotonic() - last_sound > webcall_gate.WEBCALL_IDLE_TIMEOUT_SECONDS:
+                    log.info("no sound on %s, hanging up", session.id)  # a forgotten phone call costs money
+                    return
             elif text := message.get("text"):
                 try:
                     data = json.loads(text)
