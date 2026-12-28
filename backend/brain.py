@@ -527,7 +527,7 @@ def http() -> httpx.AsyncClient:
     if _pool is None or _pool.is_closed:
         _pool = httpx.AsyncClient(
             timeout=httpx.Timeout(120.0, connect=15.0),
-            limits=httpx.Limits(max_keepalive_connections=8, keepalive_expiry=600),
+            limits=httpx.Limits(max_keepalive_connections=20, keepalive_expiry=600),
         )
     return _pool
 

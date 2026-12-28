@@ -50,11 +50,16 @@ def call(monkeypatch):
     async def speech(self, text):
         yield text.encode().ljust(live_call.RATE * 2, b"\xff")  # two seconds long
 
+    async def shake_hands():
+        ready.append(1)
+
+    ready = []
+    monkeypatch.setattr(live_call, "_shake_hands", shake_hands)
     monkeypatch.setattr(brain, "reply_stream", reply_stream)
     monkeypatch.setattr(live_call.LiveCall, "speech", speech)
     monkeypatch.setattr(live_call, "NOD_AFTER", 60)
     c = live_call.LiveCall(Browser(), webcall.Session(caller_key="test-live-0001"))
-    c.asked = asked
+    c.asked, c.ready = asked, ready
     c.recent.extend([0] * 50)  # a quiet room
     return c
 
@@ -83,6 +88,7 @@ def said_by(c, role):
 def test_the_answer_is_ready_in_a_pause_but_kept_back_until_the_caller_is_done(call):
     async def run():
         await says(call, "mujhe imarti chahiye", 20)  # 0.4 s: a pause
+        assert call.ready  # connections for the answers, before one is needed
         assert call.asked == ["mujhe imarti chahiye"] and call.ws.got == []
         await says(call, "do kilo", 20)
         assert call.ws.got == []
@@ -306,6 +312,11 @@ def test_words_that_never_come_are_taken_from_the_recording(call, monkeypatch, b
         call.ws.got.clear()
         monkeypatch.setattr(brain, "transcribe", deaf)
         await speaks()
+        await asyncio.sleep(0.05)
+        call.playing_until = 0
+        monkeypatch.setattr(live_call.LiveCall, "speech", deaf)  # and now without a voice as well
+        await speaks()
+        await asyncio.sleep(0.05)
 
     asyncio.run(run())
     assert call.ws.kinds() == ["sound"] and "फिर से".encode() in call.ws.got[0]

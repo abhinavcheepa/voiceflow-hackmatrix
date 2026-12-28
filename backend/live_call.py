@@ -408,8 +408,19 @@ class LiveCall:
 
     async def learn_to_nod(self) -> None:
         if self.mouth:
-            for text in self.nods:
-                self.nod_sounds.append(b"".join([piece async for piece in self.speech(text)]))
+            self.nod_sounds += [sound for text in self.nods if (sound := await self._sound_of(text))]
+
+    async def _sound_of(self, text: str) -> bytes:
+        try:
+            return b"".join([piece async for piece in self.speech(text)])
+        except Exception as e:  # noqa: BLE001 - a call goes on without its small words
+            log.warning("no voice for a short phrase on %s: %s", self.session.id, webcall.mask_error(e))
+            return b""
+
+    async def _ask_again(self) -> None:
+        english = self.session.voice_language == "English"
+        if sound := await self._sound_of("Sorry, please say that again." if english else "माफ़ कीजिए, एक बार फिर से बोलिए।"):
+            await self.send(sound)
 
     def talking(self) -> bool:
         return time.monotonic() < self.playing_until
@@ -444,6 +455,8 @@ class LiveCall:
                 self.turn += sound
                 self.ears.start()
                 self.ears.feed(sound)
+                if not self.session.assistant:
+                    spawn(_shake_hands())
                 if self.talking():
                     await self.send({"type": "duck"})  # speak softly until it is known if they mean to interrupt
         if self.turn:
@@ -497,9 +510,7 @@ class LiveCall:
             log.warning("listening again failed on %s: %s", self.session.id, webcall.mask_error(e))
             words = ""
             if not self.answering():
-                english = self.session.voice_language == "English"
-                await self.send(b"".join([piece async for piece in self.speech(
-                    "Sorry, please say that again." if english else "माफ़ कीजिए, एक बार फिर से बोलिए।")]))
+                spawn(self._ask_again())
         if not words.strip():
             self._forget_turn()
             return ""
@@ -641,8 +652,7 @@ async def talk(ws, session: webcall.Session) -> None:
 
 
 async def _shake_hands() -> None:
-    """Connect to the answering model during the greeting, not in the first turn."""
-    try:
-        await brain.http().head("https://api.sarvam.ai/", timeout=5)
-    except Exception:  # noqa: BLE001 - only saves time
-        pass
+    """Have connections to the answering model ready. Dropping a guess closes the one it used, and
+    making a new one took 0.5 s of the next answer."""
+    await asyncio.gather(*(brain.http().head("https://api.sarvam.ai/", timeout=5) for _ in range(5)),
+                         return_exceptions=True)  # only saves time
