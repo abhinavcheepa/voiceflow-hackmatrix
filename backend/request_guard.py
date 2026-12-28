@@ -22,11 +22,19 @@ log = logging.getLogger("voiceflow.request")
 PER_MINUTE = 1200  # high on purpose: one mobile network address can hide many real users
 SLOW_MS = 1000
 
-# Lists only. Login answers must stay uncompressed (BREACH), streams and audio must not be buffered.
+# Lists and pages only. Login answers must stay uncompressed (BREACH), streams and audio must not be buffered.
 GZIP = re.compile(
     r"/api/(conversations(/\d+/messages)?|calls|contacts|analytics|bookings|bills|stock|learned|agents"
-    r"|campaigns|customer-accounts|whatsapp/decisions|models/hub|voice/library|admin/\w+)"
+    r"|campaigns|customer-accounts|whatsapp/decisions|models/hub|voice/library|admin/(live/)?\w+)"
+    r"|/[a-z-]*"
 )
+
+SAFETY = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Content-Security-Policy": "frame-ancestors 'self'",  # nobody can show our login inside their page
+    "Strict-Transport-Security": "max-age=15552000",  # browsers ignore it on plain http
+}
 
 # shortcut: both live in this one process and are lost on restart, move to Redis with a second server
 recent: deque = deque(maxlen=5000)  # (route, ms, status)
@@ -53,7 +61,10 @@ class RequestGuard:
 
         async def timed(message):
             if message["type"] == "http.response.start":
-                MutableHeaders(scope=message)["X-Request-ID"] = request_id
+                out = MutableHeaders(scope=message)
+                out["X-Request-ID"] = request_id
+                for name, value in SAFETY.items():
+                    out.setdefault(name, value)
                 # The route pattern, never the address: addresses carry phone numbers.
                 route = getattr(scope.get("route"), "path", "other")
                 ms, status = (time.perf_counter() - started) * 1000, message["status"]

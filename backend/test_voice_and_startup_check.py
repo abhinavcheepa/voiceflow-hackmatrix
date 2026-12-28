@@ -57,7 +57,8 @@ async def test_startup_self_check_returns_all_components():
 def test_health_endpoint_exposes_self_check():
     """GET /health exposes ffmpeg availability and structured self_check."""
     client = TestClient(main.app)
-    res = client.get("/health")
+    token, _ = main.auth.issue_session_token("default")
+    res = client.get("/health", headers={"Authorization": f"Bearer {token}"})
     assert res.status_code == 200
     data = res.json()
     assert "ffmpeg" in data

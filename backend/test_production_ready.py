@@ -189,7 +189,13 @@ def test_live_events_stay_inside_the_business_they_belong_to(site):
     ("get", "/api/models/hub", None),
     ("get", "/api/doctor", None),
     ("get", "/api/system/info", None),
-    ("get", "/api/admin/usage", None),
+    ("get", "/api/admin/overview", None),
+    ("get", "/api/admin/engines", None),
+    ("get", "/api/admin/live/overview", None),
+    ("put", "/api/admin/plans", {"freeCredits": 9999, "packs": []}),
+    ("put", f"/api/admin/users/{TENANT}/credits", {"add": 9999}),
+    ("put", f"/api/admin/users/{TENANT}/engine", {}),
+    ("post", "/api/voice/provider", {"provider": "edge"}),
     ("get", "/api/admin/latency", None),
     ("get", "/api/admin/users/default", None),
     ("post", "/api/vapi/sip-number", {"sip_uri": "sip:x@y"}),
@@ -209,7 +215,7 @@ def test_main_owner_still_reaches_the_shared_settings(site):
 
 def test_admin_panel_answers_only_on_this_computer(site):
     owner, public = _as("default"), {"Host": "shop.ngrok-free.dev", "X-Forwarded-For": "203.0.113.7"}
-    for method, path in (("get", "/api/admin/usage"), ("get", "/api/admin/latency"), ("get", "/api/admin/phone-lines"),
+    for method, path in (("get", "/api/admin/overview"), ("get", "/api/admin/latency"), ("get", "/api/admin/phone-lines"),
                          ("get", f"/api/admin/users/{TENANT}"), ("put", f"/api/admin/phone-lines/{TENANT}")):
         call = lambda extra: getattr(site, method)(path, headers={**owner, **extra}, **({"json": {"number": ""}} if method == "put" else {})).status_code
         assert call({"Host": "localhost:8000"}) in (200, 409), path  # 409: this shop has no phone line yet
@@ -217,7 +223,7 @@ def test_admin_panel_answers_only_on_this_computer(site):
         assert call({**public, "Host": "localhost:8000"}) == 404, path
         assert call({**public, "X-Forwarded-For": "127.0.0.1"}) == 404, path
         assert call({**public, "Host": "localhost", "X-Forwarded-For": "127.0.0.1, 203.0.113.7"}) == 404, path
-    assert site.get("/api/admin/usage", headers={"Host": "localhost:8000"}).status_code == 401  # still needs the login
+    assert site.get("/api/admin/overview", headers={"Host": "localhost:8000"}).status_code == 401  # still needs the login
 
 
 def test_new_owner_password_works_and_leaves_shops_alone(site):
@@ -236,7 +242,7 @@ def test_new_owner_password_works_and_leaves_shops_alone(site):
 def test_a_customer_login_opens_only_the_customer_page(site):
     customer = _as("default", role="customer", phone="919800012345")
     assert site.get("/api/customer/me", headers=customer).status_code == 200
-    for path in ("/api/stats", "/api/admin/usage", "/api/languages", "/api/agents"):
+    for path in ("/api/stats", "/api/admin/overview", "/api/languages", "/api/agents"):
         assert site.get(path, headers=customer).status_code == 403
     assert site.post("/api/events/ticket", headers=customer).status_code == 403
 
@@ -338,6 +344,12 @@ def test_whatsapp_logout_that_fails_keeps_the_chats(site, monkeypatch):
     assert len(db.get_conversations()) == 2
 
 
+def test_a_stranger_learns_nothing_about_the_setup(site):
+    assert site.get("/health").json() == {"ok": True}
+    assert set(site.get("/health/ready").json()) == {"ready", "worker", "db"}
+    assert "self_check" in site.get("/health", headers=_as(TENANT)).json()
+
+
 HERE, BROWSER = {"Host": "localhost:8000"}, "Mozilla/5.0 (Linux; Android 14) Chrome/130"
 
 
@@ -359,7 +371,7 @@ def test_what_a_shop_does_is_saved_while_the_admin_panel_is_closed(site):
     did = lambda tenant: [e["feature"] for e in _history(site, tenant)["events"]]
     assert did(TENANT) == ["Stock mein cheez jodi"]
     assert did("t_00000000000000bb") == ["Login kiya", "Login nahi hua: galat password"]
-    assert db.admin_usage_summary()["totals"]["credits"] == 0  # credits stay a count of opened pages and calls
+    assert db.admin_overview()["totals"]["credits"] == 0  # only calls and answers cost something
 
 
 def test_every_action_has_a_readable_name():
@@ -376,9 +388,12 @@ def test_admin_panel_shows_every_account_with_all_that_is_stored(site):
         _chats(2)
     for i in range(205):
         db.record_usage_event(TENANT, "feature", "Calls" if i % 5 else "Bills")
-    users = {u["name"]: u for u in db.admin_usage_summary()["users"]}
-    assert users["shop"]["pages"] == 205 and users["shop"]["last_seen"] and users["shop"]["top_feature"] == "Calls"
-    assert users["quiet"]["pages"] == 0 and users["quiet"]["last_seen"] is None and users["quiet"]["joined"]
+    overview = db.admin_overview()
+    users = {u["name"]: u for u in overview["users"]}
+    assert "@example.com" not in json.dumps(overview)
+    assert overview["topPages"] == [{"page": "Calls", "n": 164}, {"page": "Bills", "n": 41}]
+    assert users["shop"]["lastSeen"] and users["shop"]["lastPage"] == "Calls"
+    assert users["quiet"]["lastSeen"] is None and users["quiet"]["joined"] and not users["quiet"]["verified"]
     first = _history(site)
     assert [(p["feature"], p["n"]) for p in first["pages"]] == [("Calls", 164), ("Bills", 41)]
     stored = {s["label"]: s["count"] for s in first["stored"]}
@@ -395,9 +410,12 @@ def test_visitors_without_a_login_are_counted_once_a_day_and_not_identifiable(si
         visit(path, ip)
     visit("/", "203.0.113.9", agent="curl/8")
     visit("/", "127.0.0.1", host="localhost:8000")  # the owner's own computer
-    summary = db.admin_usage_summary()
-    assert summary["totals"]["visitors_today"] == 2 and [v["n"] for v in summary["visitors"]] == [2]
-    assert sorted(e["feature"] for e in summary["recent"]) == ["App khola", "Website ka pehla page", "Website ka pehla page"]
+    summary = db.admin_overview(7)
+    assert summary["totals"]["visitorsToday"] == 2 and [d["visitors"] for d in summary["daily"]] == [0] * 6 + [2]
+    assert sorted(e["feature"] for e in summary["recent"]) == ["Login page", "Website ka pehla page", "Website ka pehla page"]
+    assert {e["page"]: e["n"] for e in summary["exits"]} == {"Login page": 1, "Website ka pehla page": 1}
+    assert summary["sources"] == [{"source": "Seedha link", "n": 2}]
+    assert [f["n"] for f in summary["funnel"]][:2] == [2, 1]
     assert all(u["name"] in ("shop", "Owner (you)") for u in summary["users"])
     with db._platform_connect() as conn:
         saved = " ".join(str(tuple(r)) for r in conn.execute("SELECT * FROM usage_events"))
@@ -470,14 +488,14 @@ def test_only_the_main_owner_sees_technical_messages(site, monkeypatch):
         assert r.json()["detail"] == main.PLAIN_ERROR
     # Messages written for the shop, and the ones the dashboard acts on, stay as they are.
     assert site.get("/api/agents").json()["detail"] == "Authentication required"
-    assert site.post("/api/voice/provider", headers=_as(TENANT), json={"provider": "zzz"}).json()["detail"] == "Unknown provider: zzz"
+    assert site.post("/api/voice/preview", headers=_as(TENANT), json={"text": "a", "provider": "zzz"}).json()["detail"] == "Unknown TTS provider: 'zzz'"
 
 
 def test_voice_providers_without_a_key_are_not_offered(site, monkeypatch):
     monkeypatch.setattr(voice, "_current_provider", lambda: "edge")  # the one in use is always listed
     monkeypatch.setattr(voice, "_cartesia_key", lambda: "")
     monkeypatch.setattr(voice, "_sarvam_key", lambda: "")
-    offered = lambda: site.get("/api/voice/profile", headers=_as(TENANT)).json()["providers"]
+    offered = lambda: site.get("/api/voice/profile", headers=_as("default")).json()["providers"]
     assert "edge" in offered() and not {"cartesia", "sarvam"} & set(offered())
     assert "voicestudio" in offered()
     monkeypatch.setenv("LIGHT", "1")

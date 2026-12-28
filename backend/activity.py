@@ -70,6 +70,8 @@ ACTIONS = {
     ("POST", "/api/evals/{case_id}/run"): "Test chalaya",
     ("DELETE", "/api/evals/{case_id}"): "Test sawaal hataya",
     ("PUT", "/api/phone/line"): "Apna phone number daala",
+    ("POST", "/api/billing/order"): "Credits kharidne laga",
+    ("POST", "/api/billing/confirm"): "Payment poora kiya",
 }
 
 # Sent by the page or by another service, not by a person. Sign-up and login name their business themselves.

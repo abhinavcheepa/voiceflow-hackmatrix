@@ -69,7 +69,7 @@ def _connect(url: str):
 
 
 def available() -> bool:
-    return brain.ALLOW_EXTERNAL_STT and bool(voice._sarvam_key())
+    return brain.ALLOW_EXTERNAL_STT and bool(voice._sarvam_key()) and db.engine("stt") in ("", "sarvam-stt")
 
 
 def _words(text: str) -> list[str]:

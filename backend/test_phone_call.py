@@ -100,9 +100,10 @@ def test_call_is_answered_only_while_an_agent_is_switched_on(shop, client):
     assert _ring(client).text == phone_call.HANG_UP
 
 
-def test_a_shop_has_a_daily_limit(shop, client, monkeypatch):
-    monkeypatch.setenv("PHONE_DAILY_CALLS", "1")
+def test_a_shop_without_credits_does_not_pick_up(shop, client):
+    db.change_credits(shop, {"limit": 1})
     assert "<Stream" in _ring(client).text
+    db.record_usage_event(shop, "call", "Phone call", 5)
     assert _ring(client).text == phone_call.HANG_UP
 
 

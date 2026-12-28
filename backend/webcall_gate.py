@@ -12,6 +12,7 @@ Enforces:
 """
 
 import asyncio
+import hmac
 import ipaddress
 import logging
 import os
@@ -123,6 +124,10 @@ def get_real_client_ip(request_or_ws: Any) -> str:
     """Extract client IP, verifying X-Forwarded-For only when the immediate peer is trusted.
     Traverses comma-separated X-Forwarded-For chain from right to left, returning
     the rightmost untrusted IP to prevent spoofing through trusted reverse proxies."""
+    # Behind the own domain every request comes from Cloudflare; the key proves that our worker named the visitor.
+    key, shown = os.getenv("EDGE_KEY", ""), request_or_ws.headers.get("x-edge-key", "")
+    if key and hmac.compare_digest(key.encode(), shown.encode()) and (visitor := request_or_ws.headers.get("x-visitor-ip")):
+        return visitor
     client_host = request_or_ws.client.host if request_or_ws.client else "127.0.0.1"
     if is_trusted_proxy(client_host):
         fwd = request_or_ws.headers.get("x-forwarded-for")
@@ -156,7 +161,7 @@ class WebCallGate:
             self._daily_seconds_used = 0.0
             self._ip_daily_seconds_used.clear()
 
-    async def issue_ticket(self, client_ip: str, mode: str = "customer", agent_id: int | None = None) -> str:
+    async def issue_ticket(self, client_ip: str, mode: str = "customer", agent_id: int | None = None, budget: bool = True) -> str:
         """Create a single-use ticket with 30s TTL."""
         async with self._lock:
             # Separate rate limit check on ticket issue
@@ -165,9 +170,9 @@ class WebCallGate:
 
             # Check daily budget
             self._reset_daily_budget_if_needed()
-            if self._daily_seconds_used >= DAILY_WEBCALL_MINUTES_BUDGET * 60:
+            if budget and self._daily_seconds_used >= DAILY_WEBCALL_MINUTES_BUDGET * 60:
                 raise ValueError("Daily global web call budget exhausted")
-            if self._ip_daily_seconds_used.get(client_ip, 0.0) >= PER_IP_DAILY_MINUTES * 60:
+            if budget and self._ip_daily_seconds_used.get(client_ip, 0.0) >= PER_IP_DAILY_MINUTES * 60:
                 raise ValueError("Daily per-IP web call budget exhausted")
 
             now = time.time()

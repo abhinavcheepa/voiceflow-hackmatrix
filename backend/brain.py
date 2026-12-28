@@ -20,6 +20,7 @@ import httpx
 
 import db
 import studio
+from provider_registry import PROVIDER_REGISTRY, lookup_key
 
 log = logging.getLogger("voiceflow.brain")
 
@@ -154,6 +155,10 @@ def chat_providers() -> list[dict]:
     if fast_call.get() and ALLOW_EXTERNAL_LLM and (sarvam_key := _secret("SARVAM_API_KEY")):
         providers.insert(0, {"base": "https://api.sarvam.ai/v1", "key": sarvam_key,
                              "model": "sarvam-105b-conversations"})
+    if picked := PROVIDER_REGISTRY.get(db.engine("llm")):  # by the owner, for this business
+        if key := lookup_key(picked["key_env"]) or (chat_key if picked["base_url"] == primary_base else ""):
+            providers = [{"base": picked["base_url"], "key": key, "model": picked["id"], "is_nvidia": picked["requires_nvidia"]},
+                         *(p for p in providers if p["model"] != picked["id"])]
     # A model whose quota is used up goes last: asking it first costs the caller 1-6 s, every turn.
     providers.sort(key=lambda p: _spent_until.get(p["model"], 0) > time.monotonic())
     return providers
@@ -497,8 +502,9 @@ def _clean(text: str) -> str:
 
 def stt_backend() -> str:
     """Which transcription backend will actually run."""
-    if STT_PROVIDER in ("groq", "local", "sarvam-stt", studio.ASR):
-        return STT_PROVIDER
+    chosen = db.engine("stt") or STT_PROVIDER
+    if chosen in ("groq", "local", "sarvam-stt", studio.ASR):
+        return chosen
     return "groq" if _secret("GROQ_API_KEY", GROQ_KEY) else "local"
 
 

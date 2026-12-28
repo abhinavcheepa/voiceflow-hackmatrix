@@ -31,8 +31,8 @@ For every shop:
    **Answers phone calls** on one agent.
 
 What happens on a call: Plivo asks our server, the dialled number tells which shop it is, and the agent
-that is switched on picks up. With no agent switched on, a wrong number, ten calls already running or the
-daily limit reached (`PHONE_DAILY_CALLS`, 50 per shop) the call is refused and never answered. A call ends
+that is switched on picks up. With no agent switched on, a wrong number, ten calls already running or no
+credits left the call is refused and never answered. A call ends
 after 5 minutes, or after a minute of silence. It is recorded, and shows on that shop's Calls page.
 
 ---

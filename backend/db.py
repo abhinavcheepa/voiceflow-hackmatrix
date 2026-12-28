@@ -4,6 +4,7 @@ Plain sqlite3 — no ORM. One file on disk, one connection per request.
 Swap the DSN for Postgres when there's a reason to; nothing here needs it yet.
 """
 
+import json
 import logging
 import os
 import shutil
@@ -193,11 +194,24 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     role       TEXT NOT NULL DEFAULT 'owner',
     phone      TEXT
 );
-CREATE TABLE IF NOT EXISTS usage_daily (
-    tenant_id TEXT NOT NULL,
-    day       TEXT NOT NULL,
-    calls     INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (tenant_id, day)
+CREATE TABLE IF NOT EXISTS accounts (
+    tenant_id     TEXT PRIMARY KEY,
+    monthly_limit INTEGER,
+    bought        INTEGER NOT NULL DEFAULT 0,
+    engine        TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS payments (
+    order_id   TEXT PRIMARY KEY,
+    tenant_id  TEXT NOT NULL,
+    inr        INTEGER NOT NULL,
+    credits    INTEGER NOT NULL,
+    payment_id TEXT,
+    paid_at    TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS platform_settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS phone_lines (
     tenant_id  TEXT PRIMARY KEY,
@@ -376,9 +390,8 @@ def assign_phone_number(tenant_id: str, number: str) -> None:
                              (number, tenant_id)).fetchone()
         if taken:
             raise ValueError("Ye number pehle se kisi aur dukaan ke paas hai.")
-        done = conn.execute("UPDATE phone_lines SET number = ? WHERE tenant_id = ?", (number or None, tenant_id))
-        if not done.rowcount:
-            raise LookupError("Is dukaan ne abhi apna number nahi daala hai.")
+        conn.execute("INSERT INTO phone_lines (tenant_id, number) VALUES (?, ?) "
+                     "ON CONFLICT(tenant_id) DO UPDATE SET number = excluded.number", (tenant_id, number or None))
 
 
 def business_for_number(number: str) -> str | None:
@@ -388,68 +401,163 @@ def business_for_number(number: str) -> str | None:
     return r["tenant_id"] if r else None
 
 
-def check_and_bump_daily_calls(tenant_id: str, limit: int) -> tuple[bool, int]:
-    """Count one call against a tenant's daily free quota (Phase 2 cost cap).
-    Returns (allowed, used_after). Only bumps when allowed, so rejected attempts
-    do not inflate the count."""
-    day = _usage_day()
+# --- Credits: what a shop may spend in a month (central DB, cross-tenant) ---
+CREDITS_PER_MINUTE = 5  # of a call: listening, answers and voice together cost about Rs 2 a minute
+CREDITS_PER_REPLY = 1
+CHARGED_KINDS = ("call", "minutes", "reply", "voice")  # older rows of opened pages carry a 1 that costs nothing
+_CHARGED = f"kind IN {CHARGED_KINDS}"
+_IST_DAY = "date(ts, '+330 minutes')"
+# Until the owner saves their own in the admin panel. Packs are shown to shops only once payments work.
+DEFAULT_PLANS = {"freeCredits": 200, "packs": [
+    {"name": "Starter", "inr": 299, "credits": 300},
+    {"name": "Dukaan", "inr": 799, "credits": 900},
+    {"name": "Business", "inr": 1999, "credits": 2500},
+]}
+
+
+def _ist_midnight(day: str) -> str:
+    return datetime.fromisoformat(f"{day}T00:00:00+05:30").astimezone(timezone.utc).isoformat()
+
+
+def _plans(conn) -> dict:
+    row = conn.execute("SELECT value FROM platform_settings WHERE key = 'plans'").fetchone()
+    return json.loads(row["value"]) if row else DEFAULT_PLANS
+
+
+def plans() -> dict:
     with _platform_connect() as conn:
-        row = conn.execute(
-            "SELECT calls FROM usage_daily WHERE tenant_id = ? AND day = ?", (tenant_id, day)
-        ).fetchone()
-        used = row["calls"] if row else 0
-        if used >= limit:
-            return False, used
-        if row:
-            conn.execute(
-                "UPDATE usage_daily SET calls = calls + 1 WHERE tenant_id = ? AND day = ?", (tenant_id, day)
-            )
-        else:
-            conn.execute(
-                "INSERT INTO usage_daily (tenant_id, day, calls) VALUES (?, ?, 1)", (tenant_id, day)
-            )
-        return True, used + 1
+        return _plans(conn)
+
+
+def set_plans(new: dict) -> None:
+    with _platform_connect() as conn:
+        conn.execute("INSERT INTO platform_settings (key, value) VALUES ('plans', ?) "
+                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (json.dumps(new),))
+
+
+def _account(tenant_id: str, row, used: int, free: int) -> dict:
+    """Credits of one business. None = no limit: the main owner pays for the AI already."""
+    if tenant_id == "default":
+        return {"credits": used, "limit": None, "customLimit": False, "bought": 0, "left": None}
+    own, bought = (row["monthly_limit"], row["bought"]) if row else (None, 0)
+    limit = free if own is None else own
+    return {"credits": used, "limit": limit, "customLimit": own is not None, "bought": bought,
+            "left": max(0, limit - used) + bought}
+
+
+def _credits(conn, tenant_id: str) -> dict:
+    row = conn.execute("SELECT * FROM accounts WHERE tenant_id = ?", (tenant_id,)).fetchone()
+    used = conn.execute(f"SELECT COALESCE(SUM(credits), 0) FROM usage_events WHERE tenant_id = ? AND ts >= ? AND {_CHARGED}",
+                        (tenant_id, _ist_midnight(_usage_day()[:8] + "01"))).fetchone()[0]
+    return _account(tenant_id, row, used, _plans(conn)["freeCredits"])
+
+
+def credits(tenant_id: str) -> dict:
+    with _platform_connect() as conn:
+        return _credits(conn, tenant_id)
+
+
+def has_credits(tenant_id: str) -> bool:
+    return tenant_id == "default" or credits(tenant_id)["left"] > 0
+
+
+def change_credits(tenant_id: str, change: dict) -> None:
+    """{"limit": a month's free credits, None = everybody's} and/or {"add": bought credits, negative takes away}."""
+    with _platform_connect() as conn:
+        conn.execute("INSERT OR IGNORE INTO accounts (tenant_id) VALUES (?)", (tenant_id,))
+        if "limit" in change:
+            conn.execute("UPDATE accounts SET monthly_limit = ? WHERE tenant_id = ?", (change["limit"], tenant_id))
+        if change.get("add"):
+            conn.execute("UPDATE accounts SET bought = MAX(0, bought + ?) WHERE tenant_id = ?", (change["add"], tenant_id))
+
+
+ENGINE_PARTS = ("llm", "tts", "stt")
+
+
+def set_engine(tenant_id: str, engine: dict) -> None:
+    """The models the owner picked for one business; "" = the fastest. Kept twice: with the business,
+    where a call reads it, and centrally, so the admin panel need not open every business's database."""
+    with business(tenant_id):
+        for part in ENGINE_PARTS:
+            set_setting(f"engine_{part}", engine[part])
+    with _platform_connect() as conn:
+        conn.execute("INSERT INTO accounts (tenant_id, engine) VALUES (?, ?) "
+                     "ON CONFLICT(tenant_id) DO UPDATE SET engine = excluded.engine", (tenant_id, json.dumps(engine)))
+
+
+def engine(part: str) -> str:
+    """The model the owner picked for the active business; "" = the fastest."""
+    try:
+        return get_setting(f"engine_{part}")
+    except _dbdriver.Error:  # asked before the database exists
+        return ""
+
+
+def add_order(order_id: str, tenant_id: str, inr: int, credits_: int) -> None:
+    with _platform_connect() as conn:
+        conn.execute("INSERT INTO payments (order_id, tenant_id, inr, credits, created_at) VALUES (?, ?, ?, ?, ?)",
+                     (order_id, tenant_id, inr, credits_, datetime.now(timezone.utc).isoformat()))
+
+
+def orders(tenant_id: str) -> list[dict]:
+    with _platform_connect() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM payments WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 100", (tenant_id,))]
+
+
+def order_paid(order_id: str, payment_id: str) -> bool:
+    """Give the credits of a paid order. False if they were given before: asking twice never pays twice."""
+    with _platform_connect() as conn:
+        first = conn.execute("UPDATE payments SET payment_id = ?, paid_at = ? WHERE order_id = ? AND paid_at IS NULL",
+                             (payment_id, datetime.now(timezone.utc).isoformat(), order_id)).rowcount
+        if first:
+            conn.execute("INSERT INTO accounts (tenant_id, bought) SELECT tenant_id, credits FROM payments WHERE order_id = ? "
+                         "ON CONFLICT(tenant_id) DO UPDATE SET bought = bought + excluded.bought", (order_id,))
+        return bool(first)
 
 
 # --- Usage tracking + admin rollup (central DB, cross-tenant) ------------
-# Credits per action and the rupee rate. cost = credits x CREDIT_RATE_INR.
-CREDIT_WEIGHTS = {"call": 5, "reply": 1, "voice": 3, "feature": 1}
-CREDIT_RATE_INR = 1.0
 
-
-def record_usage_event(tenant_id: str, kind: str, feature: str, credits: int | None = None) -> None:
+def record_usage_event(tenant_id: str, kind: str, feature: str, credits: int = 0) -> None:
     """Log one usage event for a business (keyed by its real tenant_id). Never raises: the user's work comes first."""
     tenant_id = (tenant_id or "default").strip() or "default"
-    kind = (kind or "feature").strip() or "feature"
     feature = ((feature or kind).strip()[:60]) or kind
-    if credits is None:
-        credits = CREDIT_WEIGHTS.get(kind, 1)
     try:
         with _platform_connect() as conn:
             conn.execute(
                 "INSERT INTO usage_events (tenant_id, kind, feature, credits, ts) VALUES (?,?,?,?,?)",
-                (tenant_id, kind, feature, int(credits), datetime.now(timezone.utc).isoformat()),
+                (tenant_id, kind, feature, credits, datetime.now(timezone.utc).isoformat()),
             )
+            if credits and kind in CHARGED_KINDS and tenant_id != "default":
+                now = _credits(conn, tenant_id)  # this event is already in it
+                if (over := now["credits"] - now["limit"]) > 0:  # the month's free ones are gone: use bought ones
+                    conn.execute("UPDATE accounts SET bought = MAX(0, bought - ?) WHERE tenant_id = ?",
+                                 (min(over, credits), tenant_id))
     except _dbdriver.Error as e:
         log.warning("usage event not saved: %s", e)
 
 
 # shortcut: stops counting new visitors at this many a day, so a flood cannot fill the disk; raise it with real traffic
 VISITORS_PER_DAY = 5000
+INSIDE = "Login karke andar aaye"  # the last "page" of a visitor who did not turn back
 
 
-def record_visit(visitor: str, page: str) -> None:
-    """Log a page opened by someone who may have no login: once per visitor, page and day. Never raises."""
-    today = f"visitor:{_usage_day()}:"
+def record_visit(visitor: str, page: str, source: str = "") -> None:
+    """Log a page opened by someone who may have no login: one row per visitor, page and day, with the
+    last time, so the newest row is where they left. `source` is where they came from. Never raises."""
+    who, now = f"visitor:{_usage_day()}:{visitor}", datetime.now(timezone.utc).isoformat()
     try:
         with _platform_connect() as conn:
-            known = conn.execute("SELECT feature FROM usage_events WHERE tenant_id = ?", (today + visitor,)).fetchall()
-            if page in [r["feature"] for r in known]:
+            known = [r["feature"] for r in conn.execute(
+                "SELECT feature FROM usage_events WHERE tenant_id = ? AND kind = 'visit'", (who,))]
+            if page in known:
+                conn.execute("UPDATE usage_events SET ts = ? WHERE tenant_id = ? AND kind = 'visit' AND feature = ?",
+                             (now, who, page))
                 return
-            if not known and _visitors(conn, today) >= VISITORS_PER_DAY:
+            if not known and _visitors(conn, f"visitor:{_usage_day()}:") >= VISITORS_PER_DAY:
                 return
-            conn.execute("INSERT INTO usage_events (tenant_id, kind, feature, credits, ts) VALUES (?, 'visit', ?, 0, ?)",
-                         (today + visitor, page, datetime.now(timezone.utc).isoformat()))
+            rows = [(who, "visit", page, now)] + ([(who, "source", source, now)] if source and not known else [])
+            conn.executemany("INSERT INTO usage_events (tenant_id, kind, feature, credits, ts) VALUES (?, ?, ?, 0, ?)", rows)
     except _dbdriver.Error as e:
         log.warning("visit not saved: %s", e)
 
@@ -460,79 +568,102 @@ def _visitors(conn, prefix: str) -> int:
 
 
 def _tenant_names(conn) -> dict:
-    rows = conn.execute("SELECT tenant_id, username, email FROM users").fetchall()
-    names = {r["tenant_id"]: (r["username"] or r["email"] or r["tenant_id"]) for r in rows}
+    names = {r["tenant_id"]: r["username"] for r in conn.execute("SELECT tenant_id, username FROM users")}
     names.setdefault("default", "Owner (you)")
     return names
 
 
-def admin_usage_summary(days: int = 30, recent_rows: int = 40) -> dict:
-    """Cross-tenant credits/cost/feature rollup for the owner's admin dashboard."""
-    days = max(1, min(int(days or 30), 365))
-    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-    with _platform_connect() as conn:
-        names = _tenant_names(conn)
-        accounts = {r["tenant_id"]: r for r in conn.execute("SELECT tenant_id, verified, created_at FROM users")}
-        last_seen = dict(conn.execute(
-            "SELECT tenant_id, MAX(ts) FROM usage_events WHERE kind != 'visit' GROUP BY tenant_id").fetchall())
-        visitors = [dict(r) for r in conn.execute(
-            "SELECT substr(tenant_id, 9, 10) AS day, COUNT(DISTINCT tenant_id) AS n FROM usage_events "
-            "WHERE kind = 'visit' GROUP BY day ORDER BY day DESC LIMIT ?", (days,))]
-        grouped = conn.execute(
-            "SELECT tenant_id, feature, SUM(credits) AS credits, SUM(kind = 'feature') AS pages "
-            "FROM usage_events WHERE ts >= ? AND kind != 'visit' GROUP BY tenant_id, feature",
-            (since,),
-        ).fetchall()
-        recent = conn.execute(
-            "SELECT tenant_id, kind, feature, credits, ts FROM usage_events "
-            "ORDER BY id DESC LIMIT ?", (recent_rows,)
-        ).fetchall()
+def _daily(conn, days: int, tenant_id: str = "") -> list[dict]:
+    """One row per day in India, oldest first, days without anything included."""
+    today = datetime.fromisoformat(_usage_day())
+    keys = ("visitors", "signups", "active", "calls", "replies", "credits", "paidInr")
+    rows = {day: {"day": day, **dict.fromkeys(keys, 0)}
+            for day in ((today - timedelta(days=i)).date().isoformat() for i in range(days - 1, -1, -1))}
+    since = _ist_midnight(next(iter(rows)))
+    mine, who = (" AND tenant_id = ?", (tenant_id,)) if tenant_id else ("", ())
 
-    per_user: dict = {
-        t: {"tenant_id": t, "name": names.get(t, t), "credits": 0, "pages": 0, "last_seen": last_seen.get(t),
-            "joined": accounts[t]["created_at"] if t in accounts else None,
-            "verified": bool(accounts[t]["verified"]) if t in accounts else True, "_feat": {}}
-        for t in {**accounts, **last_seen}
-    }
-    per_feature: dict = {}
-    for r in grouped:
-        f, c, u = r["feature"], int(r["credits"] or 0), per_user[r["tenant_id"]]
-        u["credits"] += c
-        u["pages"] += r["pages"]
-        if c:  # an action saved without credits is history, not a page people like
-            u["_feat"][f] = u["_feat"].get(f, 0) + c
-            per_feature[f] = per_feature.get(f, 0) + c
+    def fill(sql: str, *args) -> None:
+        for r in conn.execute(sql, args):
+            if r["day"] in rows:
+                rows[r["day"]].update({k: r[k] or 0 for k in r.keys() if k != "day"})
+
+    fill(f"SELECT {_IST_DAY} AS day, COUNT(DISTINCT NULLIF(tenant_id, 'default')) AS active, SUM(kind = 'call') AS calls, "
+         f"SUM(kind = 'reply') AS replies, SUM(CASE WHEN {_CHARGED} THEN credits ELSE 0 END) AS credits "
+         f"FROM usage_events WHERE kind NOT IN ('visit', 'source', 'admin') AND ts >= ?{mine} GROUP BY day", since, *who)
+    fill(f"SELECT {_IST_DAY.replace('ts', 'paid_at')} AS day, SUM(inr) AS paidInr FROM payments "
+         f"WHERE paid_at >= ?{mine} GROUP BY day", since, *who)
+    if not tenant_id:
+        fill("SELECT substr(tenant_id, 9, 10) AS day, COUNT(DISTINCT tenant_id) AS visitors FROM usage_events "
+             "WHERE kind = 'visit' AND ts >= ? GROUP BY day", since)
+        fill(f"SELECT {_IST_DAY.replace('ts', 'created_at')} AS day, COUNT(*) AS signups FROM users "
+             "WHERE created_at >= ? AND tenant_id != 'default' GROUP BY day", since)
+    return list(rows.values())
+
+
+def admin_overview(days: int = 30, recent_rows: int = 40) -> dict:
+    """Everything the owner's admin panel shows: traffic, where people turn back, credits and money per business."""
+    days = max(1, min(int(days or 30), 365))
+    with _platform_connect() as conn:
+        names, plan = _tenant_names(conn), _plans(conn)
+        daily = _daily(conn, days)
+        since, month = _ist_midnight(daily[0]["day"]), _ist_midnight(_usage_day()[:8] + "01")
+
+        def rows(sql: str, *args) -> dict:
+            return {r["tenant_id"]: r for r in conn.execute(sql, args)}
+
+        def top(sql: str) -> list[dict]:
+            return [dict(r) for r in conn.execute(sql, (since,))]
+
+        people = rows("SELECT tenant_id, verified, created_at FROM users")
+        seen = rows("SELECT tenant_id, MAX(ts) AS ts FROM usage_events WHERE kind NOT IN ('visit', 'source', 'admin') GROUP BY tenant_id")
+        page = rows("SELECT tenant_id, feature, MAX(ts) FROM usage_events WHERE kind = 'feature' GROUP BY tenant_id")
+        did = rows("SELECT tenant_id, SUM(kind = 'call') AS calls, SUM(kind = 'reply') AS replies FROM usage_events "
+                   "WHERE kind IN ('call', 'reply') AND ts >= ? GROUP BY tenant_id", since)
+        used = rows(f"SELECT tenant_id, SUM(credits) AS n FROM usage_events WHERE {_CHARGED} AND ts >= ? GROUP BY tenant_id", month)
+        paid = rows("SELECT tenant_id, SUM(inr) AS inr FROM payments WHERE paid_at >= ? GROUP BY tenant_id", since)
+        account = rows("SELECT * FROM accounts")
+        numbers = rows("SELECT tenant_id, number FROM phone_lines WHERE number IS NOT NULL")
+        opened = conn.execute("SELECT COUNT(DISTINCT tenant_id) FROM usage_events WHERE kind = 'visit' AND ts >= ? "
+                              "AND feature IN ('Login page', 'App khola', ?)", (since, INSIDE)).fetchone()[0]
+        exits = [dict(r) for r in conn.execute(
+            "SELECT feature AS page, COUNT(*) AS n FROM (SELECT feature, MAX(ts) FROM usage_events "
+            "WHERE kind = 'visit' AND ts >= ? GROUP BY tenant_id) WHERE feature != ? GROUP BY feature ORDER BY n DESC",
+            (since, INSIDE))]
+        sources = top("SELECT feature AS source, COUNT(*) AS n FROM usage_events WHERE kind = 'source' AND ts >= ? "
+                      "GROUP BY feature ORDER BY n DESC LIMIT 15")
+        pages = top("SELECT feature AS page, COUNT(*) AS n FROM usage_events WHERE kind = 'feature' AND ts >= ? "
+                    "GROUP BY feature ORDER BY n DESC LIMIT 15")
+        recent = conn.execute("SELECT tenant_id, kind, feature, credits, ts FROM usage_events WHERE kind != 'source' "
+                              "ORDER BY id DESC LIMIT ?", (recent_rows,)).fetchall()
 
     users = []
-    for u in per_user.values():
-        u["top_feature"] = max(u["_feat"], key=u["_feat"].get) if u["_feat"] else "-"
-        u["cost_inr"] = round(u["credits"] * CREDIT_RATE_INR, 2)
-        u.pop("_feat", None)
-        users.append(u)
-    users.sort(key=lambda x: (x["last_seen"] or "", x["joined"] or ""), reverse=True)
-
-    top_features = sorted(
-        ({"feature": k, "credits": v} for k, v in per_feature.items()),
-        key=lambda x: x["credits"], reverse=True,
-    )
-    recent_out = [
-        {"name": "Visitor" if r["kind"] == "visit" else names.get(r["tenant_id"], r["tenant_id"]),
-         "kind": r["kind"], "feature": r["feature"], "credits": r["credits"], "ts": r["ts"]}
-        for r in recent
-    ]
+    for t in {"default": None, **people, **seen}:
+        info, own = people.get(t), account.get(t)
+        users.append({
+            "id": t, "name": names.get(t, t), "joined": info["created_at"] if info else None,
+            "verified": bool(info["verified"]) if info else True,
+            "lastSeen": seen[t]["ts"] if t in seen else None, "lastPage": page[t]["feature"] if t in page else "",
+            "calls": did[t]["calls"] if t in did else 0, "replies": did[t]["replies"] if t in did else 0,
+            "paidInr": paid[t]["inr"] if t in paid else 0, "number": numbers[t]["number"] if t in numbers else "",
+            "engine": {**dict.fromkeys(ENGINE_PARTS, ""), **json.loads(own["engine"] if own else "{}")},
+            **_account(t, own, used[t]["n"] if t in used else 0, plan["freeCredits"]),
+        })
+    users.sort(key=lambda u: (u["lastSeen"] or "", u["joined"] or ""), reverse=True)
+    new = [t for t, r in people.items() if t != "default" and r["created_at"] >= since]
+    total = lambda key: sum(d[key] for d in daily)
     return {
-        "rate_inr": CREDIT_RATE_INR,
-        "days": days,
-        "users": users,
-        "top_features": top_features,
-        "recent": recent_out,
-        "totals": {
-            "credits": sum(u["credits"] for u in users),
-            "cost_inr": round(sum(u["cost_inr"] for u in users), 2),
-            "users": len(users),
-            "visitors_today": next((v["n"] for v in visitors if v["day"] == _usage_day()), 0),
-        },
-        "visitors": visitors,
+        "days": days, "daily": daily, "users": users, "exits": exits, "sources": sources, "topPages": pages,
+        "totals": {"users": len(users) - 1, "newUsers": len(new),  # the owner is not a user
+                   "activeUsers": sum(t != "default" and r["ts"] >= since for t, r in seen.items()),
+                   "visitors": total("visitors"), "visitorsToday": daily[-1]["visitors"], "credits": total("credits"),
+                   "calls": total("calls"), "replies": total("replies"), "paidInr": total("paidInr"), "payingUsers": len(paid)},
+        "funnel": [{"label": label, "n": n} for label, n in (
+            ("Website par aaye", total("visitors")), ("App ya login page khola", opened), ("Account banaya", len(new)),
+            ("Email verify kiya", sum(bool(people[t]["verified"]) for t in new)),
+            ("Call ya jawab chalaya", sum(t in did for t in new)), ("Paise diye", sum(t in paid for t in new)))],
+        "recent": [{"name": "Visitor" if r["kind"] == "visit" else names.get(r["tenant_id"], r["tenant_id"]),
+                    "feature": r["feature"], "credits": r["credits"], "ts": r["ts"]} for r in recent],
+        "plans": plan,
     }
 
 
@@ -547,10 +678,10 @@ STORED = {
 def admin_user_history(tenant_id: str, rows: int = 200) -> dict | None:
     """One business for the owner's admin panel: pages opened, how much is stored, the newest events.
 
-    Counts only: what its customers said or wrote stays in the business's own login.
+    Counts only: its email, and what its customers said or wrote, stay in the business's own login.
     """
     with _platform_connect() as conn:
-        user = conn.execute("SELECT username, email, verified, created_at FROM users WHERE tenant_id = ?",
+        user = conn.execute("SELECT username, verified, created_at FROM users WHERE tenant_id = ?",
                             (tenant_id,)).fetchone()
         if not user and tenant_id != "default":
             return None
@@ -558,15 +689,20 @@ def admin_user_history(tenant_id: str, rows: int = 200) -> dict | None:
                              "GROUP BY feature ORDER BY n DESC", (tenant_id,)).fetchall()
         events = conn.execute("SELECT id, kind, feature, ts FROM usage_events WHERE tenant_id = ? "
                               "ORDER BY id DESC LIMIT ?", (tenant_id, rows)).fetchall()
+        paid = conn.execute("SELECT inr, credits, 'paid' AS status, paid_at AS ts FROM payments WHERE tenant_id = ? "
+                            "AND paid_at IS NOT NULL ORDER BY paid_at DESC", (tenant_id,)).fetchall()
+        daily = _daily(conn, 30, tenant_id)
     stored = []
     if tenant_id == "default" or os.path.exists(tenant_db_path(tenant_id)):
         with business(tenant_id), connect() as conn:
             stored = [{"label": label, "count": conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]}
                       for label, table in STORED.items()]
     return {
-        "name": user["username"] if user else "Owner (you)", "email": user["email"] if user else "",
+        "name": user["username"] if user else "Owner (you)",
         "verified": bool(user["verified"]) if user else True, "joined": user["created_at"] if user else None,
         "pages": [dict(r) for r in pages], "stored": stored, "events": [dict(r) for r in events],
+        "daily": [{k: d[k] for k in ("day", "credits", "calls", "replies")} for d in daily],
+        "payments": [dict(r) for r in paid],
     }
 
 

@@ -29,7 +29,9 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
 import activity
+import admin_link
 import db
+import webcall_gate
 
 log = logging.getLogger("voiceflow.auth")
 
@@ -57,6 +59,7 @@ if not _is_dev_open() and not API_TOKEN:
 _OPEN_PATHS = frozenset({
     "/health",
     "/health/ready",
+    "/api/plans",                 # The prices on the public website
     "/api/events",                # Verified via one-time ticket inside events.sse_endpoint
     "/api/vapi/webhook",          # Verified via X-Vapi-Secret
     "/api/phone/answer",          # Verified via Plivo's signature
@@ -187,7 +190,7 @@ def is_https_request(request: Request) -> bool:
 
 
 def login_rate_limit_key(request: Request, tenant_id: str = "default") -> str:
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = webcall_gate.get_real_client_ip(request)  # behind a proxy, request.client is the same for everyone
     clean_tenant = (tenant_id or "default").strip() or "default"
     return f"{client_ip}:{clean_tenant}"
 
@@ -526,6 +529,9 @@ class TokenAuthMiddleware(BaseHTTPMiddleware):
             configured = _configured_api_token()
             if token and configured and hmac.compare_digest(token, configured):
                 return await call_next(request)  # legacy API_TOKEN, kept for tooling
+            if record is None and path.startswith("/api/admin/") and await admin_link.from_the_owner(request):
+                request.state.from_the_owner = True
+                return await self._run(record, request, call_next)
             if record is None:
                 if not configured and _no_login_needed():
                     return await self._run(record, request, call_next)  # dev-open: dev only, no owner credential

@@ -94,7 +94,7 @@ def _current_provider() -> str:
     # Per-tenant DB override lets each business pick its provider from the UI;
     # falls back to the VOICE_PROVIDER env default when unset.
     try:
-        saved = (db.get_setting("voice_provider") or "").strip().lower()
+        saved = (db.engine("tts") or db.get_setting("voice_provider") or "").strip().lower()
         if saved and saved in VALID_PROVIDERS:
             return saved
     except Exception:
@@ -414,7 +414,7 @@ def gender(vid: str | None = None) -> str:
         stored = db.get_setting(VOICE_GENDER_KEY)
         if stored in ("female", "male"):
             return stored
-    for v in _library_cache:
+    for v in sum(_library_cache.values(), []):
         if v["id"] == vid and (g := _gender_from_text(v.get("description", ""))):
             return g
     if vid.lower() in _SARVAM_MALE:
@@ -468,7 +468,7 @@ def _headers() -> dict:
 
 # ── voice library ───────────────────────────────────────────────────────
 
-_library_cache: list[dict] = []
+_library_cache: dict[str, list[dict]] = {}  # provider -> its voices: shops can have different ones
 
 
 def _local_clone_voices() -> list[dict]:
@@ -507,17 +507,15 @@ def _local_clone_voices() -> list[dict]:
 
 async def library(refresh: bool = False) -> list[dict]:
     """Voices to choose from, Indian languages plus any saved cloned voices."""
-    global _library_cache
     p = _current_provider()
     if p == studio.TTS:
         return await studio.voices()
     local_clones = _local_clone_voices()
     if p == SARVAM_MODEL:
         return local_clones + _sarvam_library()
-    if _library_cache and not refresh:
-        return local_clones + _library_cache
-    _library_cache = await (_edge_library() if p == EDGE_MODEL else _cartesia_library())
-    return local_clones + _library_cache
+    if refresh or not _library_cache.get(p):
+        _library_cache[p] = await (_edge_library() if p == EDGE_MODEL else _cartesia_library())
+    return local_clones + _library_cache[p]
 
 
 def _sarvam_library() -> list[dict]:

@@ -21,6 +21,11 @@ __pycache__/
 *.db-wal
 *.db.backup*
 voiceflow.db*
+tenants/
+backups/
+.session_key
+.secrets_key
+.admin_key
 
 # Audio and dynamic uploads
 recordings/

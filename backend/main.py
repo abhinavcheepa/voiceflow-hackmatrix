@@ -39,10 +39,12 @@ for _key, _value in list(os.environ.items()):
 
 import asyncio  # noqa: E402
 import logging  # noqa: E402
+import math  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
 import time  # noqa: E402
 from datetime import datetime  # noqa: E402
+from urllib.parse import urlsplit  # noqa: E402
 
 import httpx  # noqa: E402
 
@@ -65,7 +67,7 @@ from fastapi import (  # noqa: E402
 from fastapi.exception_handlers import http_exception_handler  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse  # noqa: E402
-from pydantic import BaseModel, ValidationError  # noqa: E402
+from pydantic import BaseModel, Field, ValidationError  # noqa: E402
 
 import asterisk_ari  # noqa: E402
 import brain  # noqa: E402
@@ -90,6 +92,8 @@ import upload_security  # noqa: E402
 import whatsapp  # noqa: E402
 import whatsapp_web  # noqa: E402
 import adaptive  # noqa: E402
+import admin_link  # noqa: E402
+import billing  # noqa: E402
 import assistant_auth  # noqa: E402
 import auth
 from auth import TokenAuthMiddleware  # noqa: E402
@@ -106,6 +110,7 @@ app = FastAPI(
     openapi_url=None if _DOCS_OFF else "/openapi.json",
 )
 app.include_router(studio.router)
+app.include_router(billing.router)
 app.include_router(indicvoice_client.router)
 if not auth.IS_PROD:
     app.include_router(omnivoice_preview.router)
@@ -119,6 +124,7 @@ def validate_production_omnivoice_guard() -> None:
 
 log = logging.getLogger("voiceflow")
 
+NO_CREDITS = "Is mahine ke credits khatam ho gaye. Menu mein Credits page se aur lein."
 PLAIN_ERROR = "Yeh suvidha abhi uplabdh nahi hai. Thodi der baad dobara koshish karein."
 _TECHNICAL = re.compile(r"\.env\b|[A-Z]{2,}_[A-Z_]{2,}|\bpolicy\b|\bbridge\b|https?://|localhost|127\.0\.0\.1|not installed")
 
@@ -209,6 +215,28 @@ class CustomerLoginRequest(BaseModel):
     tenant_id: str = "default"
 
 
+class CreditChange(BaseModel):
+    limit: int | None = Field(None, ge=0, le=1_000_000)
+    add: int | None = Field(None, ge=-1_000_000, le=1_000_000)
+
+
+class EngineChoice(BaseModel):
+    llm: str = ""
+    tts: str = ""
+    stt: str = ""
+
+
+class Pack(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    inr: int = Field(ge=1, le=500_000)
+    credits: int = Field(ge=1, le=1_000_000)
+
+
+class Plans(BaseModel):
+    freeCredits: int = Field(ge=0, le=1_000_000)
+    packs: list[Pack] = Field(max_length=10)
+
+
 class BootstrapRequest(BaseModel):
     username: str = ""
     passphrase: str
@@ -222,7 +250,10 @@ def _owner_only() -> None:
 
 
 def _admin_panel_only(request: Request) -> None:
-    """The admin panel answers only on this machine. 404, so the public link never shows it exists."""
+    """The admin panel answers only on this machine, or to a request the owner's laptop signed (admin_link).
+    404, so the public link never shows it exists."""
+    if getattr(request.state, "from_the_owner", False):
+        return
     if not _from_this_computer(request):
         raise HTTPException(404, "Not Found")
     _owner_only()
@@ -321,6 +352,7 @@ def auth_login(payload: LoginRequest, request: Request, response: Response) -> d
     if tenant != "default":
         db.ensure_tenant_db(tenant)  # make sure this business's own workspace file exists
     db.record_usage_event(tenant, "account", "Login kiya", 0)
+    db.record_visit(_visitor(request), db.INSIDE)
     tok, csrf_tok, ttl = auth.issue_session(tenant)
     _set_session_cookies(response, request, tok, csrf_tok, ttl)
     return {
@@ -332,6 +364,10 @@ def auth_login(payload: LoginRequest, request: Request, response: Response) -> d
         "username": user["username"],
         "email": user["email"],
     }
+
+
+def _visitor(request: Request) -> str:
+    return auth.visitor_id(webcall_gate.get_real_client_ip(request), request.headers.get("user-agent", ""))
 
 
 SIGNUPS_PER_HOUR = 20  # per address: a whole office or class can share one
@@ -383,6 +419,7 @@ def auth_signup(payload: SignupRequest, request: Request, response: Response) ->
     if not db.create_user(email, username, pw_hash, tenant, verified=0 if otp_on else 1):
         raise HTTPException(409, detail={"field": "email", "message": "Account pehle se mojood hai"})
     db.record_usage_event(tenant, "account", "Account banaya", 0)
+    db.record_visit(_visitor(request), "Sign-up form bhara")
 
     if otp_on:
         code = f"{secrets.randbelow(1000000):06d}"
@@ -431,6 +468,7 @@ def auth_verify_otp(payload: VerifyOtpRequest, request: Request, response: Respo
     if not tenant:
         raise HTTPException(400, detail={"field": "code", "message": "Account nahi mila"})
     db.record_usage_event(tenant, "account", "Email verify kiya", 0)
+    db.record_visit(_visitor(request), db.INSIDE)
     if tenant != "default":
         db.ensure_tenant_db(tenant)
     tok, csrf_tok, ttl = auth.issue_session(tenant)
@@ -756,18 +794,15 @@ def get_system_info(request: Request) -> dict:
 @app.get("/health/ready")
 async def health_ready() -> dict:
     """Readiness check verifying core subsystems are initialized and responsive."""
-    return {
-        "ready": True,
-        "worker": worker.state().get("running", False),
-        "db": True,
-        "model": brain.CHAT_MODEL,
-        "stt": brain.stt_backend(),
-    }
+    return {"ready": True, "worker": worker.state().get("running", False), "db": True}
 
 
 @app.get("/health")
-def health() -> dict:  # not async: it reads the database for ~0.1 s, which would freeze live calls
-    """Which integrations are live. The dashboard uses this to warn on setup gaps."""
+def health(request: Request) -> dict:  # not async: it reads the database for ~0.1 s, which would freeze live calls
+    """Which integrations are live, for a signed-in dashboard. Everyone else learns only that it runs."""
+    if not auth.check_auth(request) and not auth.verify_session_token(
+            auth._extract_token(request) or request.cookies.get(auth.SESSION_COOKIE_NAME)):
+        return {"ok": True}
     import recording
     self_chk = getattr(app.state, "self_check", None)
     if not self_chk:
@@ -931,18 +966,9 @@ def put_models_routing(request: Request, payload: dict = Body(...)) -> dict:
     return provider_router.routing_summary()
 
 
-@app.post("/api/models/switch", dependencies=[Depends(_owner_only)])
-def switch_model(request: Request, payload: dict = Body(...)) -> dict:
-    # 1. Bearer token auth check
-    if auth.API_TOKEN and not auth.check_auth(request):
-        raise HTTPException(401, "Missing or invalid API token")
-
-    cat = payload.get("type")
-    model_id = payload.get("model_id")
-    if not cat or not model_id:
-        raise HTTPException(400, "Missing type or model_id")
-
-    # 2. Explicit registry check (no substring matching)
+def _usable_model(cat: str, model_id: str) -> dict:
+    """The registry entry of a model that customers may get, or the reason it cannot be used."""
+    # Explicit registry check (no substring matching)
     entry = PROVIDER_REGISTRY.get(model_id)
     if not entry or entry["type"] != cat:
         raise HTTPException(400, f"Unknown or unregistered model_id: '{model_id}' for type '{cat}'")
@@ -957,18 +983,20 @@ def switch_model(request: Request, payload: dict = Body(...)) -> dict:
         except (studio.StudioError, ValueError) as e:
             raise HTTPException(503, str(e)) from e
 
-    # 3. NVIDIA_ENABLED check
+    # NVIDIA_ENABLED check
     if entry.get("requires_nvidia") and not is_nvidia_enabled():
         raise HTTPException(400, f"Cannot activate {model_id}: NVIDIA endpoints are disabled. Set NVIDIA_ENABLED=1 in backend/.env to enable.")
 
-    # 4. Credential configuration check
+    # Credential configuration check
     if not is_provider_configured(entry):
         raise HTTPException(
             400,
             f"Cannot activate {model_id}: Required key ({entry.get('key_env')}) is not configured (set it in Model Engine or backend/.env)",
         )
+    if model_id == "local" and not brain._local_stt_available():
+        raise HTTPException(400, "Whisper is not installed on this server")
 
-    # 5. Customer-facing RAG eval gate check for LLMs
+    # Customer-facing RAG eval gate check for LLMs
     # TTS (Magpie) requires only NVIDIA_ENABLED=1; LLMs require BOTH NVIDIA_ENABLED=1 and eval pass (dev + held-out)
     if cat == "llm" and entry.get("eval_gate_required") and not check_rag_eval_gate(model_id):
         raise HTTPException(
@@ -976,8 +1004,23 @@ def switch_model(request: Request, payload: dict = Body(...)) -> dict:
             f"Cannot activate {model_id} for customer traffic: Model has not passed the RAG evaluation gate "
             f"(both dev eval and held-out run required in DB). Marked as 'experimental: test calls only, never customer traffic'."
         )
+    return entry
 
-    # 6. Apply runtime globals and persist choice in SQLite
+
+@app.post("/api/models/switch", dependencies=[Depends(_owner_only)])
+def switch_model(request: Request, payload: dict = Body(...)) -> dict:
+    # 1. Bearer token auth check
+    if auth.API_TOKEN and not auth.check_auth(request):
+        raise HTTPException(401, "Missing or invalid API token")
+
+    cat = payload.get("type")
+    model_id = payload.get("model_id")
+    if not cat or not model_id:
+        raise HTTPException(400, "Missing type or model_id")
+
+    entry = _usable_model(cat, model_id)
+
+    # 2. Apply runtime globals and persist choice in SQLite
     if cat == "llm":
         brain.CHAT_MODEL = model_id
         brain.CHAT_BASE_URL = entry["base_url"]
@@ -2025,7 +2068,10 @@ def update_business_profile(request: Request, payload: dict | None = None) -> di
 
 @app.get("/api/voice/profile")
 def voice_profile() -> dict:
-    return {**voice.profile(), "style": db.get_setting(brain.STYLE_KEY, brain.DEFAULT_STYLE)}
+    profile = {**voice.profile(), "style": db.get_setting(brain.STYLE_KEY, brain.DEFAULT_STYLE)}
+    if db.current_tenant() != "default":
+        profile.pop("providers", None)  # which service speaks for a shop is the owner's choice, in the admin panel
+    return profile
 
 
 @app.get("/api/voice/library")
@@ -2059,20 +2105,25 @@ def voice_select(voice_id: str = Body(...), name: str = Body(...)) -> dict:
     return voice.profile()
 
 
-@app.post("/api/voice/provider")
+def _fitting_voice() -> None:
+    """Give the provider in use a ready-made voice of its own, so it speaks immediately."""
+    ready_made = {"sarvam": ("ritu", "Ritu"), "edge": ("hi-IN-SwaraNeural", "Swara"),
+                  "cartesia": ("e6b71342-48f1-4c70-a13a-d197b176ff24", "Sana")}
+    if fitting := ready_made.get(voice._current_provider()):
+        try:
+            voice.select(*fitting)
+        except ValueError:
+            pass
+
+
+@app.post("/api/voice/provider", dependencies=[Depends(_owner_only)])
 def voice_provider(provider: str = Body(..., embed=True)) -> dict:
     """Let the user switch TTS provider from the dashboard (per-tenant)."""
     p = (provider or "").strip().lower()
     if p not in voice.VALID_PROVIDERS:
         raise HTTPException(400, f"Unknown provider: {provider}")
     db.set_setting("voice_provider", p)
-    # Give the new provider a working ready-made voice so it speaks immediately.
-    default_voice = {"sarvam": "ritu", "edge": "hi-IN-SwaraNeural"}.get(p)
-    if default_voice:
-        try:
-            voice.select(default_voice, default_voice)
-        except ValueError:
-            pass
+    _fitting_voice()
     return voice.profile()
 
 
@@ -2289,12 +2340,16 @@ async def voice_preview(
             raise HTTPException(400, f"Unknown TTS provider: {provider!r}")
         if not is_provider_configured(entry):
             raise HTTPException(400, f"TTS provider {chosen_provider!r} is not configured")
+    tenant = db.current_tenant()
+    if not db.has_credits(tenant):
+        raise HTTPException(429, NO_CREDITS)
     try:
         audio = await voice.synthesize(text, language, as_voice=voice_id, provider=chosen_provider)
     except indicvoice_client.IndicVoiceConsentError as err:
         raise HTTPException(err.status_code, err.reason) from err
     except RuntimeError as e:
         raise HTTPException(503, str(e))
+    db.record_usage_event(tenant, "voice", "Awaaz banayi", math.ceil(len(text) / 300))
     return Response(content=audio, media_type=voice.OUTPUT_MIME)
 
 
@@ -2600,16 +2655,19 @@ def analytics(days: int = 30) -> dict:
 # --- usage tracking + owner admin ---------------------------------------
 
 @app.post("/api/track")
-def track_usage(feature: str = Body("", embed=True), kind: str = Body("feature", embed=True)) -> dict:
-    """Fire-and-forget usage beacon from the dashboard (per logged-in business)."""
-    db.record_usage_event(db.current_tenant(), kind, feature)
+def track_usage(feature: str = Body("", embed=True)) -> dict:
+    """Fire-and-forget: which page a logged-in business opened."""
+    db.record_usage_event(db.current_tenant(), "feature", feature)
     return {"ok": True}
 
 
-@app.get("/api/admin/usage", dependencies=[Depends(_admin_panel_only)])
-def admin_usage(days: int = 30, recent: int = Query(40, ge=1, le=20000)) -> dict:
-    """Cross-tenant credits / cost / feature rollup. Owner ('default') only."""
-    return db.admin_usage_summary(days, recent)
+def _admin_plans() -> dict:
+    return {**db.plans(), **billing.prices()}
+
+
+@app.get("/api/admin/overview", dependencies=[Depends(_admin_panel_only)])
+def admin_overview(days: int = 30, recent: int = Query(40, ge=1, le=2000)) -> dict:
+    return {**db.admin_overview(days, recent), "plans": _admin_plans()}
 
 
 @app.get("/api/admin/users/{tenant}", dependencies=[Depends(_admin_panel_only)])
@@ -2619,6 +2677,99 @@ def admin_user(tenant: str, rows: int = Query(200, ge=1, le=20000)) -> dict:
     if not found:
         raise HTTPException(404, "Ye account nahi mila")
     return found
+
+
+def _admin_row(tenant: str) -> dict:
+    row = next((u for u in db.admin_overview()["users"] if u["id"] == tenant), None)
+    if not row:
+        raise HTTPException(404, "Ye account nahi mila")
+    return row
+
+
+@app.put("/api/admin/users/{tenant}/credits", dependencies=[Depends(_admin_panel_only)])
+def admin_credits(tenant: str, change: CreditChange) -> dict:
+    _admin_row(tenant)
+    if tenant == "default":
+        raise HTTPException(422, "Main account par koi limit nahi lagti.")
+    asked = change.model_dump(exclude_unset=True)
+    if asked.get("add", 0) is None or not asked:
+        raise HTTPException(422, "Limit ya credits daalein.")
+    db.change_credits(tenant, asked)
+    if "limit" in asked:
+        db.record_usage_event(tenant, "admin", "Admin ne limit rakhi: " + ("sabke jaisi" if change.limit is None else str(change.limit)))
+    if asked.get("add"):
+        db.record_usage_event(tenant, "admin", f"Admin ne credits badle: {change.add:+d}")
+    return _admin_row(tenant)
+
+
+# On the owner's own computer only, or for photos and not for talking.
+_NOT_PER_SHOP = {studio.TTS, studio.ASR, "indicvoice", "deepseek-ai/deepseek-v4.1-flash"}
+# Tried on 28 December 2026 with a Hindi sentence. Shown with the reason; take a line out once it works.
+_FAILED_TRIAL = {
+    "magpie": "Jaanch mein is awaaz se jawab nahi aaya",
+    "local": "Jaanch mein ye Hindi theek se nahi samajh paya",
+}
+
+
+def _shop_model(part: str, model_id: str) -> None:
+    """Raises the reason if a shop cannot get this model."""
+    if model_id in _NOT_PER_SHOP or model_id in _FAILED_TRIAL:
+        raise HTTPException(422, _FAILED_TRIAL.get(model_id, f"{model_id} kisi dukaan ko nahi diya ja sakta."))
+    _usable_model(part, model_id)
+
+
+@app.get("/api/admin/engines", dependencies=[Depends(_admin_panel_only)])
+def admin_engines() -> dict:
+    """The models the owner can give a business, and why one cannot be used right now."""
+    out: dict[str, list] = {part: [] for part in db.ENGINE_PARTS}
+    for model_id, entry in PROVIDER_REGISTRY.items():
+        if model_id in _NOT_PER_SHOP:
+            continue
+        why = ""
+        try:
+            _shop_model(entry["type"], model_id)
+        except HTTPException as e:
+            why = str(e.detail)
+        out[entry["type"]].append({"id": model_id, "name": entry["name"], "note": entry["description"], "ready": not why, "why": why})
+    return out
+
+
+@app.put("/api/admin/users/{tenant}/engine", dependencies=[Depends(_admin_panel_only)])
+def admin_engine(tenant: str, choice: EngineChoice) -> dict:
+    _admin_row(tenant)
+    chosen = choice.model_dump()
+    for part, model_id in chosen.items():
+        if model_id:
+            _shop_model(part, model_id)
+    with db.business(tenant):
+        before = voice._current_provider()
+    db.set_engine(tenant, chosen)
+    with db.business(tenant):
+        if voice._current_provider() != before:
+            _fitting_voice()
+    db.record_usage_event(tenant, "admin", "Admin ne engine badla")
+    return _admin_row(tenant)
+
+
+@app.put("/api/admin/plans", dependencies=[Depends(_admin_panel_only)])
+def admin_plans(new: Plans) -> dict:
+    db.set_plans(new.model_dump())
+    return _admin_plans()
+
+
+@app.api_route("/api/admin/live/{rest:path}", methods=["GET", "PUT"], dependencies=[Depends(_admin_panel_only)])
+async def admin_live(rest: str, request: Request) -> Response:
+    """The public server's admin panel, for this computer only: it signs, that one checks (admin_link)."""
+    if not os.getenv("LIVE_ADMIN_URL", "").strip():
+        raise HTTPException(503, "Live website ka pata is computer par nahi hai (LIVE_ADMIN_URL).")
+    target = f"/api/admin/{rest}" + (f"?{request.url.query}" if request.url.query else "")
+    try:
+        r = await admin_link.ask_live(brain.http(), request.method, target, await request.body())
+    except httpx.HTTPError as e:
+        raise HTTPException(502, "Live website ne jawab nahi diya. Internet dekh kar dobara koshish karein.") from e
+    if r.status_code == 401:  # passed on as it is, it would sign the owner out here
+        raise HTTPException(502, "Live website is computer ko abhi nahi pehchanti (ADMIN_PUBLIC_KEY).")
+    return Response(r.content, r.status_code, media_type=r.headers.get("content-type"))
 
 
 @app.get("/api/admin/latency", dependencies=[Depends(_admin_panel_only)])
@@ -2826,31 +2977,23 @@ async def web_call_ticket(request: Request) -> dict:
             if not owner_session and not assistant_auth.auth_manager.verify_session_token(bearer):
                 raise HTTPException(403, "Assistant mode requires owner login.")
 
-    # Phase 2: per-business daily free-call cap on the OWNER's API keys. The main
-    # business (tenant "default") is unlimited — it owns the keys; every NEW signed-up
-    # business gets DAILY_CALL_LIMIT calls/day, then is blocked until IST midnight.
+    # The calls run on the OWNER's API keys: the main business is unlimited, every other
+    # one has the credits the owner gave it in the admin panel plus what it bought.
     sess_tenant = (
         auth.verify_session_token(auth._extract_token(request))
         or auth.verify_session_token(request.cookies.get(auth.SESSION_COOKIE_NAME))
     )
-    if sess_tenant and sess_tenant != "default":
-        try:
-            limit = int(os.getenv("DAILY_CALL_LIMIT", "10"))
-        except ValueError:
-            limit = 10
-        if limit < 1:
-            limit = 10
-        allowed, _used = db.check_and_bump_daily_calls(sess_tenant, limit)
-        if not allowed:
-            raise HTTPException(429, f"Aaj ki free calls ({limit}) khatam ho gayi. Kal phir try karein.")
+    if sess_tenant and not db.has_credits(sess_tenant):
+        raise HTTPException(429, NO_CREDITS)
 
     try:
-        token = await webcall_gate.gate.issue_ticket(client_ip, mode=mode, agent_id=agent_id)
+        token = await webcall_gate.gate.issue_ticket(client_ip, mode=mode, agent_id=agent_id,
+                                                     budget=not sess_tenant or _on_free_credits(sess_tenant))
         return {"ticket": token, "ttl": 30, "expiresIn": 30}
     except PermissionError as e:
-        raise HTTPException(429, str(e))
+        raise HTTPException(429, "Bahut jaldi-jaldi call shuru ho rahi hain. 10 minute baad koshish karein.") from e
     except ValueError as e:
-        raise HTTPException(402, str(e))
+        raise HTTPException(402, "Aaj ke free call minute khatam ho gaye. Kal dobara koshish karein.") from e
 
 
 @app.websocket("/api/web-call/ws")
@@ -2880,7 +3023,9 @@ async def web_call(ws: WebSocket) -> None:
     await ws.accept(subprotocol=subprotocol_selected)
 
     # 3. Daily budget check (global and per-IP)
-    if not await webcall_gate.gate.check_budget_ok(client_ip):
+    caller = (auth.verify_session_record(ws.cookies.get(auth.SESSION_COOKIE_NAME)) or {}).get("tenant_id")
+    budgeted = not caller or _on_free_credits(caller)
+    if budgeted and not await webcall_gate.gate.check_budget_ok(client_ip):
         await ws.close(code=webcall_gate.WS_CLOSE_BUDGET_EXCEEDED)
         return
 
@@ -2950,7 +3095,7 @@ async def web_call(ws: WebSocket) -> None:
     frame_times: list[float] = []
     session.open_record()
     if login:
-        db.record_usage_event(tenant, "call", "Assistant se baat ki" if assistant else "Web call ki")
+        db.record_usage_event(tenant, "call", "Assistant se baat ki" if assistant else "Web call ki", db.CREDITS_PER_MINUTE)
     await ws.send_json(
         {"type": "connected", "callId": session.id, "agent": session.agent.get("name", ""), "live": live}
     )
@@ -3020,10 +3165,27 @@ async def web_call(ws: WebSocket) -> None:
     finally:
         if slot_acquired:
             duration_sec = time.time() - call_start_time
-            await webcall_gate.gate.release_slot(session.id, client_ip, duration_sec)
+            await webcall_gate.gate.release_slot(session.id, client_ip, duration_sec if budgeted else 0)
+            if login:
+                _charge_minutes(tenant, duration_sec)
         session.close_record()
         _finalize_later(session)
         _reset_tenant()
+
+
+def _on_free_credits(tenant: str) -> bool:
+    """The free daily minutes of all callers together protect the owner's bill from made-up accounts.
+    Shops that bought credits, or got their own limit from the owner, do not share them."""
+    now = db.credits(tenant)
+    return not (now["bought"] or now["customLimit"])
+
+
+def _charge_minutes(tenant: str, seconds: float) -> None:
+    """The first minute was paid at the start of the call.
+
+    shortcut: a call that is running is not cut when the credits end; the maximum call length bounds the loss."""
+    if (more := math.ceil(seconds / 60) - 1) > 0:
+        db.record_usage_event(tenant, "minutes", f"Call {more + 1} minute chali", more * db.CREDITS_PER_MINUTE)
 
 
 _finalizing: set[asyncio.Task] = set()
@@ -3193,12 +3355,13 @@ def admin_phone_lines() -> dict:
 
 @app.put("/api/admin/phone-lines/{tenant}", dependencies=[Depends(_admin_panel_only)])
 def admin_phone_line_assign(tenant: str, number: str = Body(..., embed=True)) -> dict:
+    _admin_row(tenant)
     number = _indian_number(number)
     if number and number == db.phone_line(tenant)["ownNumber"]:
         raise HTTPException(422, "Ye to dukaan ka apna number hai. Yahan khareeda hua number daalein.")
     try:
         db.assign_phone_number(tenant, number)
-    except (ValueError, LookupError) as e:
+    except ValueError as e:
         raise HTTPException(409, str(e)) from e
     return {"ok": True}
 
@@ -3228,8 +3391,8 @@ async def phone_answer(request: Request) -> Response:
         return answer(phone_call.HANG_UP, "no agent is switched on")
     if webcall_gate.gate.active_count >= webcall_gate.MAX_CONCURRENT_WEBCALLS:
         return answer(phone_call.HANG_UP, "all lines are busy")
-    if not db.check_and_bump_daily_calls(f"phone:{tenant}", int(os.getenv("PHONE_DAILY_CALLS") or 50))[0]:
-        return answer(phone_call.HANG_UP, "this shop's calls for today are used up")
+    if not db.has_credits(tenant):
+        return answer(phone_call.HANG_UP, "this shop has no credits left")
     caller = db.normalize_phone(form.get("From", ""))
     # Some networks show the forwarding shop instead of the caller. Then we do not know who it is.
     if not caller.isdigit() or caller == db.phone_line(tenant)["ownNumber"]:
@@ -3251,17 +3414,19 @@ async def phone_stream(ws: WebSocket, ticket: str) -> None:
         if not await webcall_gate.gate.acquire_slot(session.id, "phone"):
             await ws.close(code=webcall_gate.WS_CLOSE_SERVER_BUSY)
             return
+        started = time.time()
         try:
             await ws.accept()
             session.open_record()
-            db.record_usage_event(call["tenant"], "call", "Phone call")
+            db.record_usage_event(call["tenant"], "call", "Phone call", db.CREDITS_PER_MINUTE)
             await phone_call.talk(ws, session)
             await ws.close()  # ends the call on Plivo's side too
         except (WebSocketDisconnect, asyncio.TimeoutError):
             pass
         finally:
-            # 0 seconds: phone calls have their own daily limit and must not use up the web call one.
+            # 0 seconds: phone calls use credits and must not use up the web calls' daily minutes.
             await webcall_gate.gate.release_slot(session.id)
+            _charge_minutes(call["tenant"], time.time() - started)
             session.close_record()
             _finalize_later(session)
 
@@ -3434,18 +3599,37 @@ if os.path.isdir(_WEBUI):
     if os.path.isdir(_assets_dir):
         app.mount("/assets", BuiltFiles(directory=_assets_dir), name="assets")
 
-    _PAGES = {"app": "App khola", "me": "Customer page khola"}
+    _SITE = os.path.join(_WEBUI, "site")  # the public pages, finished by the website build
+    _PAGES = {"home": "Website ka pehla page", "app": "Login page", "me": "Customer page", "pricing": "Pricing page",
+              "how-it-works": "Kaise kaam karta hai", "privacy": "Privacy page", "terms": "Terms page", "refunds": "Refund page"}
+
+    def _source(request: Request) -> str:
+        """The site or campaign that sent this visitor."""
+        came_from = request.query_params.get("utm_source") or urlsplit(request.headers.get("referer", "")).hostname or ""
+        if came_from == (request.headers.get("host") or "").split(":")[0]:
+            return ""
+        return re.sub(r"[^\w.-]", "", came_from).removeprefix("www.")[:40] or "Seedha link"
 
     @app.get("/{full_path:path}")
-    def _serve_spa(full_path: str, request: Request):
-        # Real API 404s stay 404; everything else falls back to the SPA shell.
+    def _serve_page(full_path: str, request: Request):
+        """A built file, the app itself for /app and /me, or a public page. Anything else is a real 404."""
         if full_path.startswith("api/") or full_path == "health":
             return JSONResponse({"detail": "Not Found"}, status_code=404)
         target = os.path.normpath(os.path.join(_WEBUI, full_path))
         if full_path and target.startswith(_WEBUI + os.sep) and os.path.isfile(target):
             return FileResponse(target)
+        name = full_path.strip("/") or "home"
+        first = name.split("/")[0]
+        here = _from_this_computer(request)
+        no_cache = {"Cache-Control": "no-cache"}
+        if first in ("app", "me") or (first == "admin" and here) or not os.path.isdir(_SITE):
+            page = os.path.join(_WEBUI, "index.html")
+        else:
+            page = os.path.join(_SITE, f"{name}.html")
+            if not re.fullmatch(r"[a-z-]+", name) or name == "404" or not os.path.isfile(page):
+                return FileResponse(os.path.join(_SITE, "404.html"), 404, no_cache)
         agent = request.headers.get("user-agent", "")
-        if "Mozilla" in agent and not re.search("bot|crawl|spider", agent, re.I) and not _from_this_computer(request):
-            db.record_visit(auth.visitor_id(webcall_gate.get_real_client_ip(request), agent),
-                            _PAGES.get(full_path.split("/")[0], "Website ka pehla page"))
-        return FileResponse(os.path.join(_WEBUI, "index.html"), headers={"Cache-Control": "no-cache"})
+        if "Mozilla" in agent and not re.search("bot|crawl|spider", agent, re.I) and not here:
+            inside = first == "app" and auth.verify_session_token(request.cookies.get(auth.SESSION_COOKIE_NAME))
+            db.record_visit(_visitor(request), db.INSIDE if inside else _PAGES.get(first, first), _source(request))
+        return FileResponse(page, headers=no_cache)

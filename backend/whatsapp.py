@@ -497,6 +497,12 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
         log.warning("[whatsapp:trace] reply_to aborted at send-time: %s for %s", dec.reason, db.mask_phone(sender))
         return
     db.log_decision(sender, "send_time_reply_to", "allowed", "allowlisted recipient confirmed at send-time")
+    shop = db.current_tenant()
+    if not db.has_credits(shop):  # the message stays in the inbox for the shop to answer itself
+        log.warning("[whatsapp:trace] no credits left, not answering %s", db.mask_phone(sender))
+        if message_id:
+            db.clear_needs_reply(message_id)
+        return
 
     # Rate limits: per-number cooldown, global sends/min, daily send cap
     rate_err = rate_limiter.check(sender)
@@ -566,6 +572,7 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
             events.broadcast("message_update", {"phone": sender, "direction": "us", "name": name})
             rate_limiter.record_send(sender)
             log.info("[whatsapp:trace] streamed voice reply sent to %s", db.mask_phone(sender))
+            db.record_usage_event(shop, "reply", "WhatsApp ka jawab", db.CREDITS_PER_REPLY)
             if message_id:
                 db.clear_needs_reply(message_id)
             return
@@ -625,6 +632,7 @@ async def reply_to(sender: str, name: str | None, incoming: str, is_voice: bool,
     events.broadcast("message_update", {"phone": sender, "direction": "us", "name": name})
     rate_limiter.record_send(sender)
     log.info("[whatsapp:trace] send result: reply sent to %s (voice=%s)", db.mask_phone(sender), is_voice)
+    db.record_usage_event(shop, "reply", "WhatsApp ka jawab", db.CREDITS_PER_REPLY)
 
     # Answered — nothing left to pick up on the next startup.
     if message_id:

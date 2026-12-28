@@ -326,6 +326,6 @@ def test_routing_endpoints_and_hub_health(router_db, monkeypatch):
     assert r_hub.status_code == 200
     assert r_hub.json()["routing"] == {"mode": "fastest", "note": "no data yet"}
 
-    r_health = client.get("/health")
+    r_health = client.get("/health", headers=headers)
     assert r_health.status_code == 200
     assert r_health.json()["routing"] == {"mode": "fastest", "note": "no data yet"}
