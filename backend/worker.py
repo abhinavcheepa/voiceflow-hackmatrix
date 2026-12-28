@@ -126,6 +126,16 @@ async def _process_job(job: dict) -> None:
         _state["last_error"] = error_text
 
 
+async def backup_daily() -> None:
+    """The only background job of the hosted site (serve.py): a copy of every database, once a day."""
+    while True:
+        try:
+            await asyncio.to_thread(db.backup_all)  # does nothing when today's copy exists
+        except Exception as e:  # noqa: BLE001
+            log.error("daily backup failed: %s", e)
+        await asyncio.sleep(3600)
+
+
 async def run_forever() -> None:
     """Main worker loop. Started as an asyncio task in the FastAPI lifespan.
 

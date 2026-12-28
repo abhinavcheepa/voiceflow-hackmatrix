@@ -22,6 +22,10 @@ log = logging.getLogger("voiceflow.recording")
 HERE = os.path.dirname(os.path.abspath(__file__))
 REC_DIR = os.getenv("RECORDINGS_DIR") or os.path.join(HERE, "recordings")
 
+# Room kept for the databases: on a full disk no booking or call could be saved.
+# shortcut: new recordings stop there, words and summary stay. Get a bigger disk before it happens often.
+MIN_FREE_BYTES = 60 * 1024 * 1024
+
 _SAFE_ID = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 
 
@@ -86,6 +90,8 @@ class Recorder:
             return
         try:
             os.makedirs(self.dir, exist_ok=True)
+            if shutil.disk_usage(self.dir).free < MIN_FREE_BYTES:
+                raise OSError("disk almost full")
             self.count += 1
             with open(os.path.join(self.dir, f"{self.count:04d}-{role}.{ext}"), "wb") as f:
                 f.write(audio)

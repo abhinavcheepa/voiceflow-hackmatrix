@@ -15,6 +15,7 @@ import auth
 import db
 import events
 import main
+import recording
 import request_guard
 import voice
 
@@ -309,6 +310,29 @@ def test_daily_backup_opens_and_old_ones_go(site, tmp_path):
     stamp = os.path.getmtime(os.path.join(folder, "main.db"))
     time.sleep(0.05)
     assert db.backup_all(keep=3) == folder and os.path.getmtime(os.path.join(folder, "main.db")) == stamp
+
+
+def test_hosted_site_makes_the_daily_backup(site, tmp_path, monkeypatch):
+    naps = []
+
+    async def nap(seconds):
+        naps.append(seconds)
+        if len(naps) == 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(main.worker.asyncio, "sleep", nap)
+    monkeypatch.setattr(main.worker.db, "backup_all", lambda real=db.backup_all: real() if naps else 1 / 0)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(main.worker.backup_daily())  # the first try fails, the next one still comes
+    assert [os.path.exists(tmp_path / "backups" / day / "main.db") for day in os.listdir(tmp_path / "backups")] == [True]
+
+
+def test_an_almost_full_disk_stops_recordings_not_calls(tmp_path, monkeypatch):
+    monkeypatch.setattr(recording, "REC_DIR", str(tmp_path))
+    monkeypatch.setattr(recording, "MIN_FREE_BYTES", 1 << 60)
+    full = recording.Recorder("full")
+    full.add("agent", b"sound", "mp3")
+    assert full.count == 0 and full.finish() is None
 
 
 @pytest.mark.parametrize("delete_chats", [False, True])

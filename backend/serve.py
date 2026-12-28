@@ -1,6 +1,6 @@
 """Production entry point for the hosted deployment.
 
-Safe mode: no WhatsApp bridge, no outbound sending, no background jobs. The
+Safe mode: no WhatsApp bridge, no outbound sending, no background jobs but the daily backup. The
 web API, the owner dashboard, the customer portal and in-browser web-calls all
 work; turning on real WhatsApp + outbound phone calls is a separate, deliberate
 step. Binds 0.0.0.0:$PORT (Render sets $PORT) and serves the built web UI.
@@ -29,7 +29,8 @@ async def _no_send(*a, **k):
 
 # Applied before uvicorn starts the app, so the startup event's jobs are no-ops.
 whatsapp.answer_pending = whatsapp.sweep_forever = _off
-worker.run_forever = asterisk_ari.listen = _off
+worker.run_forever = worker.backup_daily
+asterisk_ari.listen = _off
 whatsapp_web.send_text = whatsapp_web.send_voice = _no_send
 for _n in ("send_text", "send_voice"):
     if hasattr(whatsapp, _n):
