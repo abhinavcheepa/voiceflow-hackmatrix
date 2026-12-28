@@ -3,7 +3,7 @@
 To maintain a clean boundary between the VoiceGuru web dashboard, backend application server, telephony adapters, and the audio microservice, `voice-core` is organized as a dedicated top-level service within the existing repository.
 
 ```
-voiceflow-hackmatrix/
+voiceguru-ai/
 ├── backend/                             # VoiceGuru Application Server
 │   ├── main.py                          # App entry point & HTTP router
 │   ├── brain.py                         # LLM agent reasoning & RAG

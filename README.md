@@ -228,7 +228,7 @@ flowchart LR
 
 ```bash
 git clone <your-repo-url>
-cd voiceflow-hackmatrix
+cd voiceguru-ai
 ```
 
 **Backend (Python virtual environment):**
@@ -471,7 +471,7 @@ curl http://127.0.0.1:8000/health
 ## Project Layout
 
 ```text
-voiceflow-hackmatrix/
+voiceguru-ai/
 ├── src/                        React 19 + Vite + Tailwind CSS dashboard & PWA
 │   ├── pages/                  Dashboard, WebCall, VoiceStudio, OmniVoiceClones, WhatsApp, Calls, Stock, Bills, Bookings, Agents, Analytics, Learning, ModelHub
 │   ├── api.js                  Session + CSRF-aware fetch helper & useApi hook

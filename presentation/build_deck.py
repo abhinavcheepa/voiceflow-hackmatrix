@@ -663,7 +663,7 @@ cw3 = (CW - 0.44) / 3
 for i, (t, b, col) in enumerate([
         ("What we want from this round", "Feedback on the pilot plan, and an introduction to shops willing to run it for a month.", VSOFT),
         ("What we will demo live", "A real Hindi conversation through the browser, and a WhatsApp message answered on its own.", MINT),
-        ("Where the code is", "github.com/abhinavcheepa/voiceflow-hackmatrix\nEvery claim in this deck is reproducible from it.", SAFF)]):
+        ("Where the code is", "github.com/abhinavcheepa/voiceguru-ai\nEvery claim in this deck is reproducible from it.", SAFF)]):
     card(s, M + i * (cw3 + 0.22), y, cw3, 1.26, t, b, col, tsz=11.5, bsz=9.5)
 
 text(s, M, H - 0.88, CW, 0.30,

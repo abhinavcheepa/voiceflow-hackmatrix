@@ -1,7 +1,7 @@
 # VoiceGuru AI — Master Brain & System Architecture Documentation (`brain.md`)
 
 > **Comprehensive Engineering & Evolution Guide**  
-> *Project: VoiceGuru AI (HackMatrix)*  
+> *Project: VoiceGuru AI*  
 > *Document Purpose*: Project ke start se lekar ab tak jitne bhi components, engines, integrations, aur security systems build hue hain, unka complete deep-dive architecture aur operational reference.
 
 ---
@@ -214,7 +214,7 @@ System me do launch mechanisms hone se pehle database split-brain ho jata tha (r
 ## 5. Directory Structure Reference
 
 ```text
-voiceflow-hackmatrix/
+voiceguru-ai/
 ├── backend/
 │   ├── main.py                     # FastAPI server, endpoints, SSE broadcaster
 │   ├── brain.py                    # LLM orchestration, model failovers

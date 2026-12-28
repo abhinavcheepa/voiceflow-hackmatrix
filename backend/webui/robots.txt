@@ -1,4 +1,4 @@
 User-agent: *
 Disallow: /app
 
-Sitemap: https://voiceflow-hackmatrix-production.up.railway.app/sitemap.xml
+Sitemap: https://voiceguru-ai.up.railway.app/sitemap.xml

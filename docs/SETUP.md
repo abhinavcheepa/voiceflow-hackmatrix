@@ -22,7 +22,7 @@ The Microsoft Store build puts files somewhere the venv step cannot use.
 ## 2. Get the code
 
 ```bash
-git clone https://github.com/abhinavcheepa/voiceflow-hackmatrix.git voiceflow-ai
+git clone https://github.com/abhinavcheepa/voiceguru-ai.git
 ```
 
 Copying the folder on a USB stick works too — but delete `backend/venv`,
@@ -36,7 +36,7 @@ from the old machine and will not run on the new one. Steps 3 and 4 rebuild them
 **Windows (PowerShell)**
 
 ```powershell
-cd voiceflow-ai
+cd voiceguru-ai
 python -m venv backend\venv
 backend\venv\Scripts\python.exe -m pip install -r backend\requirements.txt
 ```
@@ -44,7 +44,7 @@ backend\venv\Scripts\python.exe -m pip install -r backend\requirements.txt
 **macOS / Linux**
 
 ```bash
-cd voiceflow-ai
+cd voiceguru-ai
 python3 -m venv backend/venv
 backend/venv/bin/python -m pip install -r backend/requirements.txt
 ```
