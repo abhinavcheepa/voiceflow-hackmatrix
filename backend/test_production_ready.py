@@ -472,6 +472,18 @@ def test_many_logins_at_once_do_not_fill_the_memory(monkeypatch):
     assert all(checks) and most <= 2
 
 
+def test_pages_of_the_old_address_open_at_the_new_one_but_calls_stay(site):
+    old = {"Host": "voiceflow-hackmatrix-production.up.railway.app"}
+    for path in ("/", "/pricing", "/app/calls?day=1&x=a%20b"):
+        r = site.get(path, headers=old, follow_redirects=False)
+        assert (r.status_code, r.headers["location"]) == (302, "https://voiceguru-ai.up.railway.app" + path)
+        assert site.get(path, headers={"Host": "voiceguru-ai.up.railway.app"}, follow_redirects=False).status_code == 200
+    assert site.get("/health/ready", headers=old, follow_redirects=False).status_code == 200
+    assert site.get("/icon-192.png", headers=old, follow_redirects=False).status_code == 200
+    assert site.get("/api/nothing-here", headers=old, follow_redirects=False).status_code in (401, 404)
+    assert site.post("/api/phone/answer", headers=old, follow_redirects=False).status_code == 403  # not signed by Plivo
+
+
 @pytest.mark.parametrize("api_token", ["", "server-token"])  # the laptop has none, a hosted server must have one
 def test_a_shop_is_never_told_to_sign_in_again_on_its_own_pages(site, monkeypatch, api_token):
     """The dashboard empties every page on a 401, so one wrong 401 hid a signed-in shop's agents."""

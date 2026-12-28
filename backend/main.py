@@ -66,7 +66,7 @@ from fastapi import (  # noqa: E402
 )
 from fastapi.exception_handlers import http_exception_handler  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
-from fastapi.responses import FileResponse, JSONResponse  # noqa: E402
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse  # noqa: E402
 from pydantic import BaseModel, Field, ValidationError  # noqa: E402
 
 import asterisk_ari  # noqa: E402
@@ -3616,6 +3616,7 @@ if os.path.isdir(_WEBUI):
         app.mount("/assets", BuiltFiles(directory=_assets_dir), name="assets")
 
     _SITE = os.path.join(_WEBUI, "site")  # the public pages, finished by the website build
+    _OLD_ADDRESS, _ADDRESS = "voiceflow-hackmatrix-production.up.railway.app", "voiceguru-ai.up.railway.app"
     _PAGES = {"home": "Website ka pehla page", "app": "Login page", "me": "Customer page", "pricing": "Pricing page",
               "how-it-works": "Kaise kaam karta hai", "privacy": "Privacy page", "terms": "Terms page", "refunds": "Refund page"}
 
@@ -3634,10 +3635,12 @@ if os.path.isdir(_WEBUI):
         target = os.path.normpath(os.path.join(_WEBUI, full_path))
         if full_path and target.startswith(_WEBUI + os.sep) and os.path.isfile(target):
             return FileResponse(target)
+        no_cache = {"Cache-Control": "no-cache"}
+        if request.url.hostname == _OLD_ADDRESS:  # only pages move: phone calls still come in at the old one
+            return RedirectResponse(request.url.replace(scheme="https", netloc=_ADDRESS), 302, no_cache)
         name = full_path.strip("/") or "home"
         first = name.split("/")[0]
         here = _from_this_computer(request)
-        no_cache = {"Cache-Control": "no-cache"}
         if first in ("app", "me") or (first == "admin" and here) or not os.path.isdir(_SITE):
             page = os.path.join(_WEBUI, "index.html")
         else:
