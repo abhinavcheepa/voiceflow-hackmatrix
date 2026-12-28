@@ -206,6 +206,91 @@ def test_english_written_in_hindi_letters_is_known():
     assert brain.is_english_in_hindi_letters("व्हाट टाइम डू यू क्लोज़ टुडे?")
     assert not brain.is_english_in_hindi_letters("अपॉइंटमेंट कैंसल कर दो प्लीज")
     assert not brain.is_english_in_hindi_letters("मेरा ऑर्डर कब डिलीवर होगा?")
+    assert brain.is_english_in_hindi_letters("हाँ। व्हाट इज सत्तर?", mixed=True)
+    assert not brain.is_english_in_hindi_letters("एम आर पी कितनी है?", mixed=True)
+    assert brain.asked_language("हाँ, कन्फर्म दिस एंड स्पीक इन इंग्लिश।") == "English"
+    assert brain.asked_language("अब हिंदी में बात करो") == brain.asked_language("hindi mein bolo") == "Hindi"
+    assert brain.asked_language("इंग्लिश में या हिंदी में?") == brain.asked_language("इंग्लिश मीडियम की किताब है?") == ""
+
+
+def test_the_call_goes_on_in_the_language_the_caller_speaks_or_asks_for(monkeypatch):
+    reminders = []
+
+    async def reply_stream(phone, heard, reminder="", **k):
+        reminders.append(reminder)
+        yield "Okay."
+
+    async def say(self, text):
+        pass
+
+    monkeypatch.setattr(brain, "reply_stream", reply_stream)
+    Phone = type("Phone", (), {"send_json": say, "say": say})
+
+    def replies(*said, **kw):
+        async def run():
+            s = webcall.Session(**kw)
+            s.live = True
+            for heard in said:
+                await webcall.respond(Phone(), s, heard)
+            saved = s.snapshot()
+            s.follow_language("अब हिंदी में बात करो")
+            s.restore(saved)  # a guess that is taken back changes nothing
+            return s.language
+
+        reminders.clear()
+        return asyncio.run(run()), ["English" if "English" in r else "Hindi" if r else "" for r in reminders]
+
+    follows = replies("भाव क्या है भैया?", "व्हाट इज द प्राइस?", "ओके।", "दुकान कब तक खुली है?")
+    assert follows == ("Hindi", ["", "English", "English", ""])
+    asked = replies("स्पीक इन इंग्लिश", "दुकान कब तक खुली है?", "हिंदी में बोलो", "व्हाट इज द प्राइस?")
+    assert asked == ("Hindi", ["English", "English", "Hindi", "Hindi"])
+
+
+def test_aur_kuch_is_asked_once_a_call():
+    async def run(session, *pieces):
+        async def model():
+            for p in pieces:
+                yield p
+        return [p async for p in webcall.without_offers(session, model())]
+
+    s = webcall.Session()
+    assert asyncio.run(run(s, "Likh liya.", "Aur kuch chahiye?")) == ["Likh liya.", "Aur kuch chahiye?"]
+    assert asyncio.run(run(s, "70 रुपये किलो। और कुछ जानना है?")) == ["70 रुपये किलो।"]
+    assert asyncio.run(run(s, "जी।", "बताइए और क्या चाहिए?")) == ["जी।"]
+    assert asyncio.run(run(s, "It is 70.", "Is there anything else?")) == ["It is 70."]
+    assert asyncio.run(run(s, "बताइए, क्या जानना है?")) == ["बताइए, क्या जानना है?"]  # better than silence
+    assert asyncio.run(run(s, "ठीक है।", "कितना किलो चाहिए?")) == ["ठीक है।", "कितना किलो चाहिए?"]
+
+
+def test_haan_after_a_statement_gets_no_answer(call):
+    async def run():
+        call.session.add("assistant", "Batasha 70 rupaye kilo hai.")
+        await says(call, "haan", 40)
+        assert not call.asked and not call.turn
+        call.session.add("assistant", "Do kilo likh doon?")
+        await says(call, "haan", 40)
+        await asyncio.wait_for(call.task, 2)
+        assert call.asked == ["haan"]
+
+    asyncio.run(run())
+
+
+def test_haan_boliye_or_half_a_haan_does_not_stop_the_agent(call):
+    async def run():
+        await says(call, "dukaan kahan hai", 40)
+        await asyncio.wait_for(call.task, 2)
+        call.line.sound_at -= 3
+        await says(call, "haan boliye", 40)
+        for _ in range(12):
+            await call.hear(LOUD)
+        call.ears.heard[call.ears.begun - 1] = "ha"  # the first quick guess at "haan"
+        await call.hear(LOUD)
+        assert "hush" not in call.ws.kinds()
+        call.ears.heard[call.ears.begun - 1] = "ruko"
+        await stays_quiet(call, 12)
+        assert "hush" in call.ws.kinds()
+
+    asyncio.run(run())
 
 
 def test_live_speech_services_are_used_as_they_expect_and_survive_a_broken_line(monkeypatch):

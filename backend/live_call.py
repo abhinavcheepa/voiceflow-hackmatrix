@@ -57,6 +57,7 @@ _HANGING = set("और या कि के का की को से मे�
                "aur ya ki ke ka ko se mein par to lekin magar agar kyunki matlab jaise ek mera meri mere mujhe main hum "
                "and or but if so because the a an my i to for with of is um uh".split())
 _NODS = set("हाँ हां जी हम्म हूँ हूं ओके अच्छा ठीक है सही haan ha ji hmm hm ok okay accha acha theek thik hai yes yeah right".split())
+_GO_ON = set("बोलिए बोलिये बोलो बताइए बताइये बताओ boliye bolo bataiye batao".split())
 _FILLERS = set("है हैं हूँ हूं जी प्लीज़ प्लीज hai hain hoon ji please".split())
 
 
@@ -109,6 +110,12 @@ def without_lead_in(sound: bytes, frame: int = FRAME) -> bytes:
 
 def is_only_nodding(words: str) -> bool:
     return all(w in _NODS for w in _words(words))
+
+
+def needs_no_answer(words: str, history: list[dict]) -> bool:
+    """"Haan", "theek hai" after a statement: people say it and nobody answers. After a question it is an answer."""
+    last = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), "?")
+    return is_only_nodding(words) and "?" not in last[-12:] and not last.endswith(webcall.INTERRUPTED)
 
 
 def is_echo(words: str, agent_text: str) -> bool:
@@ -488,12 +495,20 @@ class LiveCall:
                 return
         settled = self.ears.settled()
         if self.answering():
-            if is_only_nodding(words) or is_echo(words, " ".join(self.line.said)):
+            meant = [w for w in _words(words) if w not in _NODS | _GO_ON]
+            if not meant or is_echo(words, " ".join(self.line.said)):
                 if self.quiet >= DONE and settled:
                     self._forget_turn()
                 return
+            if len(meant) == 1 and not settled and self.quiet < DONE:
+                return  # one quick word may still turn out to be a "haan"
             await self.cut_in()
         words = f"{self.earlier} {words}".strip()
+        if needs_no_answer(words, self.session.history):
+            if self.quiet >= DONE and (settled or self.quiet >= DONE + LATE_WORDS):
+                await self._drop()
+                self._forget_turn()
+            return
         stuck = self.speaking and time.monotonic() - self.ears.changed_at > STUCK_SECONDS
         if self.quiet >= GUESS and not self.session.assistant and not (
                 self.guessing() and covers(self.answered, words)):

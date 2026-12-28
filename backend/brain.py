@@ -1923,8 +1923,10 @@ async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False,
 async def reply_stream(phone: str, message: str, history: list[dict] | None = None,
                        prompt: str | None = None, customer: str | None = None,
                        kb_context: str = "", tools_ctx: dict | None = None,
-                       agent_id: int | None = None):
-    """Async generator streaming sentence chunks for low-latency voice turns."""
+                       agent_id: int | None = None, reminder: str = ""):
+    """Async generator streaming sentence chunks for low-latency voice turns.
+
+    `reminder` goes right behind the caller's words: the same line among the instructions was ignored."""
     # If brain.reply is monkeypatched (e.g. in test suites), respect it
     if reply != _DEFAULT_REPLY_FN:
         ans = await reply(phone, message, history=history, prompt=prompt, customer=customer,
@@ -1964,7 +1966,7 @@ async def reply_stream(phone: str, message: str, history: list[dict] | None = No
     messages = [
         {"role": "system", "content": system},
         *(db.get_history(phone) if history is None else history),
-        {"role": "user", "content": message},
+        {"role": "user", "content": f"{message}\n[{reminder}]" if reminder else message},
     ]
 
     is_owner = bool((tools_ctx or {}).get("owner"))
@@ -2044,16 +2046,28 @@ def detect_language(text: str) -> str:
 # "व्हाट टाइम डू यू ओपन" and the model answered it in Hindi, once even in Konkani.
 _ENGLISH_IN_HINDI_LETTERS = set(
     "व्हाट वॉट व्हेन वेन व्हेयर वेयर व्हाई व्हिच हाउ हू द इज़ इज आर वाज़ यू योर माय आई आइ एम कैन कुड वुड विल डू डज़ डज डस "
-    "डोंट हैव हैज़ फॉर फ्रॉम विद विथ एंड एन ऑफ टू टुमारो टुमोरो टुडे वांट नीड दिस दैट देयर वी प्लीज़ प्लीज".split())
+    "डोंट हैव हैज़ नो अबाउट टेल मी फॉर फ्रॉम विद विथ एंड एन ऑफ टू टुमारो टुमोरो टुडे वांट नीड दिस दैट देयर वी प्लीज़ प्लीज".split())
 _HINDI_GRAMMAR = set(
     "है हैं हूँ हूं हो था थी थे का की के को से में पर ने और कि क्या क्यों कब कहाँ कहां कैसे कितना कितने कितनी मैं मुझे मेरा मेरी मेरे "
     "आप आपका आपकी आपके हम यह ये वह वो कर करो करना करनी चाहिए नहीं हाँ हां जी दो दे लो भाई भैया बताओ बताइए".split())
 
 
-def is_english_in_hindi_letters(text: str) -> bool:
+def is_english_in_hindi_letters(text: str, mixed: bool = False) -> bool:
+    """`mixed`: also a mostly English turn with some Hindi in it ("हाँ। व्हाट इज सत्तर?")."""
     words = re.findall(r"[\u0900-\u0963]+", text or "")
-    return (sum(w in _ENGLISH_IN_HINDI_LETTERS for w in words) >= 2
-            and not any(w in _HINDI_GRAMMAR for w in words))
+    english = sum(w in _ENGLISH_IN_HINDI_LETTERS for w in words)
+    hindi = sum(w in _HINDI_GRAMMAR for w in words)
+    return english >= 2 and (english > hindi if mixed else not hindi)
+
+
+_LANGUAGE_NAMES = {"English": "(?:इंग्लिश|इंगलिश|अंग्रेज़ी|अंग्रेजी|english|angrezi|angreji)", "Hindi": "(?:हिंदी|हिन्दी|hindi)"}
+
+
+def asked_language(text: str) -> str:
+    """The language a caller asks for ("speak in English", "हिंदी में बोलो"); "" for none, or both at once."""
+    asked = [language for language, name in _LANGUAGE_NAMES.items() if re.search(
+        rf"(?:\b(?:in|speak|talk)|इन|स्पीक|टॉक)\s+{name}|{name}\s*(?:में|मे|mein\b|me\b|लैंग्वेज|language)", text, re.I)]
+    return asked[0] if len(asked) == 1 else ""
 
 
 # Common Hindi words as they're typed in Latin script. Only whole-word matches

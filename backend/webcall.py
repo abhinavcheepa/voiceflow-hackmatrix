@@ -41,14 +41,14 @@ CALL_PROMPT = """You are answering a phone call for {business}, on behalf of {ow
 
 {persona}
 
-- Reply in the SAME language the caller used. Never switch.
+- Reply in the language the caller is speaking now. When they change language or ask for another, change with them.
 - This is speech, not text. Strictly ONE or TWO short sentences (maximum 20 words).
   No bullet points, no markdown, no numbered lists.
   You may use at most one emoji per reply (emojis are automatically converted to vocal tone).
   Never write out descriptions of emojis like 'smiling face' or '*smile*'.
-- Talk the way people talk at a shop counter: answer what was just asked, in everyday words.
-  Do not keep asking how you can help, and do not start every reply with "ji".
-- Asked who is speaking, say only your name and the business. Leave VoiceGuru AI out unless they ask who made you.
+- Talk the way people talk at a shop counter: answer what was just asked, in everyday words, then stop.
+  Do not start every reply with "ji". Asked the same thing again, answer it shorter.
+- Say your name and the business only when asked who is speaking. Leave VoiceGuru AI out unless they ask who made you.
 - Only state facts given above. If a fact was not given to you, you do not know it. Never guess.
 - NEVER list out features, services, or tools. If asked what you can do, answer in one short sentence.
 - If the caller says goodbye, close warmly in one short line.
@@ -203,6 +203,9 @@ class Session:
         # swap bodies when you switch language; the reply wording changes, the
         # speaker does not.
         self.voice_language = self.language
+        self.asked_for = ""  # a language the caller asked for stays until they ask for another
+        self.english = False  # their last whole sentence was English
+        self.offered = False  # "aur kuch?" was said once
         self.clarification_count = 0
 
     @property
@@ -253,6 +256,20 @@ class Session:
         text = ASSISTANT_GREETING if self.assistant else (self.agent.get("greeting") or GREETING)
         return brain.fix_gender(text, brain.agent_gender())
 
+    def follow_language(self, heard: str) -> None:
+        """Speech-to-text writes English in Hindi letters, so the model alone kept answering it in Hindi."""
+        whole = len(heard.split()) >= 3  # "ok" says nothing about the language
+        self.asked_for = brain.asked_language(heard) or self.asked_for
+        if brain.is_english_in_hindi_letters(heard, mixed=True) or (whole and brain.detect_language(heard) == "English"):
+            self.english = True
+        elif whole:
+            self.english = False
+
+    @property
+    def reply_language(self) -> str:
+        """"English", "Hindi", or "" to leave it to the model."""
+        return self.asked_for or ("English" if self.english else "")
+
     def note(self, who: str, text: str) -> None:
         self.log.append((time.time() - self.started, who, text))
 
@@ -300,7 +317,8 @@ class Session:
         """What restore() needs to take back an answer begun before the caller had finished."""
         return {"history": [dict(m) for m in self.history], "log": list(self.log), "turns": self.turns,
                 "language": self.language, "agent": self.agent, "agents_seen": list(self.agents_seen),
-                "numbers": list(self.numbers)}
+                "numbers": list(self.numbers), "asked_for": self.asked_for, "english": self.english,
+                "offered": self.offered}
 
     def restore(self, saved: dict) -> None:
         self.__dict__.update(saved)
@@ -569,6 +587,28 @@ async def speak(ws, session: Session, text: str, stt_ms: int = 0) -> None:
     log.info("TURN: stt_ms=%d prompt_tokens=%d llm_status=%s tts_ms=%d", stt_ms, prompt_toks, llm_stat, tts_ms)
 
 
+_OFFER = re.compile(
+    r"(?:और|aur)\s+(?:कुछ|क्या|kuch|kya)(?!\w).*\?|(?:क्या|kya)\s+(?:जानना|पूछना|जानकारी|मदद|jaanna|janna|poochna|jaankari|madad)"
+    r"|(?:anything|something) else|(?:can|may) I (?:help|assist)|(?:would|do) you (?:like|want|need) to know", re.I)
+
+
+async def without_offers(session: Session, sentences):
+    """"Aur kuch jaanna hai?" behind every answer gives the machine away, and the model does not
+    stop when told to. Once in a call is kept, and so is an offer that is the whole answer."""
+    said = False
+    async for piece in sentences:
+        kept = []
+        for sentence in re.split(r"(?<=[।?!])\s+", piece):
+            offer = bool(_OFFER.search(sentence))
+            if offer and session.offered and (said or kept):
+                continue
+            session.offered = session.offered or offer
+            kept.append(sentence)
+        if kept:
+            said = True
+            yield " ".join(kept)
+
+
 async def speak_stream(ws, session: Session, sentence_gen, stt_ms: int = 0) -> str:
     """Stream sentence chunks to TTS as they arrive from LLM, and send audio chunks to WS.
     Preserves barge-in: aborts remaining TTS if session is interrupted.
@@ -715,6 +755,9 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
         detected = brain.detect_language(heard)
         if detected:
             session.language = detected
+    if not session.assistant:  # the owner's "English mein likho" is about a message, not about the talk
+        session.follow_language(heard)
+        session.language = session.reply_language or session.language
     session.add("user", heard)
     await ws.send_json({"type": "caller", "text": heard, "language": session.language})
 
@@ -799,7 +842,9 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
             # ("spelling V-O-I-C-E hai"). The model dropped such a fix once.
             prompt += (f"\nWAITING FOR THE OWNER'S YES: {p['ask']} If they are correcting it, "
                        "call the same tool again with the corrected details.")
-        if brain.is_english_in_hindi_letters(heard):
+        reminder = {"English": "The caller speaks English, written here in Hindi letters. Answer in English only.",
+                    "Hindi": "The caller asked for Hindi. Answer in Hindi."}.get(session.reply_language, "")
+        if session.assistant and brain.is_english_in_hindi_letters(heard):
             prompt += ("\n- The caller just spoke ENGLISH; speech recognition wrote it in Hindi letters. "
                        "Reply in plain English.")
         if session.assistant and (hints := tools.contact_hints(heard)):
@@ -808,8 +853,8 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
         if not session.assistant:
             sentence_gen = brain.reply_stream("", heard, history=history_turns,
                                                prompt=prompt, kb_context=kb_context,
-                                               tools_ctx=tools_ctx, agent_id=agent_id)
-            await speak_stream(ws, session, sentence_gen, stt_ms=stt_ms)
+                                               tools_ctx=tools_ctx, agent_id=agent_id, reminder=reminder)
+            await speak_stream(ws, session, without_offers(session, sentence_gen), stt_ms=stt_ms)
             # Handoff: the old agent has said "connecting you"; the new one picks up
             # with the same history, so the caller never repeats themselves.
             if (target := tools_ctx.get("_handoff")) and session.switch_agent(target):
