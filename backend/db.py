@@ -1279,7 +1279,23 @@ def init(path: str | None = None) -> None:
         ensure_default_agent()
 
 
+# A dict for the length of one answer on a live call. It looks at some twenty settings, and opening
+# the encrypted file for each of them kept the caller waiting 0.1 s.
+settings_read: "_ContextVar[dict | None]" = _ContextVar("settings_read", default=None)
+
+
+def _settings_read() -> dict | None:
+    seen = settings_read.get()
+    if seen is not None and not seen:
+        with connect() as conn:
+            seen.update(conn.execute("SELECT key, value FROM settings").fetchall())
+        seen[""] = ""  # read, even if there are none
+    return seen
+
+
 def get_setting(key: str, default: str = "") -> str:
+    if (seen := _settings_read()) is not None:
+        return seen.get(key, default)
     with connect() as conn:
         row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
     return row[0] if row else default
@@ -1292,6 +1308,8 @@ def set_setting(key: str, value: str) -> None:
                ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
             (key, value),
         )
+    if seen := settings_read.get():
+        seen.clear()
 
 
 def business_identity() -> tuple[str, str, str]:
@@ -1300,10 +1318,11 @@ def business_identity() -> tuple[str, str, str]:
     OWNER_NAME/BUSINESS_NAME in the environment describe the main owner only. A
     signed-up business falls back to its own username, never to those.
     """
-    with connect() as conn:
-        saved = dict(conn.execute(
-            "SELECT key, value FROM settings WHERE key IN ('business_name', 'owner_name', 'owner_name_hindi')"
-        ).fetchall())
+    if (saved := _settings_read()) is None:
+        with connect() as conn:
+            saved = dict(conn.execute(
+                "SELECT key, value FROM settings WHERE key IN ('business_name', 'owner_name', 'owner_name_hindi')"
+            ).fetchall())
     business, owner, owner_hindi = (
         (saved.get(k) or "").strip() for k in ("business_name", "owner_name", "owner_name_hindi"))
     if current_db_path() == DB_PATH:

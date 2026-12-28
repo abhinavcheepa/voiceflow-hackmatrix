@@ -231,7 +231,7 @@ async def test_assistant_speak_streams_sentences(monkeypatch):
 
     session = MagicMock()
     session.id = "WEB-ASSIST-1"
-    session.phone = ""
+    session.live = False
     session.assistant = True
     session.agent = {"name": "drishty"}
     session.voice_language = "Hindi"

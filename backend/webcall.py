@@ -162,6 +162,7 @@ class Session:
                  assistant: bool = False, phone: str = "") -> None:
         self.id = f"{'TEL' if phone else 'WEB'}-{uuid.uuid4().hex[:8].upper()}"
         self.phone = phone  # the caller's number on a real phone call, "" in the browser
+        self.live = bool(phone)  # the line itself speaks each sentence, piece by piece
         self.history: list[dict] = []
         # The full call, never trimmed: (seconds-in, speaker, text). `history`
         # is cut to six entries for the token budget, so the transcript, the
@@ -291,6 +292,26 @@ class Session:
             {"id": a["id"], "name": a["name"], "about": (a.get("prompt") or "")[:160]}
             for a in db.get_agents() if a["id"] != me
         ]
+
+    def snapshot(self) -> dict:
+        """What restore() needs to take back an answer begun before the caller had finished."""
+        return {"history": [dict(m) for m in self.history], "log": list(self.log), "turns": self.turns,
+                "language": self.language, "agent": self.agent, "agents_seen": list(self.agents_seen),
+                "numbers": list(self.numbers)}
+
+    def restore(self, saved: dict) -> None:
+        self.__dict__.update(saved)
+
+    def reword(self, old: str, new: str) -> None:
+        """The exact words come a moment after the quick ones the answer was begun with."""
+        for m in reversed(self.history):
+            if m["role"] == "user":
+                m["content"] = new if m["content"] == old else m["content"]
+                break
+        for i in range(len(self.log) - 1, -1, -1):
+            if self.log[i][1:] == ("Caller", old):
+                self.log[i] = (self.log[i][0], "Caller", new)
+                break
 
     def switch_agent(self, agent_id: int) -> bool:
         new = db.get_agent(agent_id)
@@ -506,11 +527,11 @@ async def speak(ws, session: Session, text: str, stt_ms: int = 0) -> None:
         return
     tts_ms = 0
     sentences = [s.strip() for s in re.split(r"(?<=[.!?।])\s+", text) if s.strip()] or [text]
-    if session.phone:
+    if session.live:
         sentences = [text]  # it plays while it is being made, so cutting it up only adds gaps
     session._interrupted_turn = False
     # All at once: the second sentence is ready when the first has been spoken.
-    sounds = [] if session.phone else [
+    sounds = [] if session.live else [
         asyncio.create_task(voice.synthesize(s, session.voice_language, channel="call")) for s in sentences]
     try:
         t_tts_0 = time.perf_counter()
@@ -518,7 +539,7 @@ async def speak(ws, session: Session, text: str, stt_ms: int = 0) -> None:
             if getattr(session, "_interrupted_turn", False):
                 log.info("Session %s interrupted during speak(); aborting remaining chunks.", session.id)
                 break
-            if session.phone:
+            if session.live:
                 await ws.say(chunk)
                 continue
             audio = await sounds[i]
@@ -567,7 +588,7 @@ async def speak_stream(ws, session: Session, sentence_gen, stt_ms: int = 0) -> s
                 sentence = brain.sanitize_output(sentence, is_owner=session.assistant)
                 if not sentence.strip():
                     continue
-                if not session.phone:
+                if not session.live:
                     sounds.append(asyncio.create_task(
                         voice.synthesize(sentence, session.voice_language, channel="call")))
                 ready.put_nowait(sentence)
@@ -585,7 +606,7 @@ async def speak_stream(ws, session: Session, sentence_gen, stt_ms: int = 0) -> s
             chunk_idx += 1
 
             try:
-                if session.phone:
+                if session.live:
                     await ws.say(sentence)
                     continue
                 audio_bytes = await sounds[chunk_idx - 1]
@@ -721,6 +742,8 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
         tools_ctx = {"channel": "call", "agent_id": agent_id, "squad": session.squad()}
         if session.phone[:1].isdigit():  # not a withheld number
             tools_ctx["phone"] = session.phone
+        if ready := getattr(ws, "ready", None):
+            tools_ctx["_ready"] = ready
 
     session.active_turn_task = asyncio.current_task()
     try:
@@ -772,6 +795,9 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
             # ("spelling V-O-I-C-E hai"). The model dropped such a fix once.
             prompt += (f"\nWAITING FOR THE OWNER'S YES: {p['ask']} If they are correcting it, "
                        "call the same tool again with the corrected details.")
+        if brain.is_english_in_hindi_letters(heard):
+            prompt += ("\n- The caller just spoke ENGLISH; speech recognition wrote it in Hindi letters. "
+                       "Reply in plain English.")
         if session.assistant and (hints := tools.contact_hints(heard)):
             prompt += "\nCONTACTS the owner may mean (saved): " + ", ".join(
                 f"{name} = {phone[-10:-5]} {phone[-5:]}" for name, phone in hints)

@@ -1,0 +1,330 @@
+"""The browser call that answers while the caller is still speaking."""
+
+import asyncio
+import audioop
+import base64
+import json
+import os
+import time
+from contextlib import contextmanager
+
+import pytest
+import websockets
+
+import brain
+import db
+import live_call
+import webcall
+
+LOUD = audioop.lin2ulaw(b"\x00\x20\x00\xe0" * (live_call.FRAME // 2), 2)
+QUIET = b"\xff" * live_call.FRAME
+
+
+class Browser:
+    def __init__(self):
+        self.got = []
+
+    async def send_json(self, d):
+        self.got.append(d)
+
+    async def send_bytes(self, b):
+        self.got.append(b)
+
+    def kinds(self):
+        return ["sound" if isinstance(d, bytes) else d["type"] for d in self.got]
+
+
+@pytest.fixture
+def call(monkeypatch):
+    """A call whose speech-to-text is typed in by the test, and whose voice is the words themselves."""
+    asked = []
+
+    async def reply_stream(phone, heard, tools_ctx=None, **k):
+        asked.append(heard)
+        if "book" in heard:
+            await tools_ctx["_ready"]()
+            asked.append("BOOKED")
+        yield f"Jawab: {heard}"
+        yield "Aur kuch chahiye?"
+
+    async def speech(self, text):
+        yield text.encode().ljust(live_call.RATE * 2, b"\xff")  # two seconds long
+
+    monkeypatch.setattr(brain, "reply_stream", reply_stream)
+    monkeypatch.setattr(live_call.LiveCall, "speech", speech)
+    monkeypatch.setattr(live_call, "NOD_AFTER", 60)
+    c = live_call.LiveCall(Browser(), webcall.Session(caller_key="test-live-0001"))
+    c.asked = asked
+    c.recent.extend([0] * 50)  # a quiet room
+    return c
+
+
+async def says(c, words, quiet_frames=0):
+    """`words` are spoken, understood at once, and followed by this much quiet."""
+    for _ in range(12):
+        await c.hear(LOUD)
+    c.ears.heard[c.ears.begun - 1] = words
+    c.ears.changed_at = time.monotonic()
+    await stays_quiet(c, quiet_frames)
+
+
+async def stays_quiet(c, frames):
+    for _ in range(frames):
+        await c.hear(QUIET)
+        if not c.speaking:
+            c.ears.finished = c.ears.begun
+        await asyncio.sleep(0)
+
+
+def said_by(c, role):
+    return [m["content"] for m in c.session.history if m["role"] == role]
+
+
+def test_the_answer_is_ready_in_a_pause_but_kept_back_until_the_caller_is_done(call):
+    async def run():
+        await says(call, "mujhe imarti chahiye", 20)  # 0.4 s: a pause
+        assert call.asked == ["mujhe imarti chahiye"] and call.ws.got == []
+        await says(call, "do kilo", 20)
+        assert call.ws.got == []
+        await stays_quiet(call, 20)
+        await asyncio.wait_for(call.task, 2)
+
+    asyncio.run(run())
+    whole = "mujhe imarti chahiye do kilo"
+    assert call.asked == ["mujhe imarti chahiye", whole]
+    assert said_by(call, "user") == [whole] and call.session.turns == 1  # the thrown away guess left no trace
+    assert call.session.transcript().count("Caller:") == 1
+    assert call.ws.kinds() == ["thinking", "caller", "sound", "sound", "agent"]
+
+
+def test_a_sentence_that_promises_more_is_waited_for(call):
+    async def run():
+        await says(call, "dukaan kitne baje?", 30)  # 0.6 s, and speech-to-text took it for a whole question
+        await says(call, "tak khuli rahegi aur", 60)  # 1.2 s
+        assert "thinking" not in call.ws.kinds()
+        await stays_quiet(call, 15)
+        assert "thinking" in call.ws.kinds()
+
+    asyncio.run(run())
+
+
+def test_nothing_is_booked_on_a_guess(call):
+    async def run():
+        await says(call, "kal subah book kar do", 20)
+        assert "BOOKED" not in call.asked
+        await says(call, "nahi parso", 40)
+        await asyncio.wait_for(call.task, 2)
+
+    asyncio.run(run())
+    assert call.asked == ["kal subah book kar do", "kal subah book kar do nahi parso", "BOOKED"]
+
+
+def test_a_booking_asked_for_just_before_hanging_up_is_still_made(call):
+    async def run():
+        await says(call, "kal subah book kar do", 5)
+        await call.hang_up()
+
+    asyncio.run(run())
+    assert call.asked[-1] == "BOOKED"
+
+
+def test_speaking_over_the_agent_stops_it_but_a_nod_does_not(call):
+    async def run():
+        await says(call, "dukaan kahan hai", 40)
+        await asyncio.wait_for(call.task, 2)
+        call.line.sound_at -= 3  # it has been talking for a while
+        await says(call, "haan ji", 40)
+        assert "hush" not in call.ws.kinds() and call.talking()
+        await says(call, "ruko imarti ka bhaav batao", 40)
+        assert call.ws.kinds().count("hush") == 1 and call.ws.kinds().count("duck") == 2
+        await asyncio.wait_for(call.task, 2)
+
+    asyncio.run(run())
+    assert said_by(call, "user") == ["dukaan kahan hai", "ruko imarti ka bhaav batao"]
+    assert said_by(call, "assistant")[0].endswith(webcall.INTERRUPTED)
+
+
+def test_going_on_right_after_the_agent_began_is_one_question_not_two(call):
+    async def run():
+        await says(call, "mujhe do kilo", 40)
+        await asyncio.sleep(0.02)
+        await says(call, "imarti chahiye", 40)
+        await asyncio.wait_for(call.task, 2)
+
+        call.earlier = "mujhe do kilo imarti chahiye"  # and once more, with no answer begun beforehand
+        await call.answer("mujhe do kilo imarti chahiye aaj hi")
+        await asyncio.wait_for(call.task, 2)
+
+    asyncio.run(run())
+    assert said_by(call, "user")[0] == "mujhe do kilo imarti chahiye"
+    assert [d["again"] for d in call.ws.got if not isinstance(d, bytes) and d["type"] == "caller"] == [False, True, True]
+
+
+def test_a_cough_is_not_a_turn(call):
+    async def run():
+        for _ in range(12):
+            await call.hear(LOUD)
+        await stays_quiet(call, 70)
+
+    asyncio.run(run())
+    assert call.ws.got == [] and not call.turn and call.session.turns == 0
+
+
+def test_which_words_need_a_new_answer():
+    guess = "मुझे कल सुबह ग्यारह बजे डॉक्टर से मिलना"
+    assert live_call.covers(guess, "मुझे कल सुबह 11:00 बजे डॉक्टर से मिलना है।")
+    assert live_call.covers("मुझे कल सुब", "मुझे कल सुबह।")
+    assert not live_call.covers("मुझे चाहिए", "मुझे नहीं चाहिए")
+    assert not live_call.covers("मेरा नंबर है", "मेरा नंबर है 98765")
+    assert not live_call.covers("", "हाँ")
+
+
+def test_english_written_in_hindi_letters_is_known():
+    assert brain.is_english_in_hindi_letters("व्हाट टाइम डू यू क्लोज़ टुडे?")
+    assert not brain.is_english_in_hindi_letters("अपॉइंटमेंट कैंसल कर दो प्लीज")
+    assert not brain.is_english_in_hindi_letters("मेरा ऑर्डर कब डिलीवर होगा?")
+
+
+def test_live_speech_services_are_used_as_they_expect_and_survive_a_broken_line(monkeypatch):
+    """Against a stand-in server speaking Sarvam's two protocols."""
+    seen = []
+
+    async def sarvam(ws):
+        async for message in ws:
+            if isinstance(message, bytes):
+                await ws.send(json.dumps({"event": "transcript.partial", "utterance_idx": 0, "text": "kal"}))
+                continue
+            m = json.loads(message)
+            seen.append(m.get("event") or m["type"])
+            if m.get("event") == "speech_end":
+                await ws.send(json.dumps({"event": "transcript.final", "utterance_idx": 0, "text": "kal subah"}))
+                await ws.close()
+            elif m.get("type") == "flush":
+                for piece in (QUIET * 9 + LOUD, LOUD):
+                    await ws.send(json.dumps({"type": "audio", "data": {"audio": base64.b64encode(piece).decode()}}))
+                await ws.send(json.dumps({"type": "event", "data": {"event_type": "final"}}))
+
+    async def run():
+        async with websockets.serve(sarvam, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            monkeypatch.setattr(live_call, "_connect", lambda url: websockets.connect(f"ws://127.0.0.1:{port}"))
+            ears = live_call.Ears("hi-IN", "Batasha")
+            listening = asyncio.create_task(ears.run())
+            ears.start()
+            ears.feed(QUIET * 3)
+            ears.stop()
+            for _ in range(200):
+                if ears.settled() and ears.words():
+                    break
+                await asyncio.sleep(0.01)
+            assert ears.words() == "kal subah"
+            ears.forget()
+            ears.start()  # the line is down now
+            for _ in range(200):
+                if ears.lost:
+                    break
+                await asyncio.sleep(0.01)
+            assert ears.lost
+            listening.cancel()
+            mouth = live_call.Mouth("ritu", "hi-IN")
+            text = f"Namaste {time.time()}"
+            assert [p async for p in mouth.speak(text)] == [QUIET * 3 + LOUD, LOUD] and len(mouth.free) == 1
+            assert [p async for p in mouth.speak(text)] == [QUIET * 3 + LOUD * 2]  # known by heart now
+
+    asyncio.run(run())
+    assert seen == ["speech_start", "speech_end", "config", "text", "flush"]
+
+
+def test_only_a_page_that_asks_gets_a_live_call(monkeypatch):
+    monkeypatch.setattr(brain, "ALLOW_EXTERNAL_STT", True)
+    monkeypatch.setattr(live_call.voice, "_sarvam_key", lambda: "")
+    assert not live_call.available()
+    monkeypatch.setattr(live_call.voice, "_sarvam_key", lambda: "k")
+    assert live_call.available()
+
+
+def test_one_answer_reads_the_settings_once_and_sees_its_own_changes(monkeypatch):
+    db.set_setting("business_name", "Siddhi")
+    opened = []
+    connect = db.connect
+    monkeypatch.setattr(db, "connect", lambda: opened.append(1) or connect())
+    token = db.settings_read.set({})
+    try:
+        assert db.get_setting("business_name") == "Siddhi" == db.business_identity()[0]
+        assert db.get_setting("nothing", "x") == "x" and len(opened) == 1
+        db.set_setting("business_name", "Batasha")
+        assert db.get_setting("business_name") == "Batasha"
+    finally:
+        db.settings_read.reset(token)
+
+
+def test_a_shop_without_settings_is_not_read_again_and_again(monkeypatch):
+    opened = []
+
+    class Empty:
+        def execute(self, *_):
+            return self
+
+        def fetchall(self):
+            return []
+
+    @contextmanager
+    def connect():
+        opened.append(1)
+        yield Empty()
+
+    monkeypatch.setattr(db, "connect", connect)
+    token = db.settings_read.set({})
+    try:
+        assert [db.get_setting("voice"), db.get_setting("gender", "female")] == ["", "female"] and len(opened) == 1
+    finally:
+        db.settings_read.reset(token)
+
+
+@pytest.mark.parametrize("broken", [True, False])
+def test_words_that_never_come_are_taken_from_the_recording(call, monkeypatch, broken):
+    async def transcribe(sound, *_, **__):
+        assert sound[:4] == b"RIFF"
+        return "imarti ka bhaav"
+
+    async def deaf(*_, **__):
+        raise RuntimeError("no internet")
+
+    async def speaks():
+        for _ in range(12):
+            await call.hear(LOUD)
+        call.ears.lost = broken
+        for _ in range(150):
+            await call.hear(QUIET)
+
+    async def run():
+        monkeypatch.setattr(brain, "transcribe", transcribe)
+        await speaks()
+        await asyncio.wait_for(call.task, 2)
+        assert said_by(call, "user") == ["imarti ka bhaav"]
+        call.playing_until = 0
+        call.ws.got.clear()
+        monkeypatch.setattr(brain, "transcribe", deaf)
+        await speaks()
+
+    asyncio.run(run())
+    assert call.ws.kinds() == ["sound"] and "फिर से".encode() in call.ws.got[0]
+
+
+def test_the_agent_does_not_start_over_a_caller_who_began_again(call):
+    async def run():
+        await call.answer("dukaan kahan hai")
+        call.speaking = True
+        await asyncio.sleep(0.1)
+        assert "sound" not in call.ws.kinds()
+        call.speaking = False
+        await asyncio.wait_for(call.task, 2)
+        assert "sound" in call.ws.kinds()
+
+    asyncio.run(run())
+
+
+def test_a_breath_in_a_phone_number_does_not_split_it():
+    ears = live_call.Ears("hi-IN", "")
+    ears.heard = {0: "मेरा नंबर 987654।", 1: "", 2: "3210 है।"}
+    assert ears.words() == "मेरा नंबर 987654 3210 है।"

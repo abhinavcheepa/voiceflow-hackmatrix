@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import time
+from contextvars import ContextVar
 from typing import Any
 
 import httpx
@@ -92,6 +93,11 @@ def _secret(name: str, fallback: str = "") -> str:
     return ""
 
 
+# Set for a live call: the first words of an answer come in 0.2-0.4 s, and the guesses made while
+# the caller is still speaking do not use up Groq's free daily answers.
+fast_call: ContextVar[bool] = ContextVar("fast_call", default=False)
+
+
 def chat_providers() -> list[dict]:
     """Ordered chat endpoints to try. Each is tried in turn until one answers,
     so a provider outage degrades to the next instead of dropping the reply."""
@@ -145,6 +151,9 @@ def chat_providers() -> list[dict]:
     fb_model = os.getenv("FALLBACK_MODEL") or FALLBACK_MODEL
     if fb_base and fb_key and fb_model:
         providers.append({"base": fb_base, "key": fb_key, "model": fb_model})
+    if fast_call.get() and ALLOW_EXTERNAL_LLM and (sarvam_key := _secret("SARVAM_API_KEY")):
+        providers.insert(0, {"base": "https://api.sarvam.ai/v1", "key": sarvam_key,
+                             "model": "sarvam-105b-conversations"})
     # A model whose quota is used up goes last: asking it first costs the caller 1-6 s, every turn.
     providers.sort(key=lambda p: _spent_until.get(p["model"], 0) > time.monotonic())
     return providers
@@ -1825,9 +1834,12 @@ async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False,
         headers = {"Authorization": f"Bearer {p['key']}", "Content-Type": "application/json"}
         body = _chat_body(p, messages, with_tools=with_tools, is_owner=is_owner)
         body["stream"] = True
+        chunk_count = 0
+        # On a live call a service that says nothing for 4 s is given up for the next one.
+        wait = httpx.Timeout(45, connect=4, read=4) if fast_call.get() else 45
 
         try:
-            async with http().stream("POST", url, headers=headers, json=body, timeout=45) as response:
+            async with http().stream("POST", url, headers=headers, json=body, timeout=wait) as response:
                 if response.status_code != 200:
                     err_body = await response.aread()
                     if response.status_code == 429:
@@ -1836,7 +1848,6 @@ async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False,
                     continue
 
                 buffer = ""
-                chunk_count = 0
                 calls: dict[int, dict] = {}  # a call's arguments arrive in fragments
                 abbrev_re = re.compile(r"\b(?:rs|dr|prof|mr|mrs|ms|vs|approx|min|sec|st|e\.g|i\.e)$|\d$", re.I)
 
@@ -1891,6 +1902,8 @@ async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False,
         except Exception as e:
             last = f"{p['model']}: {type(e).__name__}: {e}"
             log.warning("Stream provider %s failed: %s", p["model"], last)
+            if chunk_count:
+                return  # half of it was already spoken: another model would start all over again
 
     # Fallback to non-streaming reply if streaming failed
     text = await _chat_once(messages, with_tools=with_tools, is_owner=is_owner)
@@ -1976,6 +1989,8 @@ async def reply_stream(phone: str, message: str, history: list[dict] | None = No
                                  "content": "Already done. Answer the caller now."})
             use_tools = False
         else:
+            if ready := tools_ctx.get("_ready"):
+                await ready()  # the caller may still be speaking: nothing is booked on a guess
             await _run_tool_calls(calls, messages, tools_ctx)
         last_sigs = sigs
         # Leave the last round for a spoken answer.
@@ -2017,6 +2032,22 @@ def detect_language(text: str) -> str:
     # Latin script: Hinglish if it carries common Hindi words, else English.
     words = set(re.findall(r"[a-z]+", text.lower()))
     return "Hinglish" if words & HINGLISH_MARKERS else "English"
+
+
+# Live speech-to-text writes everything in the shop's own letters, so English comes out as
+# "व्हाट टाइम डू यू ओपन" and the model answered it in Hindi, once even in Konkani.
+_ENGLISH_IN_HINDI_LETTERS = set(
+    "व्हाट वॉट व्हेन वेन व्हेयर वेयर व्हाई व्हिच हाउ हू द इज़ इज आर वाज़ यू योर माय आई आइ एम कैन कुड वुड विल डू डज़ डज डस "
+    "डोंट हैव हैज़ फॉर फ्रॉम विद विथ एंड एन ऑफ टू टुमारो टुमोरो टुडे वांट नीड दिस दैट देयर वी प्लीज़ प्लीज".split())
+_HINDI_GRAMMAR = set(
+    "है हैं हूँ हूं हो था थी थे का की के को से में पर ने और कि क्या क्यों कब कहाँ कहां कैसे कितना कितने कितनी मैं मुझे मेरा मेरी मेरे "
+    "आप आपका आपकी आपके हम यह ये वह वो कर करो करना करनी चाहिए नहीं हाँ हां जी दो दे लो भाई भैया बताओ बताइए".split())
+
+
+def is_english_in_hindi_letters(text: str) -> bool:
+    words = re.findall(r"[\u0900-\u0963]+", text or "")
+    return (sum(w in _ENGLISH_IN_HINDI_LETTERS for w in words) >= 2
+            and not any(w in _HINDI_GRAMMAR for w in words))
 
 
 # Common Hindi words as they're typed in Latin script. Only whole-word matches

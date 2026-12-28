@@ -1337,6 +1337,20 @@ async def _sarvam_speak(text: str, vid: str, locale: str, prosody: dict | None =
     raise last
 
 
+def sarvam_voice(language: str | None = None) -> tuple[str, str] | None:
+    """(speaker, locale) if the saved voice can be sent piece by piece: only Sarvam's own can."""
+    vid = voice_id().lower()
+    if _current_provider() != SARVAM_MODEL or vid not in SARVAM_SPEAKERS or not _sarvam_key() or not _allow_external_tts():
+        return None
+    return vid, SARVAM_LOCALES.get(LANGUAGE_CODES.get(language or "", DEFAULT_LANGUAGE), "hi-IN")
+
+
+def remember_sound(key: tuple, sound: bytes) -> None:
+    if len(_PHRASE_CACHE) >= _MAX_PHRASE_CACHE:
+        _PHRASE_CACHE.pop(next(iter(_PHRASE_CACHE)))
+    _PHRASE_CACHE[key] = sound
+
+
 async def phone_stream(text: str, language: str | None = None):
     """Speak on a phone line: 8 kHz mu-law, each piece as soon as it is ready.
 
@@ -1344,16 +1358,14 @@ async def phone_stream(text: str, language: str | None = None):
     ready-made voices can do this. Yields nothing for any other voice, or if it failed before
     the first piece, and synthesize() is the way then.
     """
-    text, vid = speakable(text), voice_id()
-    if (not re.search(r"[\w\u0900-\u097F]", text) or _current_provider() != SARVAM_MODEL
-            or vid.lower() not in SARVAM_SPEAKERS or not _sarvam_key() or not _allow_external_tts()):
+    text, saved = speakable(text), sarvam_voice(language)
+    if not saved or not re.search(r"[\w\u0900-\u097F]", text):
         return
     import outbound_http
 
     url = "https://api.sarvam.ai/text-to-speech/stream"
     outbound_http.check_outbound_url_policy(url, purpose="tts")
-    locale = LANGUAGE_CODES.get(language or "", DEFAULT_LANGUAGE)
-    payload = {"text": text, "target_language_code": SARVAM_LOCALES.get(locale, "hi-IN"), "speaker": vid.lower(),
+    payload = {"text": text, "target_language_code": saved[1], "speaker": saved[0],
                "model": "bulbul:v3", "output_audio_codec": "mulaw", "speech_sample_rate": 8000}
     cache_key = ("sarvam-phone", payload["speaker"], payload["target_language_code"], text)
     if cache_key in _PHRASE_CACHE:
@@ -1371,9 +1383,7 @@ async def phone_stream(text: str, language: str | None = None):
         log.warning("Sarvam phone speech stopped after %d bytes: %s", len(sound), type(e).__name__)
         return
     if sound and len(text) <= 180:
-        if len(_PHRASE_CACHE) >= _MAX_PHRASE_CACHE:
-            _PHRASE_CACHE.pop(next(iter(_PHRASE_CACHE)))
-        _PHRASE_CACHE[cache_key] = sound
+        remember_sound(cache_key, sound)
 
 
 async def _cartesia_speak(text: str, vid: str, locale: str) -> bytes:

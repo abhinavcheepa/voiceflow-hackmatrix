@@ -79,19 +79,19 @@ def answer_xml(stream_url: str) -> str:
             f'contentType="audio/x-mulaw;rate={RATE}">{escape(stream_url)}</Stream></Response>')
 
 
-def to_phone_sound(audio: bytes) -> bytes:
+def to_phone_sound(audio: bytes, rate: int = RATE) -> bytes:
     done = subprocess.run(
-        [recording.ffmpeg_exe(), "-v", "error", "-i", "pipe:0", "-ar", str(RATE), "-ac", "1", "-f", "mulaw", "pipe:1"],
+        [recording.ffmpeg_exe(), "-v", "error", "-i", "pipe:0", "-ar", str(rate), "-ac", "1", "-f", "mulaw", "pipe:1"],
         input=audio, capture_output=True, check=True, timeout=20)
     return done.stdout
 
 
-def to_wav(ulaw: bytes) -> bytes:
+def to_wav(ulaw: bytes, rate: int = RATE) -> bytes:
     out = io.BytesIO()
     with wave.open(out, "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
-        w.setframerate(RATE)
+        w.setframerate(rate)
         w.writeframes(audioop.ulaw2lin(ulaw, 2))
     return out.getvalue()
 

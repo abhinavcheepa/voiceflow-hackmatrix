@@ -73,6 +73,7 @@ import db  # noqa: E402
 import mailer  # noqa: E402
 import secrets  # noqa: E402
 import kb  # noqa: E402
+import live_call  # noqa: E402
 import opt_out  # noqa: E402
 import phone_call  # noqa: E402
 import rag  # noqa: E402
@@ -2943,16 +2944,20 @@ async def web_call(ws: WebSocket) -> None:
         return
     slot_acquired = True
 
+    # A page that can send the microphone without a break asks for it. Older open pages do not.
+    live = ws.query_params.get("live") == "1" and live_call.available()
     call_start_time = time.time()
     frame_times: list[float] = []
     session.open_record()
     if login:
         db.record_usage_event(tenant, "call", "Assistant se baat ki" if assistant else "Web call ki")
     await ws.send_json(
-        {"type": "connected", "callId": session.id, "agent": session.agent.get("name", "")}
+        {"type": "connected", "callId": session.id, "agent": session.agent.get("name", ""), "live": live}
     )
 
     try:
+        if live:
+            return await live_call.talk(ws, session)
         await webcall.speak(ws, session, session.greeting)
         while True:
             # Duration limit check
