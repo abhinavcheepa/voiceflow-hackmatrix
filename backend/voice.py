@@ -358,7 +358,10 @@ def profile() -> dict:
     vid = voice_id()
     prov = _current_provider()
     omni_ready, omni_last_err = _omni_status(vid)
-    providers = ["edge", "sarvam", "cartesia", "voicestudio"]
+    # VoiceStudio is a program on the owner's own computer; the small hosted server (LIGHT) has none.
+    usable = {"edge": True, "sarvam": _sarvam_key(), "cartesia": _cartesia_key(),
+              "voicestudio": os.getenv("VOICESTUDIO_URL") or not os.getenv("LIGHT")}
+    providers = [p for p, ok in usable.items() if ok or p == prov]
     if prov == studio.TTS:
         return {"voiceId": vid, "name": db.get_setting("studio_voice_name") or "Engine default",
                 "source": "studio", "ready": True, "cloned": False, "configured": True,

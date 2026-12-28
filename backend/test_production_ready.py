@@ -16,6 +16,7 @@ import db
 import events
 import main
 import request_guard
+import voice
 
 TENANT = "t_00000000000000aa"
 
@@ -454,3 +455,39 @@ def test_a_shop_cannot_make_itself_the_main_owner(site, monkeypatch, api_token):
     claim = {"username": "shop", "passphrase": "long-enough-1", "tenant_id": "default"}
     r = site.post("/api/auth/bootstrap", headers=_as(TENANT), json=claim)
     assert r.status_code == 401 and "sessionToken" not in r.json()
+
+
+def test_only_the_main_owner_sees_technical_messages(site, monkeypatch):
+    """Shops and visitors were told to edit backend/.env, which only the server's owner can do."""
+    async def broken(refresh=False):
+        raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false).")
+    monkeypatch.setattr(voice, "library", broken)
+    seen = {who: site.get("/api/voice/library", headers=h) for who, h in (("shop", _as(TENANT)), ("owner", _as("default")))}
+    visitor = site.post("/api/auth/google", json={"credential": "x"})
+    assert [seen["shop"].status_code, visitor.status_code] == [503, 503]
+    assert "ALLOW_EXTERNAL_TTS" in seen["owner"].json()["detail"]
+    for r in (seen["shop"], visitor):
+        assert r.json()["detail"] == main.PLAIN_ERROR
+    # Messages written for the shop, and the ones the dashboard acts on, stay as they are.
+    assert site.get("/api/agents").json()["detail"] == "Authentication required"
+    assert site.post("/api/voice/provider", headers=_as(TENANT), json={"provider": "zzz"}).json()["detail"] == "Unknown provider: zzz"
+
+
+def test_voice_providers_without_a_key_are_not_offered(site, monkeypatch):
+    monkeypatch.setattr(voice, "_current_provider", lambda: "edge")  # the one in use is always listed
+    monkeypatch.setattr(voice, "_cartesia_key", lambda: "")
+    monkeypatch.setattr(voice, "_sarvam_key", lambda: "")
+    offered = lambda: site.get("/api/voice/profile", headers=_as(TENANT)).json()["providers"]
+    assert "edge" in offered() and not {"cartesia", "sarvam"} & set(offered())
+    assert "voicestudio" in offered()
+    monkeypatch.setenv("LIGHT", "1")
+    monkeypatch.setattr(voice, "_sarvam_key", lambda: "k")
+    assert "sarvam" in offered() and "voicestudio" not in offered()
+
+
+def test_a_crash_shows_a_shop_no_code_details(site, monkeypatch):
+    def crash():
+        raise KeyError("secret_column")
+    monkeypatch.setattr(voice, "profile", crash)
+    assert site.get("/api/voice/profile", headers=_as(TENANT)).json() == {"detail": main.PLAIN_ERROR}
+    assert "KeyError" in site.get("/api/voice/profile", headers=_as("default")).json()["detail"]

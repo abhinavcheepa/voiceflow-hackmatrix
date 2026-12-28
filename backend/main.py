@@ -62,6 +62,7 @@ from fastapi import (  # noqa: E402
     WebSocket,
     WebSocketDisconnect,
 )
+from fastapi.exception_handlers import http_exception_handler  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse  # noqa: E402
 from pydantic import BaseModel, ValidationError  # noqa: E402
@@ -117,6 +118,18 @@ def validate_production_omnivoice_guard() -> None:
 
 log = logging.getLogger("voiceflow")
 
+PLAIN_ERROR = "Yeh suvidha abhi uplabdh nahi hai. Thodi der baad dobara koshish karein."
+_TECHNICAL = re.compile(r"\.env\b|[A-Z]{2,}_[A-Z_]{2,}|\bpolicy\b|\bbridge\b|https?://|localhost|127\.0\.0\.1|not installed")
+
+
+@app.exception_handler(HTTPException)
+async def plain_errors(request: Request, exc: HTTPException):
+    """Setup details help only the main owner; a shop or a visitor gets a plain sentence instead."""
+    if isinstance(exc.detail, str) and _TECHNICAL.search(exc.detail) and not auth.check_auth(request):
+        log.warning("%s %s -> %s %s", request.method, request.url.path, exc.status_code, exc.detail)
+        exc = HTTPException(exc.status_code, PLAIN_ERROR, exc.headers)
+    return await http_exception_handler(request, exc)
+
 
 @app.middleware("http")
 async def surface_errors(request: Request, call_next):
@@ -138,10 +151,11 @@ async def surface_errors(request: Request, call_next):
         # rather than a generic 500.
         detail = f"{e.request.url.host} returned {e.response.status_code}: {e.response.text[:400]}"
         log.warning("%s %s -> %s", request.method, request.url.path, detail)
-        return JSONResponse({"detail": detail}, status_code=502)
+        return JSONResponse({"detail": detail if auth.check_auth(request) else PLAIN_ERROR}, status_code=502)
     except Exception as e:  # noqa: BLE001
         log.exception("%s %s failed", request.method, request.url.path)
-        return JSONResponse({"detail": f"{type(e).__name__}: {e}"}, status_code=500)
+        detail = f"{type(e).__name__}: {e}" if auth.check_auth(request) else PLAIN_ERROR
+        return JSONResponse({"detail": detail}, status_code=500)
 
 
 app.add_middleware(TokenAuthMiddleware)
