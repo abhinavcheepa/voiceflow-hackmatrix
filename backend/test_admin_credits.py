@@ -83,11 +83,11 @@ async def test_whatsapp_answers_use_credits_and_stop_when_they_are_gone(site, mo
     monkeypatch.setattr(brain, "reply", answer)
     monkeypatch.setattr(whatsapp, "send_text", send)
     with db.business(TENANT):
-        db.add_to_allowlist("919999900001")
+        db.add_to_allowlist("919999900086")
         db.change_credits(TENANT, {"limit": 1})
-        await whatsapp.reply_to("919999900001", "Ravi", "Kab khulti hai?", False, "Hinglish")
+        await whatsapp.reply_to("919999900086", "Ravi", "Kab khulti hai?", False, "Hinglish")
         assert (len(sent), db.credits(TENANT)["credits"]) == (1, 1)
-        await whatsapp.reply_to("919999900001", "Ravi", "Aur band?", False, "Hinglish")
+        await whatsapp.reply_to("919999900086", "Ravi", "Aur band?", False, "Hinglish")
         assert (len(sent), db.credits(TENANT)["credits"]) == (1, 1)
 
 
