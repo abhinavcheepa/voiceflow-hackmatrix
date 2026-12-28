@@ -3840,7 +3840,7 @@ def get_opt_outs() -> list[dict]:
 def has_owner_credential(tenant_id: str = "default") -> bool:
     """Return True if an owner passphrase hash has been bootstrapped for tenant_id."""
     clean_tenant = (tenant_id or "default").strip() or "default"
-    with connect() as conn:
+    with business("default"), connect() as conn:
         row = conn.execute(
             "SELECT 1 FROM owner_credentials WHERE tenant_id = ?", (clean_tenant,)
         ).fetchone()
@@ -3849,14 +3849,14 @@ def has_owner_credential(tenant_id: str = "default") -> bool:
 
 def has_any_owner_credential() -> bool:
     """True once any owner passphrase exists, whatever tenant it belongs to."""
-    with connect() as conn:
+    with business("default"), connect() as conn:
         return bool(conn.execute("SELECT 1 FROM owner_credentials LIMIT 1").fetchone())
 
 
 def get_owner_password_hash(tenant_id: str = "default") -> str | None:
     """Return the stored Argon2id hash for tenant_id, or None if not bootstrapped."""
     clean_tenant = (tenant_id or "default").strip() or "default"
-    with connect() as conn:
+    with business("default"), connect() as conn:
         row = conn.execute(
             "SELECT password_hash FROM owner_credentials WHERE tenant_id = ?",
             (clean_tenant,),
@@ -3868,7 +3868,7 @@ def create_owner_credential(tenant_id: str, password_hash: str) -> bool:
     """Atomically store the first-owner credential hash. Returns False if already set."""
     clean_tenant = (tenant_id or "default").strip() or "default"
     now = datetime.now(timezone.utc).isoformat()
-    with connect() as conn:
+    with business("default"), connect() as conn:
         cur = conn.execute(
             "INSERT OR IGNORE INTO owner_credentials (tenant_id, password_hash, created_at) VALUES (?, ?, ?)",
             (clean_tenant, password_hash, now),

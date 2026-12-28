@@ -427,3 +427,30 @@ def test_many_logins_at_once_do_not_fill_the_memory(monkeypatch):
     with ThreadPoolExecutor(12) as pool:
         checks = list(pool.map(lambda i: auth.verify_passphrase("x", "y") if i % 2 else auth.hash_passphrase("x"), range(12)))
     assert all(checks) and most <= 2
+
+
+@pytest.mark.parametrize("api_token", ["", "server-token"])  # the laptop has none, a hosted server must have one
+def test_a_shop_is_never_told_to_sign_in_again_on_its_own_pages(site, monkeypatch, api_token):
+    """The dashboard empties every page on a 401, so one wrong 401 hid a signed-in shop's agents."""
+    monkeypatch.setattr(auth, "API_TOKEN", api_token)
+    shop = _as(TENANT)
+    for method, path, body in (
+        ("get", "/api/business/profile", None), ("post", "/api/business/profile", {"business_name": "Asha Clinic"}),
+        ("get", "/api/whatsapp/status", None), ("post", "/api/whatsapp/clear-error", None),
+        ("post", "/api/whatsapp/allowlist", {"phone": "919800012345"}), ("delete", "/api/whatsapp/allowlist/919800012345", None),
+        ("get", "/api/whatsapp/decisions", None), ("get", "/api/whatsapp/retention", None),
+        ("put", "/api/whatsapp/retention", {"days": 30}), ("post", "/api/whatsapp/sync", {}), ("get", "/api/web-call/ticket", None),
+    ):
+        status = site.request(method, path, headers=shop, json=body).status_code
+        assert status not in (401, 403), path
+        assert site.request(method, path, json=body).status_code == 401 or path == "/api/web-call/ticket", path
+    assert site.get("/api/business/profile", headers=shop).json()["business_name"] == "Asha Clinic"
+    assert site.get("/api/business/profile", headers=_as("default")).json()["business_name"] != "Asha Clinic"
+
+
+@pytest.mark.parametrize("api_token", ["", "server-token"])
+def test_a_shop_cannot_make_itself_the_main_owner(site, monkeypatch, api_token):
+    monkeypatch.setattr(auth, "API_TOKEN", api_token)
+    claim = {"username": "shop", "passphrase": "long-enough-1", "tenant_id": "default"}
+    r = site.post("/api/auth/bootstrap", headers=_as(TENANT), json=claim)
+    assert r.status_code == 401 and "sessionToken" not in r.json()

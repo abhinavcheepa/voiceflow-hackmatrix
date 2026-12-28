@@ -1489,7 +1489,7 @@ async def whatsapp_web_history(
 @app.get("/api/whatsapp/status")
 async def whatsapp_status(request: Request) -> dict:
     """Auth-protected status endpoint for WhatsApp connection status."""
-    auth.require_auth(request)
+    auth.require_principal(request)
     provider = whatsapp.PROVIDER
     bridge_reachable = False
     bridge_state = "offline"
@@ -1568,7 +1568,7 @@ async def whatsapp_status(request: Request) -> dict:
 
 @app.post("/api/whatsapp/clear-error")
 def clear_whatsapp_error(request: Request) -> dict:
-    auth.require_auth(request)
+    auth.require_principal(request)
     with db.connect() as conn:
         conn.execute("UPDATE messages SET failed = 0 WHERE failed = 1")
     return {"ok": True}
@@ -1576,13 +1576,13 @@ def clear_whatsapp_error(request: Request) -> dict:
 
 @app.post("/api/whatsapp/allowlist")
 def allowlist_add(request: Request, phone: str = Body(..., embed=True)) -> dict:
-    auth.require_auth(request)
+    auth.require_principal(request)
     return {"allowlist": db.add_to_allowlist(phone)}
 
 
 @app.delete("/api/whatsapp/allowlist/{phone}")
 def allowlist_remove(request: Request, phone: str) -> dict:
-    auth.require_auth(request)
+    auth.require_principal(request)
     return {"allowlist": db.remove_from_allowlist(phone)}
 
 
@@ -1637,19 +1637,19 @@ def set_whatsapp_agent(agent_id: int = Body(..., embed=True), tenant_id: str = D
 @app.get("/api/whatsapp/decisions")
 def get_whatsapp_decisions(request: Request, limit: int = 50) -> list[dict]:
     """Last 50 auto-reply decisions for audit and privacy monitoring."""
-    auth.require_auth(request)
+    auth.require_principal(request)
     return db.get_recent_decisions(min(limit, 100))
 
 
 @app.get("/api/whatsapp/retention")
 def get_whatsapp_retention(request: Request) -> dict:
-    auth.require_auth(request)
+    auth.require_principal(request)
     return {"days": db.get_retention_days()}
 
 
 @app.put("/api/whatsapp/retention")
 def set_whatsapp_retention(request: Request, days: int = Body(..., embed=True)) -> dict:
-    auth.require_auth(request)
+    auth.require_principal(request)
     updated = db.set_retention_days(days)
     purged = db.purge_old_non_allowed_messages(updated)
     return {"days": updated, "purged_now": purged}
@@ -1690,7 +1690,7 @@ async def whatsapp_sync(request: Request, tasks: BackgroundTasks, chats: int = B
     through the agent, so importing cannot fire replies at old conversations.
     Requires authenticated owner action (Bearer token).
     """
-    auth.require_auth(request)
+    auth.require_principal(request)
     if whatsapp.PROVIDER != "web":
         raise HTTPException(400, "Chat import is only available on the WhatsApp Web provider")
 
@@ -1965,7 +1965,7 @@ async def preview_whatsapp_contact_style(
 
 @app.get("/api/business/profile")
 def get_business_profile(request: Request) -> dict:
-    auth.require_auth(request)
+    auth.require_principal(request)
     default_agent = db.get_agent() or {}
     agent_name = default_agent.get("name", "Front desk")
     raw_b, owner_name, owner_name_hindi = db.business_identity()
@@ -1982,7 +1982,7 @@ def get_business_profile(request: Request) -> dict:
 
 @app.post("/api/business/profile")
 def update_business_profile(request: Request, payload: dict | None = None) -> dict:
-    auth.require_auth(request)
+    auth.require_principal(request)
     data = payload or {}
     b_name = (data.get("business_name") or "").strip()
     o_name = (data.get("owner_name") or "").strip()
@@ -2792,7 +2792,7 @@ def eval_delete(case_id: int) -> dict:
 async def web_call_ticket(request: Request) -> dict:
     """Issue a single-use ticket (TTL 30s) for browser calling."""
     if not webcall_gate.WEBCALL_PUBLIC:
-        auth.require_auth(request)
+        auth.require_principal(request)
     client_ip = webcall_gate.get_real_client_ip(request)
     mode = request.query_params.get("mode", "customer")
     agent_id_raw = request.query_params.get("agent")

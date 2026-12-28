@@ -402,6 +402,7 @@ def check_auth(request: Request) -> bool:
 
 
 def require_auth(request: Request) -> None:
+    """Main owner only. A shop's own pages use require_principal: the dashboard signs out on a 401."""
     if not check_auth(request):
         raise HTTPException(status_code=401, detail="Missing or invalid API token")
 
