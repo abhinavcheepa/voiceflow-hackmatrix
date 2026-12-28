@@ -72,6 +72,7 @@ ACTIONS = {
     ("PUT", "/api/phone/line"): "Apna phone number daala",
     ("POST", "/api/billing/order"): "Credits kharidne laga",
     ("POST", "/api/billing/confirm"): "Payment poora kiya",
+    ("POST", "/api/billing/upi"): "UPI se paisa bhejne ki baat batayi",
 }
 
 # Sent by the page or by another service, not by a person. Sign-up and login name their business themselves.

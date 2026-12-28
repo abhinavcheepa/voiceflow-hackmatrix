@@ -191,6 +191,7 @@ def test_the_laptop_passes_the_live_panel_on_to_its_owner_only(site, signed, mon
     monkeypatch.setattr(brain, "http", lambda: httpx.AsyncClient(transport=httpx.MockTransport(
         lambda r: asked.append(r) or httpx.Response(answer[0], content=answer[1]))))
     here = {**_as("default"), **HERE}
+    monkeypatch.delenv("LIVE_ADMIN_URL", raising=False)  # the owner's laptop has one
     assert site.get("/api/admin/live/overview", headers=here).status_code == 503  # no address yet
     monkeypatch.setenv("LIVE_ADMIN_URL", "https://live.example.com/")
     assert site.get("/api/admin/live/overview?days=7", headers=here).json() == {"ok": 1}
@@ -273,6 +274,41 @@ def test_a_payment_whose_window_was_closed_still_gives_the_credits(site, razorpa
     site.post("/api/billing/order", headers=_as(TENANT), json={"pack": "99-90"})
     razorpay.append({"id": "pay_1", "order_id": "order_1", "amount": 9900, "currency": "INR", "status": "captured"})
     assert site.get("/api/billing", headers=_as(TENANT)).json()["left"] == 90
+
+
+def test_a_qr_payment_gives_credits_only_when_the_owner_found_the_money(site, monkeypatch):
+    monkeypatch.delenv("RAZORPAY_KEY_ID", raising=False)
+    shop, other = _as(TENANT), _as("t_ffffffffffffffff")
+    claim = lambda utr, who=shop: site.post("/api/billing/upi", headers=who, json={"pack": "99-90", "utr": utr}).status_code
+    plans = {"freeCredits": 0, "packs": [PACK]}
+    _admin(site, "PUT", "plans", **plans)
+    assert site.get("/api/plans").json()["packs"] == [] and claim("1" * 12) == 503  # nowhere to pay yet
+    for wrong in ("dukaan", "a b@ybl", "x@ybl&am=1", "@ybl", "dukaan@ybl\n"):
+        assert _admin(site, "PUT", "plans", **plans, upiId=wrong).status_code == 422, wrong
+    saved = _admin(site, "PUT", "plans", **plans, upiId="dukaan-1@ybl", upiName="Ram & Sons").json()
+    assert saved["upi"] and saved["upiQr"].startswith("data:image/svg+xml;base64,")
+    assert "ybl" not in site.get("/api/plans").text  # only a shop that is buying sees where to pay
+    pay = site.get("/api/billing/upi?pack=99-90", headers=shop).json()
+    assert pay["link"] == "upi://pay?pa=dukaan-1@ybl&pn=Ram%20%26%20Sons&am=99.00&cu=INR&tn=VoiceGuru%20AI%20credits"
+    assert site.get("/api/billing/upi?pack=1-9000", headers=shop).status_code == 409
+
+    assert [claim(utr) for utr in ("12345", "1" * 13, "1" * 12)] == [422, 422, 200]
+    assert (claim("1" * 12), claim("1" * 12, other)) == (409, 409)  # one payment counts once, for one shop
+    assert (claim("2" * 12), claim("3" * 12), claim("4" * 12)) == (200, 200, 429)
+    assert db.credits(TENANT)["left"] == 0 and len(site.get("/api/billing", headers=shop).json()["waiting"]) == 3
+    judge = lambda utr, arrived: _admin(site, "PUT", f"payments/upi-{utr}", arrived=arrived).status_code
+    assert site.put(f"/api/admin/payments/upi-{'1' * 12}", headers={**shop, **HERE}, json={"arrived": True}).status_code in (401, 403, 404)
+    assert (judge("1" * 12, True), judge("1" * 12, True), judge("1" * 12, False)) == (200, 409, 409)
+    assert (judge("2" * 12, False), claim("2" * 12)) == (200, 200)  # a mistyped number can be sent again
+    db.add_order("order_9", TENANT, 99, 90)
+    assert _admin(site, "PUT", "payments/order_9", arrived=True).status_code == 409  # Razorpay's word counts there
+    mine, overview = site.get("/api/billing", headers=shop).json(), _admin(site, "GET", "overview").json()
+    assert (mine["left"], len(mine["history"]), sorted(w["utr"][0] for w in mine["waiting"])) == (90, 1, ["2", "3"])
+    assert (overview["totals"]["paidInr"], [c["utr"][0] for c in overview["claims"]]) == (99, ["3", "2"])
+
+    monkeypatch.setenv("RAZORPAY_KEY_ID", "rzp_live_x")
+    monkeypatch.setenv("RAZORPAY_KEY_SECRET", "geheim")
+    assert claim("5" * 12) == 503 and not site.get("/api/plans").json()["upi"]  # Razorpay has taken over
 
 
 def test_test_keys_sell_nothing_on_the_public_site(site, monkeypatch):

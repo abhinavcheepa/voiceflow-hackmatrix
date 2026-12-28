@@ -235,6 +235,12 @@ class Pack(BaseModel):
 class Plans(BaseModel):
     freeCredits: int = Field(ge=0, le=1_000_000)
     packs: list[Pack] = Field(max_length=10)
+    upiId: str = Field("", pattern=r"^([A-Za-z0-9._-]{2,100}@[A-Za-z][A-Za-z0-9.]{1,40})?$")  # "" = no payment by QR code
+    upiName: str = Field("", max_length=60)
+
+
+class PaymentCheck(BaseModel):
+    arrived: bool
 
 
 class BootstrapRequest(BaseModel):
@@ -2662,12 +2668,22 @@ def track_usage(feature: str = Body("", embed=True)) -> dict:
 
 
 def _admin_plans() -> dict:
-    return {**db.plans(), **billing.prices()}
+    plans = {"upiId": "", "upiName": "", **db.plans(), **billing.prices()}
+    # A code for Rs 1: scanning it shows the owner whose name the money goes to.
+    return {**plans, "upiQr": billing.upi_pay(1)["qr"] if plans["upiId"] else ""}
 
 
 @app.get("/api/admin/overview", dependencies=[Depends(_admin_panel_only)])
 def admin_overview(days: int = 30, recent: int = Query(40, ge=1, le=2000)) -> dict:
-    return {**db.admin_overview(days, recent), "plans": _admin_plans()}
+    claims = [{"id": o["order_id"], "tenantId": o["tenant_id"], "utr": o["order_id"].removeprefix(db.UPI), "inr": o["inr"],
+               "credits": o["credits"], "ts": o["created_at"]} for o in db.upi_claims()]
+    return {**db.admin_overview(days, recent), "plans": _admin_plans(), "claims": claims}
+
+
+@app.put("/api/admin/payments/{order_id}", dependencies=[Depends(_admin_panel_only)])
+def admin_payment(order_id: str, check: PaymentCheck) -> dict:
+    billing.judge_upi(order_id, check.arrived)
+    return {"ok": True}
 
 
 @app.get("/api/admin/users/{tenant}", dependencies=[Depends(_admin_panel_only)])

@@ -493,10 +493,28 @@ def engine(part: str) -> str:
         return ""
 
 
-def add_order(order_id: str, tenant_id: str, inr: int, credits_: int) -> None:
+def add_order(order_id: str, tenant_id: str, inr: int, credits_: int) -> bool:
+    """False if this order is already there, whoever made it."""
     with _platform_connect() as conn:
-        conn.execute("INSERT INTO payments (order_id, tenant_id, inr, credits, created_at) VALUES (?, ?, ?, ?, ?)",
-                     (order_id, tenant_id, inr, credits_, datetime.now(timezone.utc).isoformat()))
+        return bool(conn.execute(
+            "INSERT OR IGNORE INTO payments (order_id, tenant_id, inr, credits, created_at) VALUES (?, ?, ?, ?, ?)",
+            (order_id, tenant_id, inr, credits_, datetime.now(timezone.utc).isoformat())).rowcount)
+
+
+UPI = "upi-"  # an order paid by the owner's QR code: this and the payment's UTR number
+
+
+def upi_claims() -> list[dict]:
+    """QR payments that shops say they made and the owner has not looked for yet, oldest first."""
+    with _platform_connect() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM payments WHERE paid_at IS NULL AND order_id LIKE ? ORDER BY created_at", (UPI + "%",))]
+
+
+def drop_order(order_id: str) -> bool:
+    """Forget an order no money came for, so its number can be entered again. A paid one stays."""
+    with _platform_connect() as conn:
+        return bool(conn.execute("DELETE FROM payments WHERE order_id = ? AND paid_at IS NULL", (order_id,)).rowcount)
 
 
 def orders(tenant_id: str) -> list[dict]:
@@ -634,7 +652,7 @@ def admin_overview(days: int = 30, recent_rows: int = 40) -> dict:
         pages = top("SELECT feature AS page, COUNT(*) AS n FROM usage_events WHERE kind = 'feature' AND ts >= ? "
                     "GROUP BY feature ORDER BY n DESC LIMIT 15")
         recent = conn.execute("SELECT tenant_id, kind, feature, credits, ts FROM usage_events WHERE kind != 'source' "
-                              "ORDER BY id DESC LIMIT ?", (recent_rows,)).fetchall()
+                              "ORDER BY ts DESC LIMIT ?", (recent_rows,)).fetchall()
 
     users = []
     for t in {"default": None, **people, **seen}:
@@ -688,7 +706,7 @@ def admin_user_history(tenant_id: str, rows: int = 200) -> dict | None:
         pages = conn.execute("SELECT feature, COUNT(*) AS n FROM usage_events WHERE tenant_id = ? AND kind = 'feature' "
                              "GROUP BY feature ORDER BY n DESC", (tenant_id,)).fetchall()
         events = conn.execute("SELECT id, kind, feature, ts FROM usage_events WHERE tenant_id = ? "
-                              "ORDER BY id DESC LIMIT ?", (tenant_id, rows)).fetchall()
+                              "ORDER BY ts DESC LIMIT ?", (tenant_id, rows)).fetchall()
         paid = conn.execute("SELECT inr, credits, 'paid' AS status, paid_at AS ts FROM payments WHERE tenant_id = ? "
                             "AND paid_at IS NOT NULL ORDER BY paid_at DESC", (tenant_id,)).fetchall()
         daily = _daily(conn, 30, tenant_id)
