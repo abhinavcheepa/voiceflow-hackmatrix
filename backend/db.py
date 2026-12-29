@@ -3832,7 +3832,7 @@ def get_bill(bill_id: int) -> dict | None:
         "customerPhone": r["customer_phone"] or "—",
         "channel": r["channel"], "status": r["status"],
         "subtotal": r["subtotal"], "gstTotal": r["gst_total"], "total": r["total"],
-        "notes": r["notes"] or "", "time": _ago(r["created_at"]),
+        "notes": r["notes"] or "", "time": _ago(r["created_at"]), "createdAt": r["created_at"],
         "items": [
             {"id": i["id"], "name": i["item_name"], "quantity": i["quantity"],
              "rate": i["rate"], "gst": i["gst_percent"], "amount": i["amount"]}

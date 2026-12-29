@@ -135,7 +135,7 @@ The shop, the names and the numbers in these pictures are made up.
 | :--- | :--- | :---: |
 | Bookings and orders | The AI notes down the booking while talking | ✅ |
 | Stock | Items, quantity, price, GST and low stock limit | ✅ |
-| Bills | The shop owner makes a bill by speaking, and the stock reduces on its own | ✅ |
+| Bills | The shop owner makes a bill by speaking, the stock reduces on its own, and the bill downloads as a PDF | ✅ |
 | Contacts | Name, number, notes and full history of every customer | ✅ |
 | My assistant | The shop owner gets work done by speaking: accounts, bills, stock | ✅ |
 | Dashboard and analytics | How many calls, in which language, with what result | ✅ |
