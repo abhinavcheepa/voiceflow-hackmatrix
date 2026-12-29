@@ -102,6 +102,7 @@ def test_only_our_own_code_can_run_on_a_page(site):
     policy = site.get("/health").headers["content-security-policy"]
     scripts = next(p for p in policy.split("; ") if p.startswith("script-src"))
     assert "unsafe" not in scripts and "*" not in scripts and "object-src 'none'" in policy and "wss://testserver" in policy
+    assert "wss://voiceguruai.in" in policy  # behind Cloudflare the Host header names Railway
     assert "evil" not in site.get("/health", headers={"Host": "x; script-src evil"}).headers.get("content-security-policy", "")
 
 

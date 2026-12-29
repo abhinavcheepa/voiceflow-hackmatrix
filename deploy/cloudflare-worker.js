@@ -1,6 +1,6 @@
-// voiceguru.in -> the app on Railway, whose free plan takes no domain of its own.
-// Cloudflare: Workers & Pages > Create > paste this > Deploy; then Settings > Domains & Routes: voiceguru.in
-// and www.voiceguru.in; then Settings > Variables: EDGE_KEY (Secret), the same text as EDGE_KEY on Railway.
+// voiceguruai.in -> the app on Railway, whose free plan takes no domain of its own.
+// Cloudflare: Workers & Pages > Create > paste this > Deploy; then Domains > Add Route: *voiceguruai.in/*
+// then Settings > Variables: EDGE_KEY (Secret), the same text as EDGE_KEY on Railway.
 const APP = "voiceguru-ai.up.railway.app";
 
 export default {

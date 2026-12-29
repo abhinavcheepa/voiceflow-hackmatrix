@@ -1,4 +1,4 @@
 User-agent: *
 Disallow: /app
 
-Sitemap: https://voiceguru-ai.up.railway.app/sitemap.xml
+Sitemap: https://voiceguruai.in/sitemap.xml

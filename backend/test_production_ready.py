@@ -476,7 +476,7 @@ def test_pages_of_the_old_address_open_at_the_new_one_but_calls_stay(site):
     old = {"Host": "voiceflow-hackmatrix-production.up.railway.app"}
     for path in ("/", "/pricing", "/app/calls?day=1&x=a%20b"):
         r = site.get(path, headers=old, follow_redirects=False)
-        assert (r.status_code, r.headers["location"]) == (302, "https://voiceguru-ai.up.railway.app" + path)
+        assert (r.status_code, r.headers["location"]) == (302, "https://voiceguruai.in" + path)
         assert site.get(path, headers={"Host": "voiceguru-ai.up.railway.app"}, follow_redirects=False).status_code == 200
     assert site.get("/health/ready", headers=old, follow_redirects=False).status_code == 200
     assert site.get("/icon-192.png", headers=old, follow_redirects=False).status_code == 200

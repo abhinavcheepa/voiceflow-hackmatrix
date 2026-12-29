@@ -336,8 +336,9 @@ def test_public_pages_unknown_addresses_and_where_visitors_leave(site):
         assert visit(path).status_code == 404, path
     assert visit("/", ip="203.0.113.8", Referer="https://www.google.com/").status_code == 200
     visit("/pricing", ip="203.0.113.8")
+    visit("/", ip="203.0.113.9", Referer="https://voiceguruai.in/pricing")  # our own page is no source
     out = _admin(site, "GET", "overview?days=7").json()
-    assert {e["page"]: e["n"] for e in out["exits"]} == {"Customer page": 1, "Pricing page": 1}
+    assert {e["page"]: e["n"] for e in out["exits"]} == {"Customer page": 1, "Pricing page": 1, "Website ka pehla page": 1}
     assert sorted((s["source"], s["n"]) for s in out["sources"]) == [("Seedha link", 1), ("google.com", 1)]
     headers = visit("/").headers
     assert headers["content-encoding"] == "gzip"

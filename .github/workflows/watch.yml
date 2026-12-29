@@ -16,4 +16,4 @@ jobs:
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
-      - run: python3 scripts/look_from_outside.py https://voiceguru-ai.up.railway.app
+      - run: python3 scripts/look_from_outside.py https://voiceguruai.in

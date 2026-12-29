@@ -42,6 +42,7 @@ SAFETY = {
     "Permissions-Policy": "camera=(), geolocation=(), microphone=(self)",
     "Strict-Transport-Security": "max-age=15552000",  # browsers ignore it on plain http
 }
+DOMAIN = "voiceguruai.in"  # Cloudflare passes it on (deploy/cloudflare-worker.js), so the Host header says Railway
 # Code runs only from our own files, Google sign-in and Razorpay, so text written by a stranger can never run.
 # blob: is the microphone worklet of the web call. Nobody can show our login inside their page (frame-ancestors).
 CSP = ("default-src 'self'; script-src 'self' blob: https://accounts.google.com https://checkout.razorpay.com; "
@@ -108,7 +109,7 @@ class RequestGuard:
         request_id, started, path = secrets.token_hex(6), time.perf_counter(), scope["path"]
         visitor = HTTPConnection(scope)
         host = visitor.headers.get("host", "")
-        csp = CSP.format(sockets=f" wss://{host} ws://{host}" if _HOST.fullmatch(host) else "")  # old iPhones need the name
+        csp = CSP.format(sockets=f" wss://{DOMAIN}" + (f" wss://{host} ws://{host}" if _HOST.fullmatch(host) else ""))  # old iPhones need the name
 
         async def timed(message):
             if message["type"] == "http.response.start":

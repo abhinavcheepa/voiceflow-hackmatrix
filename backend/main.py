@@ -3854,14 +3854,14 @@ if os.path.isdir(_WEBUI):
         app.mount("/assets", BuiltFiles(directory=_assets_dir), name="assets")
 
     _SITE = os.path.join(_WEBUI, "site")  # the public pages, finished by the website build
-    _OLD_ADDRESS, _ADDRESS = "voiceflow-hackmatrix-production.up.railway.app", "voiceguru-ai.up.railway.app"
+    _OLD_ADDRESS, _ADDRESS = "voiceflow-hackmatrix-production.up.railway.app", request_guard.DOMAIN
     _PAGES = {"home": "Website ka pehla page", "app": "Login page", "me": "Customer page", "pricing": "Pricing page", "features": "Advertisement page",
               "how-it-works": "Kaise kaam karta hai", "privacy": "Privacy page", "terms": "Terms page", "refunds": "Refund page"}
 
     def _source(request: Request) -> str:
         """The site or campaign that sent this visitor."""
         came_from = request.query_params.get("utm_source") or urlsplit(request.headers.get("referer", "")).hostname or ""
-        if came_from == (request.headers.get("host") or "").split(":")[0]:
+        if came_from in (_ADDRESS, (request.headers.get("host") or "").split(":")[0]):
             return ""
         return re.sub(r"[^\w.-]", "", came_from).removeprefix("www.")[:40] or "Seedha link"
 

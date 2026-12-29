@@ -1,5 +1,5 @@
 """Looks at the live site the way a visitor does. Run by .github/workflows/watch.yml, and by hand:
-    python scripts/look_from_outside.py https://voiceguru-ai.up.railway.app
+    python scripts/look_from_outside.py https://voiceguruai.in
 Exits with 1 when something is wrong, and GitHub then e-mails the owner."""
 
 import json
