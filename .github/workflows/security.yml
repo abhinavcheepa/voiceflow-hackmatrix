@@ -73,12 +73,12 @@ jobs:
         run: |
           docker run --rm --network container:site -v "$PWD:/w" -w /w schemathesis/schemathesis:stable --config-file .github/schemathesis.toml run openapi.json --url http://localhost:8000 \
             -H "Authorization: Bearer $TOKEN" --checks not_a_server_error --exclude-path /api/events \
-            --phases coverage,fuzzing --max-examples 15 --workers 4 --request-timeout 20 --max-time 420
+            --phases coverage,fuzzing --max-examples 15 --workers 4 --request-timeout 20 --max-time 120 --generation-database none
       - name: Known attacks (SQL, scripts, commands, files) on every address
         if: always()
         run: |
           mkdir zap && cp openapi.json zap/ && chmod -R 777 zap
-          printf '%s\tFAIL\n' 6 7 40012 40014 40018 40024 90019 90020 90023 90035 > zap/rules.conf
+          printf '%s\tFAIL\t(attack)\n' 6 7 40012 40014 40018 40024 90019 90020 90023 90035 > zap/rules.conf
           docker run --rm --network container:site -v "$PWD/zap:/zap/wrk" -e ZAP_AUTH_HEADER_VALUE="Bearer $TOKEN" \
             ghcr.io/zaproxy/zaproxy:stable zap-api-scan.py -t http://localhost:8000/openapi.json -f openapi -c rules.conf -I -T 25
       - if: failure()

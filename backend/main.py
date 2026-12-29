@@ -48,7 +48,7 @@ import os  # noqa: E402
 import re  # noqa: E402
 import time  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
-from typing import Literal  # noqa: E402
+from typing import Annotated, Literal  # noqa: E402
 from urllib.parse import urlsplit  # noqa: E402
 
 import httpx  # noqa: E402
@@ -203,6 +203,9 @@ app.add_middleware(
 )
 
 
+ShopId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{0,64}$")]  # becomes part of the login cookie
+
+
 class LoginRequest(BaseModel):
     token: str = ""
     identifier: str = ""      # email OR username
@@ -241,7 +244,7 @@ class GoogleLoginRequest(BaseModel):
 class CustomerLoginRequest(BaseModel):
     credential: str = ""
     phone: str = ""
-    tenant_id: str = "default"
+    tenant_id: ShopId = "default"
 
 
 class PasswordCheck(BaseModel):
@@ -292,7 +295,7 @@ class PaymentCheck(BaseModel):
 class BootstrapRequest(BaseModel):
     username: str = ""
     passphrase: str
-    tenant_id: str = "default"
+    tenant_id: ShopId = "default"
 
 
 def _owner_only() -> None:

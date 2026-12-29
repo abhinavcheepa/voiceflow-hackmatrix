@@ -119,8 +119,17 @@ def test_a_whatsapp_message_is_answered_once_and_never_a_day_late(data, monkeypa
 
 
 def test_impossible_input_gets_a_plain_answer_not_a_crash(site):
-    """Both found by the attack scan (security.yml)."""
+    """All found by the attack scan (security.yml)."""
     mine = _in(_login(site))
     assert site.get(f"/api/calls?limit={10 ** 30}", headers=mine).status_code == 422
     r = site.post("/api/evals", headers=mine, json={"name": "x", "rubric": "y", "turns": "z", "agent_id": 999999})
     assert r.status_code == 409 and "FOREIGN" not in r.text
+
+
+@pytest.mark.parametrize("path", ["/api/auth/bootstrap", "/api/customer/login"])
+def test_a_shop_id_with_strange_letters_is_refused(site, monkeypatch, path):
+    """It goes into the login cookie, where a control character crashed the answer."""
+    body = {"username": "owner", "passphrase": "a-long-enough-passphrase-1", "credential": "x", "tenant_id": "\x19\u00cf.b"}
+    monkeypatch.setenv("API_TOKEN", "t" * 40)
+    r = site.post(path, headers={"Authorization": "Bearer " + "t" * 40}, json=body)
+    assert r.status_code == 422
