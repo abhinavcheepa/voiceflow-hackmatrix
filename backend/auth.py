@@ -75,6 +75,8 @@ _OPEN_PATHS = frozenset({
     "/api/auth/signup",           # Creates a new business account + its own isolated workspace
     "/api/auth/verify-otp",       # Confirms a signup email with a one-time code
     "/api/auth/resend-otp",       # Re-sends the signup email code
+    "/api/auth/forgot",           # Emails a code for a new password
+    "/api/auth/reset",            # Sets a new password with that code
     "/api/auth/logout",           # Revokes session server-side and clears session cookies
     "/api/auth/session",          # Reports session state
     "/api/auth/bootstrap",        # First-owner passphrase setup (only when unbootstrapped)

@@ -1,4 +1,4 @@
-"""Transactional email for signup OTP, via Brevo's free tier.
+"""Transactional email for one-time codes (sign-up, forgotten password), via Brevo's free tier.
 
 OTP is only enforced when BOTH BREVO_API_KEY and BREVO_SENDER_EMAIL are set, so
 until the owner configures a (free) Brevo account, signup stays open and no one
@@ -18,7 +18,7 @@ def otp_enabled() -> bool:
     return bool(os.getenv("BREVO_API_KEY", "").strip() and os.getenv("BREVO_SENDER_EMAIL", "").strip())
 
 
-def send_otp(to_email: str, code: str) -> bool:
+def send_otp(to_email: str, code: str, what: str = "verification") -> bool:
     """Send the 6-digit code. Returns True on success. Only call when otp_enabled()."""
     key = os.getenv("BREVO_API_KEY", "").strip()
     sender = os.getenv("BREVO_SENDER_EMAIL", "").strip()
@@ -33,12 +33,12 @@ def send_otp(to_email: str, code: str) -> bool:
             json={
                 "sender": {"name": sender_name, "email": sender},
                 "to": [{"email": to_email}],
-                "subject": "Your VoiceGuru verification code",
+                "subject": f"Your VoiceGuru {what} code",
                 "htmlContent": (
-                    f"<p>Your VoiceGuru verification code is <b style='font-size:20px'>{code}</b>.</p>"
+                    f"<p>Your VoiceGuru {what} code is <b style='font-size:20px'>{code}</b>.</p>"
                     "<p>It expires in 10 minutes. If you didn't request this, ignore this email.</p>"
                 ),
-                "textContent": f"Your VoiceGuru verification code is {code}. It expires in 10 minutes.",
+                "textContent": f"Your VoiceGuru {what} code is {code}. It expires in 10 minutes.",
             },
             timeout=15,
         )

@@ -47,7 +47,7 @@ import math  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
 import time  # noqa: E402
-from datetime import datetime, timezone  # noqa: E402
+from datetime import datetime, timedelta, timezone  # noqa: E402
 from typing import Annotated, Literal  # noqa: E402
 from urllib.parse import urlsplit  # noqa: E402
 
@@ -229,6 +229,15 @@ class VerifyOtpRequest(BaseModel):
 
 class ResendOtpRequest(BaseModel):
     email: str = ""
+
+
+class ForgotRequest(BaseModel):
+    identifier: str = ""      # email OR username
+
+
+class ResetRequest(ForgotRequest):
+    code: str = ""
+    password: str = ""
 
 
 class PairRequest(BaseModel):
@@ -575,6 +584,63 @@ def auth_resend_otp(payload: ResendOtpRequest, request: Request) -> dict:
         code = f"{secrets.randbelow(1000000):06d}"
         db.store_email_otp(email, auth.hash_passphrase(code), int(time.time()) + 600)
         mailer.send_otp(email, code)
+    return {"ok": True}
+
+
+RESET_CODES_PER_DAY = 5  # per account, five guesses each: too few to hit six digits by luck
+_RESET_ASKED = "Naye password ka code mangaya"
+
+
+@app.post("/api/auth/forgot")
+def auth_forgot(payload: ForgotRequest, request: Request) -> dict:
+    """Email a code for a new password. An unknown name gets the same answer."""
+    rl_key = auth.login_rate_limit_key(request, "forgot")
+    if auth.check_login_rate_limit(rl_key) is not None:
+        raise HTTPException(429, "Bahut baar code mangaya. 5 minute baad try karein.")
+    auth.record_login_failure(rl_key)  # throttle per IP
+    if not mailer.otp_enabled():
+        raise HTTPException(503, "Email par code bhejna abhi band hai. Humein message karein.")
+    user = db.get_user_by_login(payload.identifier)
+    if not user:
+        return {"ok": True}
+    tenant = str(user["tenant_id"])
+    day_ago = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    if sum(e["did"] == _RESET_ASKED and e["ts"] > day_ago for e in db.activity_log(tenant, 1000)) >= RESET_CODES_PER_DAY:
+        raise HTTPException(429, f"Is account ke liye 24 ghante mein {RESET_CODES_PER_DAY} code ja chuke hain. Kal try karein ya humein message karein.")
+    code = f"{secrets.randbelow(1000000):06d}"
+    # "reset:" keeps it apart from the sign-up code: /verify-otp logs in at once, without the two-step code.
+    db.store_email_otp("reset:" + user["email"], auth.hash_passphrase(code), int(time.time()) + 600)
+    if not mailer.send_otp(user["email"], code, "password reset"):
+        raise HTTPException(502, "Code nahi ja paya. Thodi der baad dobara koshish karein.")
+    db.record_usage_event(tenant, "account", _RESET_ASKED, 0, _device(request))
+    return {"ok": True}
+
+
+@app.post("/api/auth/reset")
+def auth_reset(payload: ResetRequest, request: Request) -> dict:
+    """Set a new password with the emailed code and log out every device. The normal login comes after it."""
+    rl_key = auth.login_rate_limit_key(request, "reset")
+    if auth.check_login_rate_limit(rl_key) is not None:
+        raise HTTPException(429, "Bahut baar galat koshish. 5 minute baad try karein.")
+    user = db.get_user_by_login(payload.identifier)
+    new = payload.password.strip()
+    if problem := auth.password_problem(new, *((user["username"], user["email"].split("@")[0]) if user else ())):
+        raise HTTPException(400, detail={"field": "password", "message": problem})
+    key = "reset:" + user["email"] if user else ""
+    rec = db.get_email_otp(key)
+    # Each guess is counted before it is checked, so many sent at once get no extra tries.
+    if not (rec and rec["expires_at"] >= time.time() and db.bump_email_otp_attempt(key) <= 5
+            and auth.verify_passphrase(payload.code.strip(), rec["code_hash"])):
+        auth.record_login_failure(rl_key)
+        raise HTTPException(400, detail={"field": "code", "message": "Code galat ya purana hai. Email dekhein ya naya code mangayein."})
+    db.delete_email_otp(key)
+    tenant = str(user["tenant_id"])
+    db.set_password(tenant, auth.hash_passphrase(new))
+    db.mark_user_verified_by_email(user["email"])  # the code came from that mailbox
+    db.record_usage_event(tenant, "account", "Email ke code se naya password banaya", 0, _device(request))
+    _log_out(tenant, request)
+    for tries in ("users", "reset"):  # the wrong passwords typed before this must not block the login now
+        auth.clear_login_failures(auth.login_rate_limit_key(request, tries))
     return {"ok": True}
 
 

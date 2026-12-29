@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 import auth
 import db
+import mailer
 import main
 
 
@@ -238,3 +239,51 @@ def test_explicit_env_development_allows_open_mode(tmp_path, monkeypatch):
     r = TestClient(main.app).get("/api/calls")
     assert r.status_code == 200
 
+
+
+@pytest.fixture
+def forgetful(hardened_client, monkeypatch):
+    """A shop that forgot its password, and the mails sent to it."""
+    sent = []
+    monkeypatch.setattr(mailer, "otp_enabled", lambda: True)
+    monkeypatch.setattr(mailer, "send_otp", lambda to, code, what="": sent.append((to, code)) or True)
+    db.create_user("dukaan@example.com", "mithai", auth.hash_passphrase("purana-password-1"), "t_forgot", verified=1)
+    return hardened_client, sent
+
+
+def _reset(c, code, password="naya-password-22", who="mithai"):
+    auth.reset_login_rate_limits()
+    return c.post("/api/auth/reset", json={"identifier": who, "code": code, "password": password})
+
+
+def test_a_forgotten_password_is_replaced_with_the_emailed_code(forgetful):
+    c, sent = forgetful
+    thief, _, _ = auth.issue_session("t_forgot")
+    assert c.post("/api/auth/forgot", json={"identifier": "Mithai"}).json() == {"ok": True}
+    (to, code), = sent
+    assert to == "dukaan@example.com"
+
+    assert _reset(c, "abcdef").json()["detail"]["field"] == "code"
+    assert _reset(c, code, "short").json()["detail"]["field"] == "password"
+    assert c.post("/api/auth/verify-otp", json={"email": to, "code": code}).status_code == 400  # not a way round two-step login
+    assert _reset(c, code).status_code == 200
+    assert _reset(c, code, "teesra-password-3").status_code == 400  # one code, one use
+
+    assert auth.verify_session_token(thief) is None
+    login = lambda p: c.post("/api/auth/login", json={"identifier": "mithai", "password": p}).status_code
+    assert (login("purana-password-1"), login("naya-password-22")) == (401, 200)
+
+
+def test_a_reset_code_cannot_be_guessed_or_asked_for_endlessly(forgetful):
+    c, sent = forgetful
+    ask = lambda who="mithai": (auth.reset_login_rate_limits(), c.post("/api/auth/forgot", json={"identifier": who}))[1]
+    assert ask("koi-nahi@example.com").json() == {"ok": True} and not sent
+    ask()
+    for _ in range(5):
+        assert _reset(c, "abcdef").status_code == 400
+    assert _reset(c, sent[-1][1]).status_code == 400  # five wrong guesses use the code up
+    assert [ask().status_code for _ in range(5)] == [200] * 4 + [429]
+    assert len(sent) == main.RESET_CODES_PER_DAY
+
+    db.store_email_otp("reset:dukaan@example.com", auth.hash_passphrase("123456"), int(time.time()) - 1)
+    assert _reset(c, "123456").status_code == 400  # too old

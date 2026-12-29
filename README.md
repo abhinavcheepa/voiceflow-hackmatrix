@@ -103,7 +103,7 @@ The shop, the names and the numbers in these pictures are made up.
 - **Real phone calls.** A shop keeps its old number, forwards it, and the agent answers the phone.
 - **Your own voice.** The shop owner can clone their own voice in Voice Studio.
 - **Credits and UPI payment.** 200 free credits every month. More can be bought by scanning a UPI QR code.
-- **Own account for every shop.** Sign up with an email code. Two-step login, list of logged-in devices, and a history of what was done.
+- **Own account for every shop.** Sign up with an email code. Forgotten password by email, two-step login, list of logged-in devices, and a history of what was done.
 - **Every shop has its own separate database.**
 - **New website** with features, how it works and pricing pages, on its own domain [voiceguruai.in](https://voiceguruai.in).
 - **Works as a mobile app**, with screens made for the phone.
@@ -156,7 +156,7 @@ The shop, the names and the numbers in these pictures are made up.
 
 | Feature | What it does | Status |
 | :--- | :--- | :---: |
-| Sign-up and login | Email code, password, two-step login, list of devices | ✅ |
+| Sign-up and login | Email code, password, forgotten password by email, two-step login, list of devices | ✅ |
 | Credits | 200 free every month. A call uses 5 credits a minute, a WhatsApp reply uses 1 | ✅ |
 | Payment by UPI QR | Scan, pay, enter the UTR number. We check it and add the credits | ✅ |
 | Razorpay | Card, UPI and net banking, fully automatic | 🔒 |
