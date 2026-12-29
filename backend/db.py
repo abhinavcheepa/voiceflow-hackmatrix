@@ -153,7 +153,7 @@ def backup_all(keep: int = 7) -> str:
     partial = os.path.join(root, "partial")  # renamed only when complete
     shutil.rmtree(partial, ignore_errors=True)
     os.makedirs(partial)
-    for path in [DB_PATH, PLATFORM_DB_PATH, *(tenant_db_path(t) for t in tenant_ids())]:
+    for path in [DB_PATH, PLATFORM_DB_PATH, _archive_path(), *(tenant_db_path(t) for t in tenant_ids())]:
         if not os.path.exists(path):
             continue
         copy = os.path.join(partial, os.path.basename(path))
@@ -194,6 +194,13 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     role       TEXT NOT NULL DEFAULT 'owner',
     phone      TEXT
 );
+CREATE TABLE IF NOT EXISTS two_step (
+    tenant_id TEXT PRIMARY KEY,
+    secret    TEXT NOT NULL,
+    is_on     INTEGER NOT NULL DEFAULT 0,
+    last_step INTEGER NOT NULL DEFAULT 0,
+    recovery  TEXT NOT NULL DEFAULT '[]'
+);
 CREATE TABLE IF NOT EXISTS accounts (
     tenant_id     TEXT PRIMARY KEY,
     monthly_limit INTEGER,
@@ -233,7 +240,34 @@ CREATE TABLE IF NOT EXISTS usage_events (
     ts        TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_usage_events_tenant_ts ON usage_events(tenant_id, ts);
+-- The totals of usage_events per day in India, kept up to date by the two triggers, so credits and the
+-- admin report never add up every event again. They stay when old events move to the archive.
+CREATE TABLE IF NOT EXISTS usage_by_day (
+    tenant_id TEXT NOT NULL,
+    day       TEXT NOT NULL,
+    kind      TEXT NOT NULL,
+    n         INTEGER NOT NULL,
+    credits   INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, day, kind)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_usage_by_day_day ON usage_by_day(day, kind);
+CREATE TRIGGER IF NOT EXISTS usage_by_day_new AFTER INSERT ON usage_events BEGIN
+    INSERT INTO usage_by_day VALUES (NEW.tenant_id, date(NEW.ts, '+330 minutes'), NEW.kind, 1, NEW.credits)
+    ON CONFLICT (tenant_id, day, kind) DO UPDATE SET n = n + 1, credits = credits + excluded.credits;
+END;
+CREATE TRIGGER IF NOT EXISTS usage_by_day_moved AFTER UPDATE OF ts ON usage_events
+WHEN date(OLD.ts, '+330 minutes') != date(NEW.ts, '+330 minutes') BEGIN
+    UPDATE usage_by_day SET n = n - 1, credits = credits - OLD.credits
+        WHERE tenant_id = OLD.tenant_id AND day = date(OLD.ts, '+330 minutes') AND kind = OLD.kind;
+    INSERT INTO usage_by_day VALUES (NEW.tenant_id, date(NEW.ts, '+330 minutes'), NEW.kind, 1, NEW.credits)
+    ON CONFLICT (tenant_id, day, kind) DO UPDATE SET n = n + 1, credits = credits + excluded.credits;
+END;
 """
+# Added after the first version of the table.
+_PLATFORM_COLUMNS = {
+    "auth_sessions": {"created_at": "INTEGER", "seen_at": "INTEGER", "device": "TEXT", "place": "TEXT"},
+    "usage_events": {"device": "TEXT"},
+}
 
 
 @contextmanager
@@ -252,8 +286,19 @@ def init_platform() -> None:
     """Create the central users + sessions tables (idempotent)."""
     conn = _open(PLATFORM_DB_PATH, timeout=10, isolation_level=None)
     try:
+        conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(_PLATFORM_SCHEMA)
+        conn.execute("BEGIN IMMEDIATE")
+        for table, columns in _PLATFORM_COLUMNS.items():
+            have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+            for name in columns.keys() - have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {columns[name]}")
+        if conn.execute("INSERT OR IGNORE INTO platform_settings VALUES ('usage_by_day', 'counted')").rowcount:
+            conn.execute("DELETE FROM usage_by_day")  # what the triggers saw is counted again here
+            conn.execute(f"INSERT INTO usage_by_day SELECT tenant_id, {_IST_DAY}, kind, COUNT(*), SUM(credits) "
+                         "FROM usage_events GROUP BY 1, 2, 3")
+        conn.execute("COMMIT")
     finally:
         conn.close()
 
@@ -284,6 +329,61 @@ def get_user_by_login(identifier: str) -> dict | None:
             (ident.lower(), ident, ident),
         ).fetchone()
         return dict(row) if row else None
+
+
+def get_user(tenant_id: str) -> dict | None:
+    with _platform_connect() as conn:
+        row = conn.execute("SELECT * FROM users WHERE tenant_id = ?", (tenant_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def set_password(tenant_id: str, password_hash: str) -> None:
+    with _platform_connect() as conn:
+        conn.execute("UPDATE users SET password_hash = ? WHERE tenant_id = ?", (password_hash, tenant_id))
+
+
+# --- Two-step login: a code from an app on the phone, after the password ---
+
+def two_step(tenant_id: str) -> dict | None:
+    with _platform_connect() as conn:
+        row = conn.execute("SELECT * FROM two_step WHERE tenant_id = ?", (tenant_id,)).fetchone()
+    return {**dict(row), "recovery": json.loads(row["recovery"])} if row else None
+
+
+def two_step_begin(tenant_id: str, secret: str) -> None:
+    """A new secret, not asked for at login until two_step_on. One already on is never replaced."""
+    with _platform_connect() as conn:
+        conn.execute("INSERT INTO two_step (tenant_id, secret) VALUES (?, ?) ON CONFLICT(tenant_id) "
+                     "DO UPDATE SET secret = excluded.secret, last_step = 0 WHERE is_on = 0", (tenant_id, secret))
+
+
+def two_step_on(tenant_id: str, recovery_hashes: list[str]) -> None:
+    with _platform_connect() as conn:
+        conn.execute("UPDATE two_step SET is_on = 1, recovery = ? WHERE tenant_id = ?", (json.dumps(recovery_hashes), tenant_id))
+
+
+def two_step_off(tenant_id: str) -> bool:
+    with _platform_connect() as conn:
+        return bool(conn.execute("DELETE FROM two_step WHERE tenant_id = ?", (tenant_id,)).rowcount)
+
+
+def two_step_use(tenant_id: str, step: int) -> bool:
+    """Mark a code as used. False if it, or a newer one, was used before: a code works once."""
+    with _platform_connect() as conn:
+        return bool(conn.execute("UPDATE two_step SET last_step = ? WHERE tenant_id = ? AND last_step < ?",
+                                 (step, tenant_id, step)).rowcount)
+
+
+def two_step_use_recovery(tenant_id: str, code_hash: str) -> bool:
+    with _platform_connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")  # two logins at once must not both use it
+        row = conn.execute("SELECT recovery FROM two_step WHERE tenant_id = ?", (tenant_id,)).fetchone()
+        left = json.loads(row["recovery"]) if row else []
+        if code_hash not in left:
+            return False
+        left.remove(code_hash)
+        conn.execute("UPDATE two_step SET recovery = ? WHERE tenant_id = ?", (json.dumps(left), tenant_id))
+        return True
 
 
 def email_exists(email: str) -> bool:
@@ -447,8 +547,8 @@ def _account(tenant_id: str, row, used: int, free: int) -> dict:
 
 def _credits(conn, tenant_id: str) -> dict:
     row = conn.execute("SELECT * FROM accounts WHERE tenant_id = ?", (tenant_id,)).fetchone()
-    used = conn.execute(f"SELECT COALESCE(SUM(credits), 0) FROM usage_events WHERE tenant_id = ? AND ts >= ? AND {_CHARGED}",
-                        (tenant_id, _ist_midnight(_usage_day()[:8] + "01"))).fetchone()[0]
+    used = conn.execute(f"SELECT COALESCE(SUM(credits), 0) FROM usage_by_day WHERE tenant_id = ? AND day >= ? AND {_CHARGED}",
+                        (tenant_id, _usage_day()[:8] + "01")).fetchone()[0]
     return _account(tenant_id, row, used, _plans(conn)["freeCredits"])
 
 
@@ -536,15 +636,15 @@ def order_paid(order_id: str, payment_id: str) -> bool:
 
 # --- Usage tracking + admin rollup (central DB, cross-tenant) ------------
 
-def record_usage_event(tenant_id: str, kind: str, feature: str, credits: int = 0) -> None:
+def record_usage_event(tenant_id: str, kind: str, feature: str, credits: int = 0, device: str = "") -> None:
     """Log one usage event for a business (keyed by its real tenant_id). Never raises: the user's work comes first."""
     tenant_id = (tenant_id or "default").strip() or "default"
     feature = ((feature or kind).strip()[:60]) or kind
     try:
         with _platform_connect() as conn:
             conn.execute(
-                "INSERT INTO usage_events (tenant_id, kind, feature, credits, ts) VALUES (?,?,?,?,?)",
-                (tenant_id, kind, feature, credits, datetime.now(timezone.utc).isoformat()),
+                "INSERT INTO usage_events (tenant_id, kind, feature, credits, ts, device) VALUES (?,?,?,?,?,?)",
+                (tenant_id, kind, feature, credits, datetime.now(timezone.utc).isoformat(), device),
             )
             if credits and kind in CHARGED_KINDS and tenant_id != "default":
                 now = _credits(conn, tenant_id)  # this event is already in it
@@ -553,6 +653,48 @@ def record_usage_event(tenant_id: str, kind: str, feature: str, credits: int = 0
                                  (min(over, credits), tenant_id))
     except _dbdriver.Error as e:
         log.warning("usage event not saved: %s", e)
+
+
+def activity_log(tenant_id: str, rows: int = 100) -> list[dict]:
+    """Who did what in one business, newest first: logins, changes, and what the owner of the site changed."""
+    with _platform_connect() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT id, kind, feature AS did, COALESCE(device, '') AS device, ts FROM usage_events "
+            "WHERE tenant_id = ? AND kind IN ('action', 'account', 'admin') ORDER BY ts DESC LIMIT ?", (tenant_id, rows))]
+
+
+ARCHIVE_AFTER_DAYS = 100  # the admin report looks back 90
+
+
+def _archive_path() -> str:
+    return os.path.join(os.path.dirname(PLATFORM_DB_PATH) or ".", "archive.db")
+
+
+def archive_old() -> int:
+    """Move old website visits into archive.db and forget logins and codes that ended long ago. Returns the visits moved.
+
+    Calls, chats, bills and contacts belong to the shops and are never touched here.
+    """
+    now = datetime.now(timezone.utc)
+    old = "FROM main.usage_events WHERE kind IN ('visit', 'source') AND ts < ?"
+    columns = "id, tenant_id, kind, feature, credits, ts, device"
+    conn = _open(PLATFORM_DB_PATH, timeout=10, isolation_level=None)
+    try:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("ATTACH DATABASE ? AS archive", (_archive_path(),))  # opens with the same key
+        conn.execute("CREATE TABLE IF NOT EXISTS archive.usage_events (id INTEGER PRIMARY KEY, tenant_id TEXT, kind TEXT, "
+                     "feature TEXT, credits INTEGER, ts TEXT, device TEXT)")
+        before = (now - timedelta(days=ARCHIVE_AFTER_DAYS)).isoformat()
+        # Copied and saved first, removed after: a power cut in between loses nothing.
+        conn.execute(f"INSERT OR IGNORE INTO archive.usage_events ({columns}) SELECT {columns} {old}", (before,))
+        moved = conn.execute(f"DELETE {old} AND id IN (SELECT id FROM archive.usage_events)", (before,)).rowcount
+        conn.execute("DELETE FROM main.usage_by_day WHERE kind IN ('visit', 'source') AND day < date(?, '+330 minutes')", (before,))
+        month_ago = int(now.timestamp()) - 30 * 86400
+        conn.execute("DELETE FROM main.auth_sessions WHERE MIN(expires_at, COALESCE(revoked_at, expires_at)) < ?", (month_ago,))
+        conn.execute("DELETE FROM main.email_otps WHERE expires_at < ?", (month_ago,))
+        return moved
+    finally:
+        conn.close()
 
 
 # shortcut: stops counting new visitors at this many a day, so a flood cannot fill the disk; raise it with real traffic
@@ -597,7 +739,8 @@ def _daily(conn, days: int, tenant_id: str = "") -> list[dict]:
     keys = ("visitors", "signups", "active", "calls", "replies", "credits", "paidInr")
     rows = {day: {"day": day, **dict.fromkeys(keys, 0)}
             for day in ((today - timedelta(days=i)).date().isoformat() for i in range(days - 1, -1, -1))}
-    since = _ist_midnight(next(iter(rows)))
+    first = next(iter(rows))
+    since = _ist_midnight(first)
     mine, who = (" AND tenant_id = ?", (tenant_id,)) if tenant_id else ("", ())
 
     def fill(sql: str, *args) -> None:
@@ -605,14 +748,14 @@ def _daily(conn, days: int, tenant_id: str = "") -> list[dict]:
             if r["day"] in rows:
                 rows[r["day"]].update({k: r[k] or 0 for k in r.keys() if k != "day"})
 
-    fill(f"SELECT {_IST_DAY} AS day, COUNT(DISTINCT NULLIF(tenant_id, 'default')) AS active, SUM(kind = 'call') AS calls, "
-         f"SUM(kind = 'reply') AS replies, SUM(CASE WHEN {_CHARGED} THEN credits ELSE 0 END) AS credits "
-         f"FROM usage_events WHERE kind NOT IN ('visit', 'source', 'admin') AND ts >= ?{mine} GROUP BY day", since, *who)
+    fill("SELECT day, COUNT(DISTINCT NULLIF(tenant_id, 'default')) AS active, SUM(n * (kind = 'call')) AS calls, "
+         f"SUM(n * (kind = 'reply')) AS replies, SUM(CASE WHEN {_CHARGED} THEN credits ELSE 0 END) AS credits "
+         f"FROM usage_by_day WHERE kind NOT IN ('visit', 'source', 'admin') AND n > 0 AND day >= ?{mine} GROUP BY day", first, *who)
     fill(f"SELECT {_IST_DAY.replace('ts', 'paid_at')} AS day, SUM(inr) AS paidInr FROM payments "
          f"WHERE paid_at >= ?{mine} GROUP BY day", since, *who)
     if not tenant_id:
-        fill("SELECT substr(tenant_id, 9, 10) AS day, COUNT(DISTINCT tenant_id) AS visitors FROM usage_events "
-             "WHERE kind = 'visit' AND ts >= ? GROUP BY day", since)
+        fill("SELECT substr(tenant_id, 9, 10) AS day, COUNT(DISTINCT tenant_id) AS visitors FROM usage_by_day "
+             "WHERE kind = 'visit' AND n > 0 AND day >= ? GROUP BY 1", first)
         fill(f"SELECT {_IST_DAY.replace('ts', 'created_at')} AS day, COUNT(*) AS signups FROM users "
              "WHERE created_at >= ? AND tenant_id != 'default' GROUP BY day", since)
     return list(rows.values())
@@ -624,7 +767,7 @@ def admin_overview(days: int = 30, recent_rows: int = 40) -> dict:
     with _platform_connect() as conn:
         names, plan = _tenant_names(conn), _plans(conn)
         daily = _daily(conn, days)
-        since, month = _ist_midnight(daily[0]["day"]), _ist_midnight(_usage_day()[:8] + "01")
+        since, month = _ist_midnight(daily[0]["day"]), _usage_day()[:8] + "01"
 
         def rows(sql: str, *args) -> dict:
             return {r["tenant_id"]: r for r in conn.execute(sql, args)}
@@ -635,12 +778,13 @@ def admin_overview(days: int = 30, recent_rows: int = 40) -> dict:
         people = rows("SELECT tenant_id, verified, created_at FROM users")
         seen = rows("SELECT tenant_id, MAX(ts) AS ts FROM usage_events WHERE kind NOT IN ('visit', 'source', 'admin') GROUP BY tenant_id")
         page = rows("SELECT tenant_id, feature, MAX(ts) FROM usage_events WHERE kind = 'feature' GROUP BY tenant_id")
-        did = rows("SELECT tenant_id, SUM(kind = 'call') AS calls, SUM(kind = 'reply') AS replies FROM usage_events "
-                   "WHERE kind IN ('call', 'reply') AND ts >= ? GROUP BY tenant_id", since)
-        used = rows(f"SELECT tenant_id, SUM(credits) AS n FROM usage_events WHERE {_CHARGED} AND ts >= ? GROUP BY tenant_id", month)
+        did = rows("SELECT tenant_id, SUM(n * (kind = 'call')) AS calls, SUM(n * (kind = 'reply')) AS replies FROM usage_by_day "
+                   "WHERE kind IN ('call', 'reply') AND n > 0 AND day >= ? GROUP BY tenant_id", daily[0]["day"])
+        used = rows(f"SELECT tenant_id, SUM(credits) AS n FROM usage_by_day WHERE {_CHARGED} AND day >= ? GROUP BY tenant_id", month)
         paid = rows("SELECT tenant_id, SUM(inr) AS inr FROM payments WHERE paid_at >= ? GROUP BY tenant_id", since)
         account = rows("SELECT * FROM accounts")
         numbers = rows("SELECT tenant_id, number FROM phone_lines WHERE number IS NOT NULL")
+        locked = rows("SELECT tenant_id FROM two_step WHERE is_on = 1")
         opened = conn.execute("SELECT COUNT(DISTINCT tenant_id) FROM usage_events WHERE kind = 'visit' AND ts >= ? "
                               "AND feature IN ('Login page', 'App khola', ?)", (since, INSIDE)).fetchone()[0]
         exits = [dict(r) for r in conn.execute(
@@ -663,6 +807,7 @@ def admin_overview(days: int = 30, recent_rows: int = 40) -> dict:
             "lastSeen": seen[t]["ts"] if t in seen else None, "lastPage": page[t]["feature"] if t in page else "",
             "calls": did[t]["calls"] if t in did else 0, "replies": did[t]["replies"] if t in did else 0,
             "paidInr": paid[t]["inr"] if t in paid else 0, "number": numbers[t]["number"] if t in numbers else "",
+            "twoStep": t in locked,
             "engine": {**dict.fromkeys(ENGINE_PARTS, ""), **json.loads(own["engine"] if own else "{}")},
             **_account(t, own, used[t]["n"] if t in used else 0, plan["freeCredits"]),
         })
@@ -1464,6 +1609,17 @@ def set_setting(key: str, value: str) -> None:
         )
     if seen := settings_read.get():
         seen.clear()
+
+
+# Money signs for the countries the shop can choose (webapp src/locale.js has the same list).
+CURRENCY = {"IN": "₹", "NP": "NPR ", "BD": "৳", "LK": "LKR ", "PK": "PKR ", "AE": "AED ", "SA": "SAR ", "QA": "QAR ", "KW": "KWD ",
+            "OM": "OMR ", "BH": "BHD ", "SG": "S$", "MY": "RM ", "GB": "£", "US": "$", "CA": "CA$", "AU": "A$"}
+
+
+def money(amount: float) -> str:
+    """An amount as the active shop's country writes it. Whole rupees at home, two decimals elsewhere."""
+    country = get_setting("country") or "IN"
+    return f"{CURRENCY.get(country, '₹')}{amount:{'.0f' if country == 'IN' else ',.2f'}}"
 
 
 def business_identity() -> tuple[str, str, str]:
@@ -2605,7 +2761,7 @@ def find_candidate_contacts(tokens: list[str]) -> list[dict]:
         return [dict(r) for r in rows]
 
 
-def get_contacts(limit: int = 200, q: str = "") -> list[dict]:
+def get_contacts(limit: int = 200, q: str = "", status: str = "") -> list[dict]:
     with connect() as conn:
         rows = conn.execute(
             """SELECT c.*,
@@ -2615,8 +2771,9 @@ def get_contacts(limit: int = 200, q: str = "") -> list[dict]:
                         WHERE v.phone = c.phone)                                    AS messages
                FROM contacts c
                WHERE instr(lower(COALESCE(c.name, 'Unknown') || ' ' || c.phone || ' ' || c.status), ?) > 0
+                 AND ? IN ('', c.status)
                ORDER BY c.last_seen_at DESC LIMIT ?""",
-            (q.strip().lower(), limit),
+            (q.strip().lower(), status, limit),
         ).fetchall()
     return [
         {
@@ -3797,6 +3954,7 @@ def add_job(job_type: str, payload: dict, run_at: str) -> int:
 def claim_next_job() -> dict | None:
     """Atomically claim one pending job whose run_at has passed.
 
+    A customer still waiting for an answer goes first, then reminders, then the rest.
     Uses UPDATE ... WHERE status='pending' and verifies rowcount == 1 — only one
     caller gets the row even if multiple processes/workers race on the same table.
     """
@@ -3806,7 +3964,7 @@ def claim_next_job() -> dict | None:
         row = conn.execute(
             """SELECT id FROM scheduled_jobs
                WHERE status = 'pending' AND run_at <= ?
-               ORDER BY run_at LIMIT 1""",
+               ORDER BY CASE job_type WHEN 'retry_reply' THEN 0 WHEN 'reminder' THEN 1 ELSE 2 END, run_at LIMIT 1""",
             (now,),
         ).fetchone()
         if not row:
@@ -4049,13 +4207,15 @@ def create_owner_credential(tenant_id: str, password_hash: str) -> bool:
         return cur.rowcount == 1
 
 
-def store_auth_session(jti: str, tenant_id: str, csrf_token: str, expires_at: int, role: str = "owner", phone: str | None = None) -> None:
+def store_auth_session(jti: str, tenant_id: str, csrf_token: str, expires_at: int, role: str = "owner", phone: str | None = None,
+                       device: str = "", place: str = "") -> None:
     """Persist a server-side session record for expiry and revocation checks."""
     clean_tenant = (tenant_id or "default").strip() or "default"
     with _platform_connect() as conn:
         conn.execute(
-            "INSERT INTO auth_sessions (jti, tenant_id, csrf_token, expires_at, revoked_at, role, phone) VALUES (?, ?, ?, ?, NULL, ?, ?)",
-            (jti, clean_tenant, csrf_token, int(expires_at), (role or "owner"), phone),
+            "INSERT INTO auth_sessions (jti, tenant_id, csrf_token, expires_at, revoked_at, role, phone, created_at, seen_at, device, place) "
+            "VALUES (?, ?, ?, ?, NULL, ?, ?, unixepoch(), unixepoch(), ?, ?)",
+            (jti, clean_tenant, csrf_token, int(expires_at), (role or "owner"), phone, device, place),
         )
 
 
@@ -4063,10 +4223,33 @@ def get_auth_session(jti: str) -> dict | None:
     """Fetch a server-side session record by jti."""
     with _platform_connect() as conn:
         row = conn.execute(
-            "SELECT jti, tenant_id, csrf_token, expires_at, revoked_at, role, phone FROM auth_sessions WHERE jti = ?",
+            "SELECT jti, tenant_id, csrf_token, expires_at, revoked_at, role, phone, seen_at, device FROM auth_sessions WHERE jti = ?",
             (jti,),
         ).fetchone()
         return dict(row) if row else None
+
+
+def touch_auth_session(jti: str) -> None:
+    with _platform_connect() as conn:
+        conn.execute("UPDATE auth_sessions SET seen_at = unixepoch() WHERE jti = ?", (jti,))
+
+
+def logins(tenant_id: str, here: str) -> list[dict]:
+    """The devices logged in to one business now, last used first. `here` is the session that asks."""
+    with _platform_connect() as conn:
+        rows = conn.execute(
+            "SELECT rowid AS id, jti, device, place, created_at, seen_at FROM auth_sessions WHERE tenant_id = ? AND role = 'owner' "
+            "AND revoked_at IS NULL AND expires_at > unixepoch() ORDER BY seen_at DESC, rowid DESC LIMIT 50", (tenant_id,)).fetchall()
+    return [{"id": r["id"], "device": r["device"] or "", "place": r["place"] or "", "since": r["created_at"],
+             "seen": r["seen_at"], "here": r["jti"] == here} for r in rows]
+
+
+def revoke_logins(tenant_id: str, keep: str, only: int | None = None) -> int:
+    """Log out one device of this business, or without `only` every one but `keep`. Returns how many."""
+    with _platform_connect() as conn:
+        return conn.execute(
+            "UPDATE auth_sessions SET revoked_at = unixepoch() WHERE tenant_id = ? AND role = 'owner' AND revoked_at IS NULL "
+            "AND expires_at > unixepoch() AND (rowid = ? OR (? IS NULL AND jti != ?))", (tenant_id, only, only, keep)).rowcount
 
 
 def revoke_auth_session(jti: str) -> None:

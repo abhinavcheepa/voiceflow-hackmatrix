@@ -98,6 +98,8 @@ async def _event_generator(request: Request, queue: asyncio.Queue):
                 break
             try:
                 msg = await asyncio.wait_for(queue.get(), timeout=HEARTBEAT_INTERVAL)
+                if msg is None:
+                    break
                 yield msg
             except asyncio.TimeoutError:
                 # Heartbeat — SSE comment line keeps proxies and browsers alive.
@@ -135,6 +137,16 @@ async def sse_endpoint(request: Request) -> StreamingResponse:
             "X-Accel-Buffering": "no",  # disable Nginx/reverse proxy buffering
         },
     )
+
+
+def hang_up(tenant: str) -> None:
+    """End the open streams of one business. Its pages connect again, which needs a login that still works."""
+    for queue, owner in list(_clients.items()):
+        if owner == tenant:
+            _clients.pop(queue, None)
+            while not queue.empty():
+                queue.get_nowait()
+            queue.put_nowait(None)
 
 
 def client_count() -> int:

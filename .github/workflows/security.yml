@@ -1,0 +1,45 @@
+name: Security scan
+
+# On every change, and every Monday: new holes in old libraries turn up without any change of ours.
+on:
+  push:
+  schedule:
+    - cron: "30 3 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  # SAST: reads our own code.
+  code:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pipx run bandit -q -r backend -x "backend/webui,*/test_*.py" -lll
+
+  # Known holes in the libraries of the server and the WhatsApp bridge, then
+  # DAST: ZAP looks at the running site from outside.
+  libraries-and-site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: docker build -t app ./backend
+      - name: Server libraries
+        # GHSA-rr9w-vmjp-9cg9 has no fix yet; it is in Pillow's ImageMath, which we never call.
+        run: |
+          docker run --rm app pip freeze > installed.txt
+          pipx run pip-audit -r installed.txt --no-deps --disable-pip --ignore-vuln GHSA-rr9w-vmjp-9cg9
+      - name: WhatsApp bridge libraries
+        if: always()
+        # shortcut: only critical ones fail the run, the rest wait for a newer whatsapp-web.js than our patched 1.34.7.
+        working-directory: wa-bridge
+        run: npm audit --omit=dev --audit-level=critical
+      - name: The running site
+        if: always()
+        run: |
+          docker run -d --name site -p 8000:8000 -e ENV=development -e DB_PATH=/tmp/voiceflow.db app
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://localhost:8000/health/ready
+          docker run --rm --network host ghcr.io/zaproxy/zaproxy:stable zap-baseline.py -t http://localhost:8000/ -I

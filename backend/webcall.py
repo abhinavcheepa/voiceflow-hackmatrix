@@ -26,6 +26,7 @@ from typing import Any
 import brain
 import db
 import kb
+import load
 import recording
 import tools
 import voice
@@ -511,7 +512,7 @@ async def finalize(session: "Session") -> None:
         fields["success"] = int(analysis["success"])
 
     # ffmpeg is blocking; keep it off the event loop so other calls carry on.
-    if await asyncio.to_thread(session.recorder.finish):
+    if await load.slow(session.recorder.finish):
         fields["recording_url"] = f"/api/calls/{session.id}/recording"
     text = recording.render_text(
         {"id": session.id, "agent": " → ".join(session.agents_seen), "started": session.started,

@@ -22,7 +22,7 @@ BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000")
 
 
 def print_banner():
-    os.system("cls" if os.name == "nt" else "clear")
+    os.system("cls" if os.name == "nt" else "clear")  # nosec B605: fixed text
     print("=" * 85)
     print("  VOICEGURU AI — VOICE, TTS & BRAIN ENGINE TELEMETRY [TERMINAL 4/4]")
     print("=" * 85)

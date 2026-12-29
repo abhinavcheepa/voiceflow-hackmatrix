@@ -44,6 +44,7 @@ import os  # noqa: E402
 import re  # noqa: E402
 import time  # noqa: E402
 from datetime import datetime  # noqa: E402
+from typing import Literal  # noqa: E402
 from urllib.parse import urlsplit  # noqa: E402
 
 import httpx  # noqa: E402
@@ -94,6 +95,8 @@ import whatsapp_web  # noqa: E402
 import adaptive  # noqa: E402
 import admin_link  # noqa: E402
 import billing  # noqa: E402
+import egress  # noqa: E402
+import load  # noqa: E402
 import assistant_auth  # noqa: E402
 import auth
 from auth import TokenAuthMiddleware  # noqa: E402
@@ -183,6 +186,7 @@ class LoginRequest(BaseModel):
     password: str = ""
     passphrase: str = ""      # legacy
     tenant_id: str = "default"
+    code: str = ""            # two-step login
 
 
 class SignupRequest(BaseModel):
@@ -207,12 +211,30 @@ class PairRequest(BaseModel):
 class GoogleLoginRequest(BaseModel):
     credential: str = ""
     tenant_id: str = "default"
+    code: str = ""
 
 
 class CustomerLoginRequest(BaseModel):
     credential: str = ""
     phone: str = ""
     tenant_id: str = "default"
+
+
+class PasswordCheck(BaseModel):
+    password: str = ""
+    code: str = ""
+
+
+class PasswordChange(BaseModel):
+    current: str = ""
+    new: str = ""
+
+
+class BulkAction(BaseModel):
+    what: Literal["contacts", "bookings", "bills", "stock"]
+    action: Literal["delete", "status"]
+    ids: list[int] = Field(min_length=1, max_length=500)
+    status: str = Field("", max_length=40)
 
 
 class CreditChange(BaseModel):
@@ -303,15 +325,15 @@ def auth_bootstrap(payload: BootstrapRequest, request: Request, response: Respon
     passphrase = (payload.passphrase or "").strip()
     if len(username) < 3:
         raise HTTPException(400, "ID must be at least 3 characters")
-    if len(passphrase) < 8:
-        raise HTTPException(400, "Password must be at least 8 characters")
+    if problem := auth.password_problem(passphrase, username):
+        raise HTTPException(400, problem)
     if db.has_owner_credential(payload.tenant_id):
         raise HTTPException(409, "Owner credential is already bootstrapped")
     # shortcut: ID + password hashed together, no separate username column; add a username column if you ever need to show or change the ID on its own.
     pw_hash = auth.hash_passphrase(f"{username}\x00{passphrase}")
     if not db.create_owner_credential(payload.tenant_id, pw_hash):
         raise HTTPException(409, "Owner credential is already bootstrapped")
-    tok, csrf_tok, ttl = auth.issue_session(payload.tenant_id)
+    tok, csrf_tok, ttl = auth.issue_session(payload.tenant_id, request=request)
     _set_session_cookies(response, request, tok, csrf_tok, ttl)
     return {
         "bootstrapped": True,
@@ -321,6 +343,29 @@ def auth_bootstrap(payload: BootstrapRequest, request: Request, response: Respon
         "expiresIn": ttl,
         "tenantId": payload.tenant_id,
     }
+
+
+def _device(request: Request) -> str:
+    return auth.device_name(request.headers.get("user-agent", ""))
+
+
+def _second_step(tenant: str, code: str, request: Request) -> None:
+    """After the password: the code from the phone, for a business that switched two-step login on."""
+    if not auth.two_step_on(tenant):
+        return
+    asking = {"field": "code", "needsCode": True, "message": "Phone ki authenticator app mein dikh raha 6 ank ka code daalein."}
+    if not code.strip():
+        raise HTTPException(403, detail=asking)
+    key = f"code:{tenant}"  # per account: many addresses must not get many guesses
+    wait = auth.check_login_rate_limit(key)
+    if wait is None and not auth.code_fits(tenant, code):
+        wait = auth.record_login_failure(key)
+        db.record_usage_event(tenant, "account", "Login nahi hua: galat code", 0, _device(request))
+        if wait is None:
+            raise HTTPException(403, detail={**asking, "message": "Ye code galat hai ya purana ho gaya. Naya code daalein."})
+    if wait is not None:
+        raise HTTPException(429, "Bahut baar galat koshish. Thodi der baad try karein.", headers={"Retry-After": str(wait)})
+    auth.clear_login_failures(key)
 
 
 @app.post("/api/auth/login")
@@ -336,7 +381,7 @@ def auth_login(payload: LoginRequest, request: Request, response: Response) -> d
     identifier = (payload.identifier or payload.username or "").strip()
     password = (payload.password or payload.passphrase or "").strip()
     user = db.get_user_by_login(identifier) if identifier else None
-    valid = bool(user and password and auth.verify_passphrase(password, user["password_hash"]))
+    valid = auth.verify_passphrase(password, user["password_hash"] if user else auth.NOBODY) and bool(user)
 
     if not valid:
         lockout = auth.record_login_failure(rl_key)
@@ -346,7 +391,7 @@ def auth_login(payload: LoginRequest, request: Request, response: Response) -> d
                 headers={"Retry-After": str(lockout)},
             )
         if user:
-            db.record_usage_event(str(user["tenant_id"]), "account", "Login nahi hua: galat password", 0)
+            db.record_usage_event(str(user["tenant_id"]), "account", "Login nahi hua: galat password", 0, _device(request))
         # Deliberately vague (don't reveal which of the two is wrong).
         raise HTTPException(401, detail={"field": "both", "message": "Email/username ya password galat hai"})
 
@@ -355,11 +400,12 @@ def auth_login(payload: LoginRequest, request: Request, response: Response) -> d
         # Phase 3: email not confirmed yet — send them back to the OTP screen.
         raise HTTPException(403, detail={"field": "both", "message": "Pehle apni email verify karein.", "needsVerification": True, "email": user["email"]})
     tenant = str(user["tenant_id"])
+    _second_step(tenant, payload.code, request)
     if tenant != "default":
         db.ensure_tenant_db(tenant)  # make sure this business's own workspace file exists
-    db.record_usage_event(tenant, "account", "Login kiya", 0)
+    db.record_usage_event(tenant, "account", "Login kiya", 0, _device(request))
     db.record_visit(_visitor(request), db.INSIDE)
-    tok, csrf_tok, ttl = auth.issue_session(tenant)
+    tok, csrf_tok, ttl = auth.issue_session(tenant, request=request)
     _set_session_cookies(response, request, tok, csrf_tok, ttl)
     return {
         "authenticated": True,
@@ -383,7 +429,7 @@ _SIGNUPS: dict[str, list[float]] = {}
 @app.post("/api/auth/signup", status_code=201)
 def auth_signup(payload: SignupRequest, request: Request, response: Response) -> dict:
     """Open signup: anyone can create a business account with its own isolated workspace."""
-    rl_key = "signup:" + (request.client.host if request.client else "unknown")
+    rl_key = auth.login_rate_limit_key(request, "signup")
     retry_after = auth.check_login_rate_limit(rl_key)
     if retry_after is not None:
         raise HTTPException(
@@ -399,8 +445,8 @@ def auth_signup(payload: SignupRequest, request: Request, response: Response) ->
         raise HTTPException(400, detail={"field": "email", "message": "Sahi email daalein"})
     if len(username) < 3 or not re.match(r"^[A-Za-z0-9_]+$", username):
         raise HTTPException(400, detail={"field": "username", "message": "Username 3+ akshar (sirf a-z, 0-9, _)"})
-    if len(password) < 8:
-        raise HTTPException(400, detail={"field": "password", "message": "Password kam se kam 8 characters"})
+    if problem := auth.password_problem(password, username, email.split("@")[0]):
+        raise HTTPException(400, detail={"field": "password", "message": problem})
     if db.email_exists(email):
         auth.record_login_failure(rl_key)
         raise HTTPException(409, detail={"field": "email", "message": "Ye email pehle se registered hai"})
@@ -424,7 +470,7 @@ def auth_signup(payload: SignupRequest, request: Request, response: Response) ->
     otp_on = mailer.otp_enabled()
     if not db.create_user(email, username, pw_hash, tenant, verified=0 if otp_on else 1):
         raise HTTPException(409, detail={"field": "email", "message": "Account pehle se mojood hai"})
-    db.record_usage_event(tenant, "account", "Account banaya", 0)
+    db.record_usage_event(tenant, "account", "Account banaya", 0, _device(request))
     db.record_visit(_visitor(request), "Sign-up form bhara")
 
     if otp_on:
@@ -434,7 +480,7 @@ def auth_signup(payload: SignupRequest, request: Request, response: Response) ->
             raise HTTPException(502, detail={"field": "email", "message": "Code bhejne mein dikkat. 'Resend' dabayein ya thodi der baad try karein."})
         return {"pendingVerification": True, "email": email}
 
-    tok, csrf_tok, ttl = auth.issue_session(tenant)
+    tok, csrf_tok, ttl = auth.issue_session(tenant, request=request)
     _set_session_cookies(response, request, tok, csrf_tok, ttl)
     return {
         "authenticated": True,
@@ -451,7 +497,7 @@ def auth_signup(payload: SignupRequest, request: Request, response: Response) ->
 def auth_verify_otp(payload: VerifyOtpRequest, request: Request, response: Response) -> dict:
     email = (payload.email or "").strip().lower()
     code = (payload.code or "").strip()
-    rl_key = "otp:" + (request.client.host if request.client else "unknown")
+    rl_key = auth.login_rate_limit_key(request, "otp")
     if auth.check_login_rate_limit(rl_key) is not None:
         raise HTTPException(429, "Bahut baar galat koshish. Thodi der baad try karein.")
 
@@ -473,11 +519,11 @@ def auth_verify_otp(payload: VerifyOtpRequest, request: Request, response: Respo
     auth.clear_login_failures(rl_key)
     if not tenant:
         raise HTTPException(400, detail={"field": "code", "message": "Account nahi mila"})
-    db.record_usage_event(tenant, "account", "Email verify kiya", 0)
+    db.record_usage_event(tenant, "account", "Email verify kiya", 0, _device(request))
     db.record_visit(_visitor(request), db.INSIDE)
     if tenant != "default":
         db.ensure_tenant_db(tenant)
-    tok, csrf_tok, ttl = auth.issue_session(tenant)
+    tok, csrf_tok, ttl = auth.issue_session(tenant, request=request)
     _set_session_cookies(response, request, tok, csrf_tok, ttl)
     return {
         "authenticated": True,
@@ -492,7 +538,7 @@ def auth_verify_otp(payload: VerifyOtpRequest, request: Request, response: Respo
 @app.post("/api/auth/resend-otp")
 def auth_resend_otp(payload: ResendOtpRequest, request: Request) -> dict:
     email = (payload.email or "").strip().lower()
-    rl_key = "otpsend:" + (request.client.host if request.client else "unknown")
+    rl_key = auth.login_rate_limit_key(request, "otpsend")
     if auth.check_login_rate_limit(rl_key) is not None:
         raise HTTPException(429, "Bahut baar. Thodi der baad try karein.")
     auth.record_login_failure(rl_key)  # throttle resends per IP
@@ -551,8 +597,9 @@ def auth_google(payload: GoogleLoginRequest, request: Request, response: Respons
         raise HTTPException(403, "This Google account is not an authorised owner.")
 
     auth.clear_login_failures(rl_key)
-    db.record_usage_event(tenant, "account", "Google se login kiya", 0)
-    tok, csrf_tok, ttl = auth.issue_session(tenant)
+    _second_step(tenant, payload.code, request)
+    db.record_usage_event(tenant, "account", "Google se login kiya", 0, _device(request))
+    tok, csrf_tok, ttl = auth.issue_session(tenant, request=request)
     _set_session_cookies(response, request, tok, csrf_tok, ttl)
     return {"authenticated": True, "sessionToken": tok, "csrfToken": csrf_tok,
             "expiresIn": ttl, "tenantId": tenant}
@@ -595,7 +642,7 @@ def customer_login(payload: CustomerLoginRequest, request: Request, response: Re
     }
     # A session is issued only when the owner has already approved the phone link.
     if status == "approved" and account.get("phone"):
-        tok, csrf_tok, ttl = auth.issue_session(payload.tenant_id, role="customer", phone=account["phone"])
+        tok, csrf_tok, ttl = auth.issue_session(payload.tenant_id, role="customer", phone=account["phone"], request=request)
         _set_session_cookies(response, request, tok, csrf_tok, ttl)
         result.update({"authenticated": True, "csrfToken": csrf_tok, "expiresIn": ttl})
     return result
@@ -646,6 +693,99 @@ def auth_logout(request: Request, response: Response) -> dict:
     response.delete_cookie(key=auth.SESSION_COOKIE_NAME, path="/")
     response.delete_cookie(key=auth.CSRF_COOKIE_NAME, path="/")
     return {"authenticated": False}
+
+
+# --- security page: devices, two-step login, password, who did what ------
+
+def _own_password(tenant: str, password: str) -> None:
+    """The password again before a big change, so an unlocked phone in the wrong hands is not enough."""
+    user = db.get_user(tenant)
+    if not user:
+        return  # the main owner who signs in with Google has none
+    key = f"password:{tenant}"
+    wait = auth.check_login_rate_limit(key)
+    if wait is None and not auth.verify_passphrase(password.strip(), user["password_hash"]):
+        wait = auth.record_login_failure(key)
+        if wait is None:  # 403, not 401: a 401 would sign the dashboard out
+            raise HTTPException(403, detail={"field": "password", "message": "Password galat hai"})
+    if wait is not None:
+        raise HTTPException(429, "Bahut baar galat koshish. Thodi der baad try karein.", headers={"Retry-After": str(wait)})
+    auth.clear_login_failures(key)
+
+
+@app.get("/api/auth/security")
+def auth_security(request: Request, tenant: str = Depends(auth.require_strict_principal)) -> dict:
+    saved = db.two_step(tenant) or {}
+    return {"twoStep": bool(saved.get("is_on")), "recoveryLeft": len(saved.get("recovery", [])),
+            "hasPassword": db.get_user(tenant) is not None, "devices": db.logins(tenant, auth.current_login(request))}
+
+
+@app.get("/api/auth/activity")
+def auth_activity(limit: int = Query(100, ge=1, le=1000), tenant: str = Depends(auth.require_strict_principal)) -> list[dict]:
+    return db.activity_log(tenant, limit)
+
+
+def _log_out(tenant: str, request: Request, only: int | None = None) -> int:
+    gone = db.revoke_logins(tenant, auth.current_login(request), only)
+    if gone:
+        events.hang_up(tenant)
+    return gone
+
+
+@app.delete("/api/auth/devices")
+def auth_log_out_others(request: Request, tenant: str = Depends(auth.require_strict_principal)) -> dict:
+    gone = _log_out(tenant, request)
+    db.record_usage_event(tenant, "account", "Baaki sab devices logout kiye", 0, _device(request))
+    return {"loggedOut": gone}
+
+
+@app.delete("/api/auth/devices/{device_id}")
+def auth_log_out_device(device_id: int, request: Request, tenant: str = Depends(auth.require_strict_principal)) -> dict:
+    if not _log_out(tenant, request, device_id):
+        raise HTTPException(404, "Ye device pehle hi logout ho chuka hai")
+    db.record_usage_event(tenant, "account", "Ek device logout kiya", 0, _device(request))
+    return {"loggedOut": 1}
+
+
+@app.post("/api/auth/password")
+def auth_change_password(change: PasswordChange, request: Request, tenant: str = Depends(auth.require_strict_principal)) -> dict:
+    user = db.get_user(tenant)
+    if not user:
+        raise HTTPException(409, "Is account mein password nahi hai, ye Google se login hota hai.")
+    _own_password(tenant, change.current)
+    if problem := auth.password_problem(change.new.strip(), user["username"], user["email"].split("@")[0]):
+        raise HTTPException(400, detail={"field": "new", "message": problem})
+    db.set_password(tenant, auth.hash_passphrase(change.new.strip()))
+    db.record_usage_event(tenant, "account", "Password badla", 0, _device(request))
+    return {"loggedOut": _log_out(tenant, request)}
+
+
+@app.post("/api/auth/two-step/begin")
+def auth_two_step_begin(check: PasswordCheck, tenant: str = Depends(auth.require_strict_principal)) -> dict:
+    _own_password(tenant, check.password)
+    if auth.two_step_on(tenant):
+        raise HTTPException(409, "Do-step login pehle se chalu hai.")
+    secret = auth.new_two_step(tenant)
+    name = (db.get_user(tenant) or {}).get("username") or "owner"
+    return {"secret": secret, "qr": billing.qr(f"otpauth://totp/VoiceGuru%20AI:{name}?secret={secret}&issuer=VoiceGuru%20AI")}
+
+
+@app.post("/api/auth/two-step/confirm")
+def auth_two_step_confirm(check: PasswordCheck, request: Request, tenant: str = Depends(auth.require_strict_principal)) -> dict:
+    codes = auth.two_step_confirm(tenant, check.code)
+    if codes is None:
+        raise HTTPException(400, detail={"field": "code", "message": "Ye code galat hai ya purana ho gaya. App mein dikh raha naya code daalein."})
+    db.record_usage_event(tenant, "account", "Do-step login chalu kiya", 0, _device(request))
+    return {"recovery": codes}
+
+
+@app.post("/api/auth/two-step/off")
+def auth_two_step_off(check: PasswordCheck, request: Request, tenant: str = Depends(auth.require_strict_principal)) -> dict:
+    _own_password(tenant, check.password)
+    _second_step(tenant, check.code, request)
+    if db.two_step_off(tenant):
+        db.record_usage_event(tenant, "account", "Do-step login band kiya", 0, _device(request))
+    return {"twoStep": False}
 
 
 @app.get("/api/auth/session")
@@ -700,6 +840,7 @@ async def run_startup_self_check() -> dict:
 @app.on_event("startup")
 async def startup() -> None:
     validate_production_omnivoice_guard()
+    egress.guard()
     if auth.IS_PROD and not auth.API_TOKEN:
         raise RuntimeError("FATAL: API_TOKEN must be configured when ENV=production")
     if os.getenv("WHATSAPP_PROVIDER", "web").lower() == "web":
@@ -1302,7 +1443,7 @@ def system_controls(
 
 @app.get("/api/stats")
 def stats() -> dict:
-    return db.get_stats()
+    return load.once(("stats", db.current_db_path()), db.get_stats)
 
 
 @app.get("/api/calls")
@@ -1361,7 +1502,7 @@ def call_record(call_id: str, tenant_id: str = Depends(auth.require_media_access
 
 @app.get("/api/calls-by-hour")
 def calls_by_hour(tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
-    return db.get_calls_by_hour()
+    return load.once(("hours", db.current_db_path()), db.get_calls_by_hour)
 
 
 @app.get("/api/languages")
@@ -2038,6 +2179,7 @@ def get_business_profile(request: Request) -> dict:
         "business_name": raw_b if is_set else "",
         "owner_name": owner_name,
         "owner_name_hindi": owner_name_hindi,
+        "country": db.get_setting("country") or "IN",
         "agent_name": agent_name,
         "needs_business_name": not is_set,
         "needs_owner_name": not bool(owner_name),
@@ -2060,6 +2202,11 @@ def update_business_profile(request: Request, payload: dict | None = None) -> di
             f"business_name cannot be the same as agent role/name ('{agent_name}'). Please provide your real business or shop name."
         )
 
+    if "country" in data and data["country"] not in db.CURRENCY:
+        raise HTTPException(400, "Ye desh abhi list mein nahi hai")
+
+    if "country" in data:
+        db.set_setting("country", data["country"])
     if "business_name" in data:
         db.set_setting("business_name", b_name)
     if "owner_name" in data:
@@ -2266,9 +2413,9 @@ async def _prepare_kb_files(request: Request, files: list[UploadFile]) -> list[d
             data = await upload_security.read_bounded(file, min(kb.MAX_BYTES, upload_security.MAX_KB_FILE_BYTES))
             total_bytes += len(data)
             upload_security.check_total_storage_cap(total_bytes)
-            chunks = await asyncio.wait_for(asyncio.to_thread(kb.document_chunks, safe_name, data), timeout)
+            chunks = await asyncio.wait_for(load.slow(kb.document_chunks, safe_name, data), timeout)
             try:
-                embeddings = await asyncio.wait_for(asyncio.to_thread(kb.document_embeddings, chunks), timeout)
+                embeddings = await asyncio.wait_for(load.slow(kb.document_embeddings, chunks), timeout)
             except asyncio.TimeoutError:
                 # Text is already searchable even if the optional embedding model is cold.
                 embeddings = None
@@ -2314,7 +2461,7 @@ def kb_delete(doc_id: int, tenant_id: str = Depends(auth.require_principal)) -> 
 @app.get("/api/bookings")
 def bookings(tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
     """Bookings and escalations the agent recorded during conversations."""
-    return db.filter_rows_by_tenant("bookings", db.get_bookings(), tenant_id)
+    return db.filter_rows_by_tenant("bookings", db.get_bookings(500), tenant_id)
 
 
 @app.delete("/api/bookings/{booking_id}")
@@ -2470,9 +2617,23 @@ def agent_delete(agent_id: int) -> dict:
 # --- contacts -----------------------------------------------------------
 
 @app.get("/api/contacts")
-def contacts(limit: int = Query(200, ge=1), q: str = "",
+def contacts(limit: int = Query(200, ge=1), q: str = "", status: str = "",
              tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
-    return db.filter_rows_by_tenant("contacts", db.get_contacts(limit, q), tenant_id)
+    return db.filter_rows_by_tenant("contacts", db.get_contacts(limit, q, status), tenant_id)
+
+
+@app.post("/api/bulk")
+def bulk(job: BulkAction, tenant_id: str = Depends(auth.require_principal)) -> dict:
+    """One change to many rows at once. Rows of someone else are left out."""
+    delete = {"contacts": db.delete_contact, "bookings": db.delete_booking, "bills": db.delete_bill, "stock": db.delete_stock_item}[job.what]
+    if job.action == "status" and (job.what != "contacts" or not job.status):
+        raise HTTPException(422, "Sirf contacts ka status ek saath badal sakta hai")
+    done = 0
+    for row in dict.fromkeys(job.ids):
+        if db.check_tenant_row(job.what, row, tenant_id):
+            db.update_contact(row, status=job.status) if job.action == "status" else delete(row)
+            done += 1
+    return {"done": done}
 
 
 @app.get("/api/customer/overview")
@@ -2654,8 +2815,8 @@ async def _run_campaign(campaign_id: int) -> None:
 # --- analytics ----------------------------------------------------------
 
 @app.get("/api/analytics")
-def analytics(days: int = 30) -> dict:
-    return db.get_analytics(days)
+def analytics(days: int = Query(30, ge=1, le=3650)) -> dict:
+    return load.once(("analytics", days, db.current_db_path()), lambda: db.get_analytics(days))
 
 
 # --- usage tracking + owner admin ---------------------------------------
@@ -2748,6 +2909,15 @@ def admin_engines() -> dict:
             why = str(e.detail)
         out[entry["type"]].append({"id": model_id, "name": entry["name"], "note": entry["description"], "ready": not why, "why": why})
     return out
+
+
+@app.put("/api/admin/users/{tenant}/two-step-off", dependencies=[Depends(_admin_panel_only)])
+def admin_two_step_off(tenant: str) -> dict:
+    """For someone who lost the phone and the recovery codes."""
+    _admin_row(tenant)
+    if db.two_step_off(tenant):
+        db.record_usage_event(tenant, "admin", "Admin ne do-step login band kiya")
+    return _admin_row(tenant)
 
 
 @app.put("/api/admin/users/{tenant}/engine", dependencies=[Depends(_admin_panel_only)])
@@ -2877,7 +3047,7 @@ def stock_entry_create(
 
 @app.get("/api/bills")
 def bills_list(tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
-    return db.filter_rows_by_tenant("bills", db.get_bills(), tenant_id)
+    return db.filter_rows_by_tenant("bills", db.get_bills(500), tenant_id)
 
 
 @app.get("/api/bills/{bill_id}")
@@ -3617,7 +3787,7 @@ if os.path.isdir(_WEBUI):
 
     _SITE = os.path.join(_WEBUI, "site")  # the public pages, finished by the website build
     _OLD_ADDRESS, _ADDRESS = "voiceflow-hackmatrix-production.up.railway.app", "voiceguru-ai.up.railway.app"
-    _PAGES = {"home": "Website ka pehla page", "app": "Login page", "me": "Customer page", "pricing": "Pricing page",
+    _PAGES = {"home": "Website ka pehla page", "app": "Login page", "me": "Customer page", "pricing": "Pricing page", "features": "Advertisement page",
               "how-it-works": "Kaise kaam karta hai", "privacy": "Privacy page", "terms": "Terms page", "refunds": "Refund page"}
 
     def _source(request: Request) -> str:

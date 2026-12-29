@@ -53,6 +53,7 @@ ACTIONS = {
     ("PUT", "/api/agents/{agent_id}/answers-calls"): "Phone uthane wala agent chuna",
     ("PUT", "/api/contacts/{contact_id}"): "Contact badla",
     ("DELETE", "/api/contacts/{contact_id}"): "Contact hataya",
+    ("POST", "/api/bulk"): "Ek saath kai cheezein hatayi ya badli",
     ("POST", "/api/campaigns"): "Campaign banaya",
     ("POST", "/api/campaigns/{campaign_id}/start"): "Campaign shuru kiya",
     ("POST", "/api/campaigns/{campaign_id}/stop"): "Campaign roka",

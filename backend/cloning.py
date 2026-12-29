@@ -233,7 +233,7 @@ def _get_target_se(clone_id: str):
     if not pt_path.exists():
         raise FileNotFoundError(f"Clone profile not found: {clone_id}")
 
-    se = torch.load(str(pt_path), map_location=_DEVICE)
+    se = torch.load(str(pt_path), map_location=_DEVICE, weights_only=True)  # never run code from a file
     _target_cache[clone_id] = se
     return se
 
@@ -260,7 +260,7 @@ def convert(
         return base_audio_bytes
 
     # Check audio cache for identical base audio + clone_id
-    audio_hash = hashlib.md5(base_audio_bytes).hexdigest()
+    audio_hash = hashlib.md5(base_audio_bytes, usedforsecurity=False).hexdigest()
     cache_key = (clone_id, audio_hash)
     if cache_key in _audio_cache:
         cached_bytes, _ = _audio_cache[cache_key]

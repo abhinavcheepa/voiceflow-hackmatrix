@@ -262,7 +262,7 @@ def _create_bill(args: dict, ctx: dict) -> str:
         desc = item_name or ("Stationery included" if "stationery" in item_name.lower() else "Bill item")
         db.add_bill_item(bill["id"], desc, quantity=1, rate=total, gst_percent=0)
         db.finalize_bill(bill["id"])
-        return f"Bill {bill['billNumber']} created for ₹{total:.0f} ({desc})" + (f" for {name}" if name else "") + "."
+        return f"Bill {bill['billNumber']} created for {db.money(total)} ({desc})" + (f" for {name}" if name else "") + "."
 
     return (
         f"Bill {bill['billNumber']} started"
@@ -315,7 +315,7 @@ def _update_bill(args: dict, ctx: dict) -> str:
                 charge_name = other_reason or (item_name if item_name else "Other charges")
                 db.add_bill_item(bill_id, charge_name, quantity=1, rate=abs(diff), gst_percent=0)
                 db.finalize_bill(bill_id)
-                return f"Bill {bill['billNumber']} finalized: Total ₹{float_total:.0f} (including {charge_name} ₹{abs(diff):.0f})."
+                return f"Bill {bill['billNumber']} finalized: Total {db.money(float_total)} (including {charge_name} {db.money(abs(diff))})."
             return f"Items ka jod {int(items_sum):,} hai, total {int(float_total):,} — {int(abs(diff)):,} aur kis cheez ke?"
 
     updated = db.update_bill(
@@ -330,7 +330,7 @@ def _update_bill(args: dict, ctx: dict) -> str:
 
     ctx["_active_bill_id"] = updated["id"]
     desc = item_name or ("Stationery included" if (item_name and "stationery" in item_name.lower()) else "updated")
-    return f"Bill {updated['billNumber']} updated: Total ₹{updated['total']:.0f} ({desc})."
+    return f"Bill {updated['billNumber']} updated: Total {db.money(updated['total'])} ({desc})."
 
 
 def _add_bill_item(args: dict, ctx: dict) -> str:
@@ -367,11 +367,11 @@ def _add_bill_item(args: dict, ctx: dict) -> str:
 
     result = db.add_bill_item(bill_id, item_name, quantity, rate, gst, stock_id)
     bill = db.get_bill(bill_id)
-    total_str = f"₹{bill['total']:.0f}" if bill else ""
+    total_str = db.money(bill["total"]) if bill else ""
     return (
-        f"Added: {item_name} × {quantity} @ ₹{rate:.0f}"
+        f"Added: {item_name} × {quantity} @ {db.money(rate)}"
         + (f" + {gst}% GST" if gst > 0 else "")
-        + f" = ₹{result['amount']:.0f}."
+        + f" = {db.money(result['amount'])}."
         + (f" Bill running total: {total_str}." if total_str else "")
         + " Ask if they want to add more items, or finalize the bill."
     )
@@ -395,8 +395,8 @@ def _finalize_bill(args: dict, ctx: dict) -> str:
     return (
         f"Bill {bill['billNumber']} finalized. "
         f"Items: {items_text}. "
-        f"Subtotal: ₹{bill['subtotal']:.0f}, GST: ₹{bill['gstTotal']:.0f}, "
-        f"Total: ₹{bill['total']:.0f}. "
+        f"Subtotal: {db.money(bill['subtotal'])}, GST: {db.money(bill['gstTotal'])}, "
+        f"Total: {db.money(bill['total'])}. "
         "Tell the customer the total and confirm."
     )
 
@@ -415,7 +415,7 @@ def _check_stock(args: dict, ctx: dict) -> str:
         status = "⚠️ LOW" if item["lowStock"] else "✓"
         lines.append(
             f"{item['name']}: {item['quantity']} {item['unit']} "
-            f"@ ₹{item['rate']:.0f} {status}"
+            f"@ {db.money(item['rate'])} {status}"
         )
     return "Stock found:\n" + "\n".join(lines)
 
@@ -950,10 +950,10 @@ def _bill_text(bill: dict) -> str:
     lines = [f"*{business}* — Bill {bill['billNumber']}"]
     if bill.get("customerName") and bill["customerName"] != "—":
         lines.append(f"Customer: {bill['customerName']}")
-    lines += [f"• {i['name']} × {i['quantity']:g} @ ₹{i['rate']:.0f} = ₹{i['amount']:.0f}"
+    lines += [f"• {i['name']} × {i['quantity']:g} @ {db.money(i['rate'])} = {db.money(i['amount'])}"
               for i in bill["items"]]
-    lines += [f"Subtotal: ₹{bill['subtotal']:.0f}", f"GST: ₹{bill['gstTotal']:.0f}",
-              f"*Total: ₹{bill['total']:.0f}*", "Thank you!"]
+    lines += [f"Subtotal: {db.money(bill['subtotal'])}", f"GST: {db.money(bill['gstTotal'])}",
+              f"*Total: {db.money(bill['total'])}*", "Thank you!"]
     return "\n".join(lines)
 
 
@@ -987,7 +987,7 @@ async def _send_bill(args: dict, ctx: dict) -> str:
                         ask_msg):
         return gate
     await _deliver(phone, _bill_text(bill), ctx, args.get("name"))
-    return f"Bhej diya — bill {bill['billNumber']} (₹{bill['total']:.0f}) {who} ko."
+    return f"Bhej diya — bill {bill['billNumber']} ({db.money(bill['total'])}) {who} ko."
 
 
 async def _start_whatsapp_chat(args: dict, ctx: dict) -> str:
@@ -1034,7 +1034,7 @@ def _recent_activity(args: dict, ctx: dict) -> str:
         rows = [f"#{b['id']} {b['item']} for {b['when']} — {b['name']} {b['phone']} ({b['time']})"
                 for b in db.get_bookings(5)]
     elif kind == "bills":
-        rows = [f"{b['billNumber']} ₹{b['total']:.0f} {b['status']} — {b['customerName']} ({b['time']})"
+        rows = [f"{b['billNumber']} {db.money(b['total'])} {b['status']} — {b['customerName']} ({b['time']})"
                 for b in db.get_bills(5)]
     elif kind == "calls":
         rows = [f"{c['time']}: {c['name']} — {c['summary'] or c['intent']} [{c['outcome']}]"

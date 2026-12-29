@@ -12,10 +12,12 @@ The token is intentionally a static secret, not a session: there is one owner,
 one dashboard, and no user accounts. JWT would add complexity for no gain.
 """
 
+import base64
 import hashlib
 import hmac
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -162,6 +164,11 @@ LOGIN_WINDOW_SECONDS = int(os.getenv("LOGIN_WINDOW_SECONDS", "300"))
 LOGIN_LOCKOUT_SECONDS = int(os.getenv("LOGIN_LOCKOUT_SECONDS", "300"))
 _LOGIN_LOCK = threading.Lock()
 _LOGIN_ATTEMPTS: dict[str, dict] = {}
+# Checked when no such account exists, so a wrong name takes as long as a wrong password and tells nothing.
+NOBODY = _PASSWORD_HASHER.hash(secrets.token_hex(16))
+_EASY = frozenset("""password passwd pass admin administrator qwerty qwertyuiop asdfgh asdfghjkl abc abcd abcdef abcdefgh test
+    testing welcome login user guest india bharat hello letmein iloveyou dragon monkey master secret krishna ganesh mummy papa
+    dukaan shop voiceguru voiceguruai voiceflow""".split())
 
 
 def hash_passphrase(passphrase: str) -> str:
@@ -179,6 +186,73 @@ def verify_passphrase(passphrase: str, password_hash: str) -> bool:
             return bool(_PASSWORD_HASHER.verify(password_hash, passphrase))
     except (VerifyMismatchError, InvalidHashError, VerificationError):
         return False
+
+
+def password_problem(password: str, *own_names: str) -> str | None:
+    """Why a new password is too easy to guess, None if it is fine. Existing passwords are never checked."""
+    letters = re.sub(r"[^a-z]", "", password.lower())
+    if len(password) < 8:
+        return "Password kam se kam 8 characters"
+    if len(password) < 15 and not (re.search(r"[^\W\d_]", password) and re.search(r"[\d\W_]", password)):
+        return "Password mein akshar aur number dono rakhein"
+    if len(set(password)) < 5 or letters in _EASY or letters in {re.sub(r"[^a-z]", "", n.lower()) for n in own_names if n} - {""}:
+        return "Ye password aasaani se pakda jaa sakta hai. Koi aur rakhein"
+    return None
+
+
+# --- Two-step login: a 6-digit code from an app such as Google Authenticator (RFC 6238) ---
+
+def _code_at(secret: str, step: int) -> str:
+    mac = hmac.new(base64.b32decode(secret), step.to_bytes(8, "big"), hashlib.sha1).digest()
+    start = mac[-1] & 15
+    return f"{(int.from_bytes(mac[start:start + 4], 'big') & 0x7FFFFFFF) % 1_000_000:06d}"
+
+
+def _recovery_hash(code: str) -> str:
+    return hashlib.sha256(code.encode()).hexdigest()
+
+
+def new_two_step(tenant_id: str) -> str:
+    """A new secret for the app on the phone. It counts only after two_step_confirm."""
+    secret = base64.b32encode(secrets.token_bytes(20)).decode()
+    db.two_step_begin(tenant_id, secret)
+    return secret
+
+
+def two_step_on(tenant_id: str) -> bool:
+    return bool((db.two_step(tenant_id) or {}).get("is_on"))
+
+
+def two_step_confirm(tenant_id: str, code: str) -> list[str] | None:
+    """Switch it on once the phone shows the right code. Returns the codes for a lost phone, shown only this once."""
+    if two_step_on(tenant_id) or not code_fits(tenant_id, code):
+        return None
+    codes = [secrets.token_hex(5) for _ in range(8)]
+    db.two_step_on(tenant_id, [_recovery_hash(c) for c in codes])
+    return [f"{c[:5]}-{c[5:]}" for c in codes]
+
+
+def code_fits(tenant_id: str, code: str) -> bool:
+    """The code the phone shows now, or 30 seconds to either side, or one for a lost phone. Each works once."""
+    saved, typed = db.two_step(tenant_id), re.sub(r"[\s-]", "", code or "").lower()
+    if not saved or not typed:
+        return False
+    now = int(time.time() // 30)
+    for step in (now, now - 1, now + 1):
+        if hmac.compare_digest(_code_at(saved["secret"], step).encode(), typed.encode()):
+            return db.two_step_use(tenant_id, step)
+    return bool(saved["is_on"]) and db.two_step_use_recovery(tenant_id, _recovery_hash(typed))
+
+
+def device_name(agent: str) -> str:
+    """'Chrome, Windows' from what the browser says about itself."""
+    def first(names):
+        return next((name for mark, name in names if mark in agent), "")
+    browser = first((("Edg", "Edge"), ("OPR", "Opera"), ("SamsungBrowser", "Samsung Internet"), ("Firefox", "Firefox"),
+                     ("FxiOS", "Firefox"), ("Chrome", "Chrome"), ("CriOS", "Chrome"), ("Safari", "Safari")))
+    system = first((("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Windows", "Windows"), ("Mac OS", "Mac"),
+                    ("Linux", "Linux")))
+    return ", ".join(filter(None, (browser, system)))
 
 
 def is_https_request(request: Request) -> bool:
@@ -285,14 +359,18 @@ def google_customer_identity(claims: dict, client_id: str) -> tuple[str, str] | 
     return (email, str(claims.get("name", "")).strip())
 
 
-def issue_session(tenant_id: str = "default", ttl_seconds: int = SESSION_TTL_SECONDS, role: str = "owner", phone: str | None = None) -> tuple[str, str, int]:
-    """Issue a short-lived HMAC-signed session token + CSRF token backed by server-side storage."""
+def issue_session(tenant_id: str = "default", ttl_seconds: int = SESSION_TTL_SECONDS, role: str = "owner", phone: str | None = None,
+                  request: Request | None = None) -> tuple[str, str, int]:
+    """Issue a short-lived HMAC-signed session token + CSRF token backed by server-side storage.
+    The request names the device in the list of logins."""
     now = int(time.time())
     exp = now + ttl_seconds
     clean_tenant = (tenant_id or "default").strip() or "default"
     jti = secrets.token_urlsafe(16)
     csrf_token = secrets.token_urlsafe(24)
-    db.store_auth_session(jti=jti, tenant_id=clean_tenant, csrf_token=csrf_token, expires_at=exp, role=role, phone=phone)
+    db.store_auth_session(jti=jti, tenant_id=clean_tenant, csrf_token=csrf_token, expires_at=exp, role=role, phone=phone,
+                          device=device_name(request.headers.get("user-agent", "")) if request else "",
+                          place=webcall_gate.mask_ip(webcall_gate.get_real_client_ip(request)) if request else "")
     msg = f"sess|{clean_tenant}|{exp}|{jti}".encode("utf-8")
     sig = hmac.new(_media_signing_key(), msg, hashlib.sha256).hexdigest()
     return f"{clean_tenant}.{exp}.{jti}.{sig}", csrf_token, ttl_seconds
@@ -304,8 +382,8 @@ def issue_session_token(tenant_id: str = "default", ttl_seconds: int = SESSION_T
     return tok, ttl
 
 
-def verify_session_record(token: str | None) -> dict | None:
-    """Verify HMAC signature, expiry, and server-side revocation status for a session token."""
+def signed_jti(token: str | None) -> str | None:
+    """The session id, if this server signed the token and it has not expired. It may have been revoked since."""
     if not token or token.count(".") != 3:
         return None
     clean_tenant, exp_raw, jti, sig = token.split(".", 3)
@@ -313,21 +391,30 @@ def verify_session_record(token: str | None) -> dict | None:
         exp = int(exp_raw)
     except ValueError:
         return None
-    now = int(time.time())
-    if exp < now:
+    if exp < int(time.time()):
         return None
     msg = f"sess|{clean_tenant}|{exp}|{jti}".encode("utf-8")
     expected = hmac.new(_media_signing_key(), msg, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expected):
-        return None
-    record = db.get_auth_session(jti)
+    return jti if hmac.compare_digest(sig.encode(), expected.encode()) else None
+
+
+def verify_session_record(token: str | None) -> dict | None:
+    """Verify HMAC signature, expiry, and server-side revocation status for a session token."""
+    jti = signed_jti(token)
+    record = db.get_auth_session(jti) if jti else None
     if not record:
         return None
     if record.get("revoked_at") is not None:
         return None
-    if int(record.get("expires_at", 0)) < now:
+    if int(record.get("expires_at", 0)) < int(time.time()):
         return None
     return record
+
+
+def current_login(request: Request) -> str:
+    """The id of the session this request came with, "" for the API token."""
+    record = verify_session_record(_extract_token(request) or request.cookies.get(SESSION_COOKIE_NAME))
+    return record["jti"] if record else ""
 
 
 def verify_session_token(token: str | None) -> str | None:
@@ -467,7 +554,7 @@ def require_customer(request: Request) -> str:
 
 def require_media_access(request: Request) -> str:
     """Authenticate recording/audio access via Bearer token OR valid short-lived HMAC signature."""
-    signed_tenant = verify_media_signature(request, request.url.path)
+    signed_tenant = verify_media_signature(request, request.scope["path"])
     if signed_tenant is not None:
         return signed_tenant
     # If signature query params were supplied but invalid/expired, always reject 401
@@ -480,7 +567,7 @@ def _verify_cookie_csrf(request: Request, session_record: dict) -> JSONResponse 
     """Enforce X-CSRF-Token on cookie-authenticated state-changing /api/* requests."""
     if request.method not in _UNSAFE_METHODS:
         return None
-    path = request.url.path.rstrip("/")
+    path = request.scope["path"].rstrip("/")
     if path in _CSRF_EXEMPT_PATHS:
         return None
     header_csrf = request.headers.get("x-csrf-token", "").strip()
@@ -494,7 +581,8 @@ class TokenAuthMiddleware(BaseHTTPMiddleware):
     """Reject requests to protected paths that lack a valid API_TOKEN or session."""
 
     async def dispatch(self, request: Request, call_next):
-        path = request.url.path.rstrip("/")
+        # Not request.url.path: that is built from the Host header, which the visitor writes.
+        path = request.scope["path"].rstrip("/")
         token = _extract_token(request)
         cookie_record = verify_session_record(request.cookies.get(SESSION_COOKIE_NAME))
 
@@ -519,7 +607,7 @@ class TokenAuthMiddleware(BaseHTTPMiddleware):
         # cookie, so each business's recordings come from its own DB file.
         if path.startswith("/api") and (
             path.startswith("/api/calls/") or path.startswith("/api/voice/cloned-audios/play/")
-        ) and verify_media_signature(request, request.url.path) is not None:
+        ) and verify_media_signature(request, request.scope["path"]) is not None:
             return await self._run(record, request, call_next)
 
         # Everything else under /api requires a valid session, EXCEPT the dev-only
@@ -546,12 +634,14 @@ class TokenAuthMiddleware(BaseHTTPMiddleware):
 
     async def _run(self, record, request, call_next):
         """Serve the request, then save what the business did for the owner's admin panel."""
+        if record and time.time() - (record.get("seen_at") or 0) > 600:
+            await run_in_threadpool(db.touch_auth_session, record["jti"])
         response = await self._serve(record, request, call_next)
         if record and record.get("role") != "customer" and response.status_code < 400:
             did = activity.label(request.method, getattr(request.scope.get("route"), "path", ""))
             if did:
                 tenant = str(record.get("tenant_id") or "default")
-                await run_in_threadpool(db.record_usage_event, tenant, "action", did, 0)
+                await run_in_threadpool(db.record_usage_event, tenant, "action", did, 0, record.get("device") or "")
         return response
 
     async def _serve(self, record, request, call_next):

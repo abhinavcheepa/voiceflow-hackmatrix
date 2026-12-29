@@ -21,6 +21,7 @@ import time
 import httpx
 
 import db
+import load
 import studio
 
 log = logging.getLogger("voiceflow.voice")
@@ -1521,7 +1522,7 @@ async def _sarvam_clone(samples: list[bytes], gender_: str) -> str:
     import consent_challenge
     import recording
 
-    clip = await asyncio.to_thread(recording.one_wav, samples)
+    clip = await load.slow(recording.one_wav, samples)
     if not clip:
         raise ValueError("Recording khul nahi payi. Dobara record kijiye.")
     headers = {"api-subscription-key": _sarvam_key()}
@@ -1594,8 +1595,8 @@ async def clone(name: str, samples: list[tuple[str, bytes, str]],
         # Every clip counts here — the embedding is averaged over all of them.
         old = db.get_setting(VOICE_ID_KEY)
         owner = db.current_tenant()
-        clone_id = await asyncio.to_thread(cloning.enroll, [data for _, data, _ in samples],
-                                           "" if owner == "default" else owner + CLONE_OWNER_SEP)
+        clone_id = await load.slow(cloning.enroll, [data for _, data, _ in samples],
+                                   "" if owner == "default" else owner + CLONE_OWNER_SEP)
         if old.startswith(CLONE_PREFIX) and old[len(CLONE_PREFIX):] != clone_id and _usable_here(old):
             cloning.delete(old[len(CLONE_PREFIX):])
         vid = CLONE_PREFIX + clone_id

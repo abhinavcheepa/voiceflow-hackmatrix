@@ -44,13 +44,18 @@ def upi_on() -> bool:
     return bool(db.plans().get("upiId")) and not payments_on()
 
 
+def qr(text: str) -> str:
+    """A QR code as a picture address for <img>."""
+    svg = qrcode.make(text, image_factory=SvgPathImage).to_string().replace(b"<svg ", b'<svg shape-rendering="crispEdges" ', 1)
+    return "data:image/svg+xml;base64," + base64.b64encode(svg).decode()
+
+
 def upi_pay(inr: int) -> dict:
     """What a UPI app needs to pay the owner this much: as a link, and as a QR code to scan."""
     to = db.plans()
     link = "upi://pay?" + urlencode({"pa": to["upiId"], "pn": to["upiName"], "am": f"{inr}.00", "cu": "INR", "tn": "VoiceGuru AI credits"},
                                     quote_via=quote, safe="@")
-    svg = qrcode.make(link, image_factory=SvgPathImage).to_string().replace(b"<svg ", b'<svg shape-rendering="crispEdges" ', 1)
-    return {"upiId": to["upiId"], "name": to["upiName"], "link": link, "qr": "data:image/svg+xml;base64," + base64.b64encode(svg).decode()}
+    return {"upiId": to["upiId"], "name": to["upiName"], "link": link, "qr": qr(link)}
 
 
 def packs() -> list[dict]:

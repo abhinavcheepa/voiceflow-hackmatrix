@@ -9,6 +9,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
+import egress
 import outbound_http
 
 
@@ -61,8 +62,9 @@ def resolve_public_target(url: str) -> tuple[httpx.URL, tuple[str, ...]]:
         raise SiteFetchError("blocked_address", "Local website addresses are blocked.")
 
     try:
-        records = socket.getaddrinfo(host, port or (443 if target.scheme == "https" else 80),
-                                     socket.AF_UNSPEC, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+        with egress.anywhere():
+            records = socket.getaddrinfo(host, port or (443 if target.scheme == "https" else 80),
+                                         socket.AF_UNSPEC, socket.SOCK_STREAM, socket.IPPROTO_TCP)
     except TimeoutError:
         raise SiteFetchError("timeout", "Website address lookup timed out.") from None
     except (OSError, UnicodeError):

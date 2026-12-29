@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 
 import db
 import events
+import load
 
 log = logging.getLogger("voiceflow.worker")
 
@@ -126,11 +127,19 @@ async def _process_job(job: dict) -> None:
         _state["last_error"] = error_text
 
 
+def _backup_and_tidy() -> str:
+    """Copy every database, then move old rows out of the busy ones. In this order, so a copy always has them."""
+    saved = db.backup_all()  # does nothing when today's copy exists
+    if moved := db.archive_old():
+        log.info("%d old visits moved to the archive", moved)
+    return saved
+
+
 async def backup_daily() -> None:
     """The only background job of the hosted site (serve.py): a copy of every database, once a day."""
     while True:
         try:
-            await asyncio.to_thread(db.backup_all)  # does nothing when today's copy exists
+            await load.slow(_backup_and_tidy)
         except Exception as e:  # noqa: BLE001
             log.error("daily backup failed: %s", e)
         await asyncio.sleep(3600)
@@ -163,7 +172,7 @@ async def run_forever() -> None:
 
                 if _state.get("last_backup_date") != now_date:
                     _state["last_backup_date"] = now_date  # a failed one is retried after a restart or tomorrow
-                    log.info("daily backup saved in %s", await asyncio.to_thread(db.backup_all))
+                    log.info("daily backup saved in %s", await load.slow(_backup_and_tidy))
 
                 # Crash recovery: revert orphaned jobs stuck in 'running' for >5 min
                 recovered = db.recover_stuck_jobs(max_attempts=3, timeout_minutes=5)
