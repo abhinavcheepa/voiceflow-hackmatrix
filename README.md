@@ -290,7 +290,7 @@ cd backend
 .\venv\Scripts\python.exe -m pytest -q
 ```
 
-There are more than 800 automatic tests for the server. On every change GitHub runs seven checks: the server, the web app, the WhatsApp bridge, the voice project, a scan of the code, a scan of the libraries and the site, and a pretend attack on a copy of the app.
+There are more than 800 automatic tests for the server. On every change GitHub runs six checks: the server, the web app, the WhatsApp bridge, a scan of the code, a scan of the libraries and the site, and a pretend attack on a copy of the app. One more check runs when the voice files change.
 
 ---
 
