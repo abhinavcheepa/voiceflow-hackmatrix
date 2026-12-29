@@ -20,15 +20,17 @@ Component READMEs live next to their code:
 
 ## The short version
 
-**Works now:** browser calls, WhatsApp auto-reply, agents, voices, CRM,
-analytics.
+**Works now:** browser calls, real phone calls through Plivo, agents, voices and
+voice cloning, bookings, stock, bills, contacts, analytics, credits with UPI
+payment. The live site is [voiceguruai.in](https://voiceguruai.in).
 
-**Doesn't yet:** live audio on phone calls. Asterisk answers and logs the call;
-streaming the audio through the AI is 7–10 days of work
-([why](ASTERISK-PLAN.md#6-phases-with-honest-cost)).
+**Pilot:** WhatsApp replies. They run on our own computer and are not open on
+the live site yet.
 
-**Costs nothing:** Asterisk, the AI stack on free tiers, and incoming calls in
-India. **Costs money:** any phone number that customers can dial.
+**Costs money:** Sarvam and Plivo, by use. Groq is free within a daily limit.
+
+The Asterisk and GSM documents describe an older plan. The live phone line does
+not use them.
 
 **Needs Linux:** Asterisk. Not Windows, not macOS — `chan_mobile` depends on
 BlueZ, and WSL2 has no Bluetooth passthrough.
