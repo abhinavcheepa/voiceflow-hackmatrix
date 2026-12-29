@@ -259,7 +259,7 @@ def _reset(c, code, password="naya-password-22", who="mithai"):
 def test_a_forgotten_password_is_replaced_with_the_emailed_code(forgetful):
     c, sent = forgetful
     thief, _, _ = auth.issue_session("t_forgot")
-    assert c.post("/api/auth/forgot", json={"identifier": "Mithai"}).json() == {"ok": True}
+    assert c.post("/api/auth/forgot", json={"identifier": "Mithai"}).json() == {"sentTo": "du***@example.com"}
     (to, code), = sent
     assert to == "dukaan@example.com"
 
@@ -277,7 +277,7 @@ def test_a_forgotten_password_is_replaced_with_the_emailed_code(forgetful):
 def test_a_reset_code_cannot_be_guessed_or_asked_for_endlessly(forgetful):
     c, sent = forgetful
     ask = lambda who="mithai": (auth.reset_login_rate_limits(), c.post("/api/auth/forgot", json={"identifier": who}))[1]
-    assert ask("koi-nahi@example.com").json() == {"ok": True} and not sent
+    assert ask("koi-nahi@example.com").status_code == 404 and not sent  # said plainly: nobody waits for a mail that never comes
     ask()
     for _ in range(5):
         assert _reset(c, "abcdef").status_code == 400

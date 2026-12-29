@@ -593,7 +593,7 @@ _RESET_ASKED = "Naye password ka code mangaya"
 
 @app.post("/api/auth/forgot")
 def auth_forgot(payload: ForgotRequest, request: Request) -> dict:
-    """Email a code for a new password. An unknown name gets the same answer."""
+    """Email a code for a new password. An unknown name is told so: sign-up tells it anyway, and silence left owners waiting."""
     rl_key = auth.login_rate_limit_key(request, "forgot")
     if auth.check_login_rate_limit(rl_key) is not None:
         raise HTTPException(429, "Bahut baar code mangaya. 5 minute baad try karein.")
@@ -602,7 +602,7 @@ def auth_forgot(payload: ForgotRequest, request: Request) -> dict:
         raise HTTPException(503, "Email par code bhejna abhi band hai. Humein message karein.")
     user = db.get_user_by_login(payload.identifier)
     if not user:
-        return {"ok": True}
+        raise HTTPException(404, detail={"field": "both", "message": "Is email ya username se koi account nahi hai. Spelling dekhein, ya apna username daal kar dekhein."})
     tenant = str(user["tenant_id"])
     day_ago = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
     if sum(e["did"] == _RESET_ASKED and e["ts"] > day_ago for e in db.activity_log(tenant, 1000)) >= RESET_CODES_PER_DAY:
@@ -613,7 +613,8 @@ def auth_forgot(payload: ForgotRequest, request: Request) -> dict:
     if not mailer.send_otp(user["email"], code, "password reset"):
         raise HTTPException(502, "Code nahi ja paya. Thodi der baad dobara koshish karein.")
     db.record_usage_event(tenant, "account", _RESET_ASKED, 0, _device(request))
-    return {"ok": True}
+    name, _, host = user["email"].partition("@")
+    return {"sentTo": f"{name[:2]}***@{host}"}
 
 
 @app.post("/api/auth/reset")
