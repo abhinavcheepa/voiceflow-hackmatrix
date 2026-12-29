@@ -71,9 +71,9 @@ jobs:
           docker exec site curl -fsS http://localhost:8000/openapi.json > openapi.json
       - name: Strange input to every address must never crash the app
         run: |
-          docker run --rm --network container:site -v "$PWD:/w" -w /w schemathesis/schemathesis:stable --config-file .github/schemathesis.toml run openapi.json --url http://localhost:8000 \
+          docker run --rm --network container:site -e HYPOTHESIS_STORAGE_DIRECTORY=/tmp/h -v "$PWD:/w" -w /w schemathesis/schemathesis:stable --config-file .github/schemathesis.toml run openapi.json --url http://localhost:8000 \
             -H "Authorization: Bearer $TOKEN" --checks not_a_server_error --exclude-path /api/events \
-            --phases coverage,fuzzing --max-examples 15 --workers 4 --request-timeout 20 --max-time 120 --generation-database none
+            --phases coverage,fuzzing --max-examples 15 --workers 4 --request-timeout 20 --request-retries 3 --max-time 120
       - name: Known attacks (SQL, scripts, commands, files) on every address
         if: always()
         run: |
