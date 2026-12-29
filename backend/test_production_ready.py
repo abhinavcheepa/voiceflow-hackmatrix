@@ -370,7 +370,7 @@ def test_whatsapp_logout_that_fails_keeps_the_chats(site, monkeypatch):
 
 def test_a_stranger_learns_nothing_about_the_setup(site):
     assert site.get("/health").json() == {"ok": True}
-    assert set(site.get("/health/ready").json()) == {"ready", "worker", "db"}
+    assert set(site.get("/health/ready").json()) == {"ready", "worker", "db", "checks"}
     assert "self_check" in site.get("/health", headers=_as(TENANT)).json()
 
 

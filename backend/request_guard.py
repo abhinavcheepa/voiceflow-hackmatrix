@@ -89,6 +89,11 @@ def attack(path: str, query: str = "", agent: str = "") -> str | None:
     return next((name for name, shape in _ATTACKS.items() if shape.search(text)), None)
 
 
+# /api/v1/calls and /api/calls are the same today. An answer that must change its shape gets /api/v2/ beside the old
+# one; test_contract.py fails when anything an older app uses disappears.
+VERSION = "/api/v1/"
+
+
 class RequestGuard:
     def __init__(self, app):
         self.app = app
@@ -96,6 +101,8 @@ class RequestGuard:
 
     async def __call__(self, scope, receive, send):
         global _busy
+        if scope.get("path", "").startswith(VERSION):  # here, so that the login check and the firewall see the real address
+            scope = {**scope, "path": "/api/" + scope["path"][len(VERSION):], "raw_path": None}
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         request_id, started, path = secrets.token_hex(6), time.perf_counter(), scope["path"]
@@ -107,6 +114,8 @@ class RequestGuard:
             if message["type"] == "http.response.start":
                 out = MutableHeaders(scope=message)
                 out["X-Request-ID"] = request_id
+                if path.startswith("/api/"):
+                    out["API-Version"] = "1"
                 for name, value in SAFETY.items():
                     out.setdefault(name, value)
                 if path not in ("/docs", "/redoc"):  # development only, their scripts come from elsewhere

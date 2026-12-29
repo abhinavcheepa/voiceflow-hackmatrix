@@ -37,13 +37,17 @@ for _key, _value in list(os.environ.items()):
     if _value == "":
         del os.environ[_key]
 
+import logsafe  # noqa: E402
+
+logsafe.install()  # before anything can write a line
+
 import asyncio  # noqa: E402
 import logging  # noqa: E402
 import math  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
 import time  # noqa: E402
-from datetime import datetime  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
 from typing import Literal  # noqa: E402
 from urllib.parse import urlsplit  # noqa: E402
 
@@ -97,6 +101,10 @@ import admin_link  # noqa: E402
 import billing  # noqa: E402
 import egress  # noqa: E402
 import load  # noqa: E402
+import outbox  # noqa: E402
+import recover  # noqa: E402
+import saga  # noqa: E402
+import watch  # noqa: E402
 import assistant_auth  # noqa: E402
 import auth
 from auth import TokenAuthMiddleware  # noqa: E402
@@ -162,6 +170,11 @@ async def surface_errors(request: Request, call_next):
         detail = f"{e.request.url.host} returned {e.response.status_code}: {e.response.text[:400]}"
         log.warning("%s %s -> %s", request.method, request.url.path, detail)
         return JSONResponse({"detail": detail if auth.check_auth(request) else PLAIN_ERROR}, status_code=502)
+    except OverflowError:  # an id or a limit too big for the database: made up by whoever sent it
+        return JSONResponse({"detail": "Ye number bahut bada hai."}, status_code=422)
+    except db._dbdriver.IntegrityError as e:  # points to something deleted meanwhile, or exists already; nothing was saved
+        log.warning("%s %s refused by the database: %s", request.method, request.url.path, e)
+        return JSONResponse({"detail": "Save nahi hua: ye pehle se maujood hai ya hata diya gaya hai. Page refresh karke dobara koshish karein."}, status_code=409)
     except Exception as e:  # noqa: BLE001
         log.exception("%s %s failed", request.method, request.url.path)
         detail = f"{type(e).__name__}: {e}" if auth.check_auth(request) else PLAIN_ERROR
@@ -170,9 +183,20 @@ async def surface_errors(request: Request, call_next):
 
 app.add_middleware(TokenAuthMiddleware)
 app.add_middleware(request_guard.RequestGuard)
+
+
+def _allowed_origins(listed: str | None, production: bool) -> list[str]:
+    """Other websites that may read this API from a visitor's browser. Our own pages need no entry."""
+    listed = ("" if production else "http://localhost:5174,http://127.0.0.1:5174") if listed is None else listed
+    origins = [o.strip().rstrip("/") for o in listed.split(",") if o.strip()]
+    if "*" in origins:  # with logins allowed, "*" would let any website read a signed-in shop's data
+        log.error("CORS_ORIGINS=* is ignored: name each website")
+    return [o for o in origins if o != "*"]
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:5174,http://127.0.0.1:5174").split(",") if o.strip()],
+    allow_origins=_allowed_origins(os.getenv("CORS_ORIGINS"), auth.IS_PROD),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -461,23 +485,23 @@ def auth_signup(payload: SignupRequest, request: Request, response: Response) ->
     _SIGNUPS[ip] = [*recent, time.time()]
 
     tenant = "t_" + os.urandom(8).hex()
-    db.ensure_tenant_db(tenant)  # brand-new empty workspace for this business
-    pw_hash = auth.hash_passphrase(password)
-
     # Phase 3: when email OTP is configured, create the account UNVERIFIED and email a
     # code — no session until it's confirmed. When OTP is not configured, the account
     # is active immediately (so no one is ever locked out before setup).
     otp_on = mailer.otp_enabled()
-    if not db.create_user(email, username, pw_hash, tenant, verified=0 if otp_on else 1):
-        raise HTTPException(409, detail={"field": "email", "message": "Account pehle se mojood hai"})
+    with saga.steps() as undo:  # a half-made account would answer the next try with "already registered"
+        undo(lambda: db.forget_new_business(tenant))
+        db.ensure_tenant_db(tenant)  # brand-new empty workspace for this business
+        if not db.create_user(email, username, auth.hash_passphrase(password), tenant, verified=0 if otp_on else 1):
+            raise HTTPException(409, detail={"field": "email", "message": "Account pehle se mojood hai"})
+        if otp_on:
+            code = f"{secrets.randbelow(1000000):06d}"
+            db.store_email_otp(email, auth.hash_passphrase(code), int(time.time()) + 600)
+            if not mailer.send_otp(email, code):
+                raise HTTPException(502, detail={"field": "email", "message": "Is email par code nahi ja paya. Email dekh lein aur thodi der baad dobara koshish karein."})
     db.record_usage_event(tenant, "account", "Account banaya", 0, _device(request))
     db.record_visit(_visitor(request), "Sign-up form bhara")
-
     if otp_on:
-        code = f"{secrets.randbelow(1000000):06d}"
-        db.store_email_otp(email, auth.hash_passphrase(code), int(time.time()) + 600)
-        if not mailer.send_otp(email, code):
-            raise HTTPException(502, detail={"field": "email", "message": "Code bhejne mein dikkat. 'Resend' dabayein ya thodi der baad try karein."})
         return {"pendingVerification": True, "email": email}
 
     tok, csrf_tok, ttl = auth.issue_session(tenant, request=request)
@@ -848,6 +872,7 @@ async def startup() -> None:
         b_tok = whatsapp_web.get_bridge_token()
         if b_tok and len(b_tok) < 32:
             raise RuntimeError("FATAL: WA_BRIDGE_TOKEN is too weak (< 32 characters)! Backend refuses to start with an insecure token (fail-closed).")
+    recover.if_asked()
     db.init()
     db.init_platform()  # central users + sessions store for multi-tenant login
     for tenant in db.tenant_ids():  # a login lasts 30 days, too long to wait for a schema upgrade
@@ -901,6 +926,9 @@ async def startup() -> None:
         asyncio.create_task(asterisk_ari.listen())
     asyncio.create_task(voice.warm_up())
     asyncio.create_task(worker.run_forever())
+    asyncio.create_task(worker.backup_daily())
+    asyncio.create_task(outbox.run_forever())
+    asyncio.create_task(watch.run_forever())
 
 
 @app.on_event("shutdown")
@@ -941,7 +969,7 @@ def get_system_info(request: Request) -> dict:
 @app.get("/health/ready")
 async def health_ready() -> dict:
     """Readiness check verifying core subsystems are initialized and responsive."""
-    return {"ready": True, "worker": worker.state().get("running", False), "db": True}
+    return {"ready": True, "worker": worker.state().get("running", False), "db": True, "checks": watch.all_good()}
 
 
 @app.get("/health")
@@ -1340,7 +1368,7 @@ async def run_models_benchmark(request: Request) -> dict:
             continue
         res = await test_model_provider(mid, request)
         results.append({"id": mid, "name": entry["name"], **res})
-    summary = {"ts": datetime.now(timezone.utc).isoformat() if "datetime" in globals() else time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "results": results}
+    summary = {"ts": datetime.now(timezone.utc).isoformat(), "results": results}
     db.set_setting("benchmark:latest", _json.dumps(summary))
     return summary
 
@@ -1458,6 +1486,39 @@ def calls(limit: int = Query(50, ge=1), q: str = "", outcome: str = "",
     return items
 
 
+def _part(name: str, work):
+    """One piece of a screen. A broken piece is left out (null), the rest still shows."""
+    try:
+        return work()
+    except Exception:  # noqa: BLE001
+        log.exception("the %s part of a screen failed", name)
+        return None
+
+
+# What the list on a phone shows; the wide screen has room for the rest.
+_CALL_ON_PHONE = ("id", "name", "intent", "language", "outcome")
+
+
+@app.get("/api/screens/dashboard")
+def dashboard_screen(request: Request, view: Literal["web", "phone"] = "web",
+                     tenant_id: str = Depends(auth.require_principal)) -> dict:
+    """The first screen in one answer instead of six: a phone far from the server waits once, not six times."""
+    is_owner = db.current_tenant() == "default"
+
+    def recent() -> list[dict]:
+        rows = db.get_calls(5, tenant_id=tenant_id)
+        return [{k: r[k] for k in (_CALL_ON_PHONE if view == "phone" else (*_CALL_ON_PHONE, "duration", "time"))} for r in rows]
+
+    return {
+        "stats": _part("stats", stats),
+        "hours": _part("hours", lambda: calls_by_hour(tenant_id)),
+        "languages": _part("languages", languages),
+        "calls": _part("calls", recent),
+        "isMainOwner": is_owner,
+        "health": _part("health", lambda: health(request)) if is_owner else None,
+    }
+
+
 @app.get("/api/calls/{call_id}")
 def call_detail(call_id: str, tenant_id: str = Depends(auth.require_principal)) -> dict:
     item = db.get_call_by_id(call_id, tenant_id=tenant_id)
@@ -1507,7 +1568,7 @@ def calls_by_hour(tenant_id: str = Depends(auth.require_principal)) -> list[dict
 
 @app.get("/api/languages")
 def languages() -> list[dict]:
-    return db.get_languages()
+    return load.once(("languages", db.current_db_path()), db.get_languages)
 
 
 @app.get("/api/conversations")
@@ -2960,8 +3021,8 @@ async def admin_live(rest: str, request: Request) -> Response:
 
 @app.get("/api/admin/latency", dependencies=[Depends(_admin_panel_only)])
 def admin_latency() -> dict:
-    """How fast each part of the server answers, slowest first."""
-    return request_guard.report()
+    """How fast each part of the server answers, slowest first, and what the robot found."""
+    return {**request_guard.report(), "checks": watch.report()}
 
 
 # --- stock management ---------------------------------------------------
@@ -3563,6 +3624,8 @@ async def phone_answer(request: Request) -> Response:
                                       request.headers.get("x-plivo-signature-v3-nonce", ""),
                                       request.headers.get("x-plivo-signature-ma-v3", "")):
         raise HTTPException(403, "Bad signature")
+    if not db.webhook_is_new("plivo", request.headers["x-plivo-signature-v3-nonce"]):
+        raise HTTPException(409, "Already answered")
 
     def answer(xml: str, why: str) -> Response:
         log.info("phone call %s: %s", form.get("CallUUID"), why)
@@ -3637,6 +3700,9 @@ async def webhook(request: Request, x_vapi_secret: str | None = Header(default=N
 
     msg = (await request.json()).get("message", {})
     kind = msg.get("type")
+    sent = msg.get("timestamp")  # milliseconds. A report is saved under its call, so a late one does no harm.
+    if kind != "end-of-call-report" and isinstance(sent, (int, float)) and abs(time.time() - sent / 1000) > 300:
+        raise HTTPException(409, "This message is too old")
 
     # Inbound call arrives from our own SIP trunk; tell Vapi how to behave.
     if kind == "assistant-request":
@@ -3722,7 +3788,6 @@ def _save_report(msg: dict) -> None:
     caller_phone = _caller(call)
     call_outcome = structured.get("outcome") or OUTCOME_BY_REASON.get(msg.get("endedReason", ""), "Answered")
     events.broadcast("call_update", {"callId": call.get("id", ""), "phone": caller_phone, "status": "ended", "outcome": call_outcome})
-    push.notify("Call Completed", f"Call with {caller_phone} ({call_outcome})", {"url": "/app/calls"}, tag="call")
 
 
 def _run_tools(msg: dict) -> list[dict]:

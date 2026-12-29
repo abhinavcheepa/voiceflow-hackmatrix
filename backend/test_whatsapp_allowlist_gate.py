@@ -35,8 +35,6 @@ def clean_gate_state(monkeypatch, tmp_path):
     monkeypatch.setenv("AUTO_REPLY_MODE", "allowlist")
     monkeypatch.setenv("TYPING_DELAY_MIN", "0")
     monkeypatch.setenv("TYPING_DELAY_MAX", "0")
-    whatsapp.push.configured = lambda: False
-    whatsapp.push.notify = lambda *args, **kwargs: 0
     whatsapp.rate_limiter.reset()
 
 

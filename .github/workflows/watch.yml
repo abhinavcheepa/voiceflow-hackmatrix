@@ -1,0 +1,19 @@
+name: Look at the live site
+
+# Four times a day and not more: every look wakes the sleeping site, and its free hours are limited.
+# When it fails, GitHub e-mails the owner. GitHub stops the timer after 60 days without a commit.
+on:
+  schedule:
+    - cron: "17 2,7,12,17 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/look_from_outside.py https://voiceguru-ai.up.railway.app

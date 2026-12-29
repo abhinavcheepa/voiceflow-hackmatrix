@@ -1583,7 +1583,11 @@ async def clone(name: str, samples: list[tuple[str, bytes, str]],
         gender_ = "male" if gender_ == "male" else "female"
         old = _saved_clone()
         vid = await _sarvam_clone([data for _, data, _ in samples], gender_)
-        db.set_setting(SARVAM_CLONE_KEY, json.dumps({"id": vid, "name": name, "gender": gender_}))
+        try:
+            db.set_setting(SARVAM_CLONE_KEY, json.dumps({"id": vid, "name": name, "gender": gender_}))
+        except BaseException:  # nobody could use it, and it would hold one of the 50 places for good
+            await _sarvam_forget(_sarvam_clone_id(vid))
+            raise
         if old:
             on_voice_removed(old["id"])
             await _sarvam_forget(_sarvam_clone_id(old["id"]))

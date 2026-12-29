@@ -232,7 +232,7 @@ client.on("qr", async (qr) => {
     pairingRequested = true;
     try {
       state.pairingCode = await client.requestPairingCode(pendingPairPhone);
-      console.log(`\nPairing code for +${pendingPairPhone}: ${state.pairingCode}\n`);
+      console.log("Pairing code ready: it is shown in the app.");  // whoever has the code can link this WhatsApp
     } catch (e) {
       pairingRequested = false;
       state.pairingError = e.message;

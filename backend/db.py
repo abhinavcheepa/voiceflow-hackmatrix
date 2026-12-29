@@ -9,6 +9,7 @@ import logging
 import os
 import shutil
 import sqlite3
+import time
 from collections.abc import Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -133,11 +134,34 @@ def ensure_tenant_db(tenant_id: str) -> str:
     return path
 
 
+def forget_new_business(tenant_id: str) -> None:
+    """Undo a sign-up that could not be finished. Never for a business that already logged in once."""
+    with _platform_connect() as conn:
+        user = conn.execute("SELECT email FROM users WHERE tenant_id = ?", (tenant_id,)).fetchone()
+        if conn.execute("SELECT 1 FROM auth_sessions WHERE tenant_id = ?", (tenant_id,)).fetchone():
+            raise RuntimeError("this business is in use")
+        if user:
+            conn.execute("DELETE FROM email_otps WHERE email = ?", (user["email"],))
+            conn.execute("DELETE FROM users WHERE tenant_id = ?", (tenant_id,))
+    for end in ("", "-wal", "-shm"):
+        try:
+            os.remove(tenant_db_path(tenant_id) + end)
+        except FileNotFoundError:
+            pass
+
+
 def tenant_ids() -> list[str]:
     """Every signed-up business that has its own workspace file."""
     if not os.path.isdir(_TENANTS_DIR):
         return []
     return sorted(f[:-3] for f in os.listdir(_TENANTS_DIR) if f.endswith(".db"))
+
+
+def backups() -> list[str]:
+    """The folders of the daily copies, oldest first."""
+    root = os.path.join(os.path.dirname(DB_PATH) or ".", "backups")
+    days = sorted(d for d in os.listdir(root) if _re.fullmatch(r"\d{4}-\d{2}-\d{2}", d)) if os.path.isdir(root) else []
+    return [os.path.join(root, d) for d in days]
 
 
 def backup_all(keep: int = 7) -> str:
@@ -166,9 +190,8 @@ def backup_all(keep: int = 7) -> str:
         if result[0] != "ok":
             raise RuntimeError(f"backup of {os.path.basename(path)} is damaged: {result[0]}")
     os.rename(partial, folder)
-    days = sorted(d for d in os.listdir(root) if _re.fullmatch(r"\d{4}-\d{2}-\d{2}", d))
-    for old in days[:-keep]:
-        shutil.rmtree(os.path.join(root, old), ignore_errors=True)
+    for old in backups()[:-keep]:
+        shutil.rmtree(old, ignore_errors=True)
     return folder
 
 
@@ -176,6 +199,10 @@ def backup_all(keep: int = 7) -> str:
 PLATFORM_DB_PATH = os.path.join(os.path.dirname(DB_PATH) or ".", "platform.db")
 
 _PLATFORM_SCHEMA = """
+CREATE TABLE IF NOT EXISTS webhook_seen (
+    id       TEXT PRIMARY KEY,
+    first_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS users (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     email         TEXT NOT NULL UNIQUE,
@@ -280,6 +307,16 @@ def _platform_connect():
         conn.commit()
     finally:
         conn.close()
+
+
+def webhook_is_new(sender: str, message_id: str, retry_seconds: int = 30) -> bool:
+    """False when this signed message was already used. The sender's own quick retry of it still passes."""
+    now, key = time.time(), f"{sender}:{message_id}"[:200]
+    with _platform_connect() as conn:
+        conn.execute("DELETE FROM webhook_seen WHERE first_at < ?", (now - 180 * 86400,))
+        conn.execute("INSERT OR IGNORE INTO webhook_seen VALUES (?, ?)", (key, now))
+        first = conn.execute("SELECT first_at FROM webhook_seen WHERE id = ?", (key,)).fetchone()[0]
+    return now - first <= retry_seconds
 
 
 def init_platform() -> None:
@@ -653,6 +690,41 @@ def record_usage_event(tenant_id: str, kind: str, feature: str, credits: int = 0
                                  (min(over, credits), tenant_id))
     except _dbdriver.Error as e:
         log.warning("usage event not saved: %s", e)
+
+
+def books() -> list[str]:
+    """Compare what two places say about the same thing in the last 7 days. Returns what does not agree."""
+    now, wrong = datetime.now(timezone.utc), []
+    first = (now + timedelta(minutes=330) - timedelta(days=6)).strftime("%Y-%m-%d")
+    since = _ist_midnight(first)
+    calls_since = max(since, "2026-12-26")  # calls were free before
+    with _platform_connect() as conn:
+        conn.execute("BEGIN")  # both lists as they are at one moment
+        log_, counted = ({tuple(r) for r in conn.execute(ask, (start,))} for ask, start in (
+            (f"SELECT tenant_id, {_IST_DAY}, kind, COUNT(*), SUM(credits) FROM usage_events WHERE ts >= ? GROUP BY 1, 2, 3", since),
+            ("SELECT tenant_id, day, kind, n, credits FROM usage_by_day WHERE n > 0 AND day >= ?", first)))
+        charged = {(r[0], r[1]): (r[2], r[3]) for r in conn.execute(
+            "SELECT tenant_id, kind, COUNT(*), SUM(credits) FROM usage_events WHERE kind IN ('call', 'minutes') AND ts >= ? GROUP BY 1, 2", (calls_since,))}
+        shops = {r[0] for r in conn.execute("SELECT tenant_id FROM users WHERE tenant_id != 'default'")}
+    if differ := len({row[:3] for row in log_ ^ counted}):
+        wrong.append(f"Kharch ki list aur roz ka jod {differ} jagah alag hai")
+    have = set(tenant_ids())
+    if lost := len(shops - have):
+        wrong.append(f"{lost} dukaan ka data file nahi mila")
+    for shop in sorted(shops & have):
+        with business(shop), connect() as conn:
+            calls, minutes = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM((duration_sec + 59) / 60), 0) FROM calls WHERE status = 'ended' AND started_at >= ? "
+                "AND (id LIKE 'WEB-%' OR id LIKE 'TEL-%')", (calls_since,)).fetchone()  # other calls run at Vapi, at its price
+            bills = conn.execute("SELECT COUNT(*) FROM bills b WHERE EXISTS (SELECT 1 FROM bill_items WHERE bill_id = b.id) AND "
+                                 "ABS(total - (SELECT SUM(amount) FROM bill_items WHERE bill_id = b.id)) > 0.01").fetchone()[0]
+        (paid, first_minutes), (_, more) = charged.get((shop, "call"), (0, 0)), charged.get((shop, "minutes"), (0, 0))
+        # A deleted call leaves more charges than calls: fine. A minute per call is lost or won by rounding.
+        if calls > paid or (minutes - calls) * CREDITS_PER_MINUTE > first_minutes + more:
+            wrong.append(f"{shop}: {calls} call ({minutes} minute), par credits {first_minutes + more} hi kate")
+        if bills:
+            wrong.append(f"{shop}: {bills} bill ka total uske saamaan se alag hai")
+    return wrong
 
 
 def activity_log(tenant_id: str, rows: int = 100) -> list[dict]:
@@ -1228,8 +1300,13 @@ def connect():
     try:
         yield conn
         conn.commit()
+        if conn.total_changes:
+            just_changed.add(current_db_path())
     finally:
         conn.close()
+
+
+just_changed: set[str] = set()  # database files saved to since outbox.py last looked
 
 
 def fmt_duration(seconds: int) -> str:
@@ -1555,6 +1632,55 @@ def _migrate(conn) -> None:
         current_version = 10
 
 
+# Every saved change of these tables also writes a row to `changes`, inside the same transaction: either both
+# are there or neither, so a crash loses no news. outbox.py passes the rows on and then deletes them.
+# table -> the part of the API that shows it (None: the chat page has its own live events)
+CHANGES_SHOWN_IN = {"bookings": "bookings", "bills": "bills", "stock": "stock", "contacts": "contacts", "campaigns": "campaigns",
+                    "agents": "agents", "learned_answers": "learned", "calls": "calls", "messages": None}
+_CHANGE_ROW = ("CREATE TRIGGER IF NOT EXISTS changes_{table}_{op} AFTER {event} ON {table} {when} BEGIN "
+               "INSERT INTO changes (tbl, row_id, op, at) VALUES ('{table}', {side}.id, '{op}', strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')); END")
+
+
+def _watch_changes(conn) -> None:
+    """After _migrate: rebuilding a table there drops its triggers."""
+    conn.execute("""CREATE TABLE IF NOT EXISTS changes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL, row_id TEXT NOT NULL, op TEXT NOT NULL,
+        at TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0)""")
+    came_in = "NEW.sender = 'them' AND NEW.imported = 0"
+    for table in CHANGES_SHOWN_IN:
+        if table == "messages":  # only what a customer writes is news for the phone
+            events = [("new", "INSERT", f"WHEN {came_in}"), ("live", "UPDATE OF imported", f"WHEN {came_in} AND OLD.imported = 1")]
+        else:
+            events = [("new", "INSERT", ""), ("changed", "UPDATE", ""), ("gone", "DELETE", "")]
+        if table == "calls":  # once per call; its summary changes the row again later
+            events.append(("ended", "UPDATE OF status", "WHEN NEW.status = 'ended' AND OLD.status != 'ended'"))
+        for op, event, when in events:
+            conn.execute(_CHANGE_ROW.format(table=table, op=op, event=event, when=when, side="OLD" if op == "gone" else "NEW"))
+
+
+def pending_changes(limit: int = 500) -> list[dict]:
+    with connect() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM changes ORDER BY id LIMIT ?", (limit,))]
+
+
+def changes_done(delivered: list[int], again: list[int] = ()) -> None:
+    with connect() as conn:
+        conn.executemany("DELETE FROM changes WHERE id = ?", [(i,) for i in delivered])
+        conn.executemany("UPDATE changes SET tries = tries + 1 WHERE id = ?", [(i,) for i in again])
+
+
+def change_news(table: str, row_id: str) -> dict | None:
+    """What the owner's phone should say about this row."""
+    ask = {
+        "bookings": "SELECT name, phone, item, when_text, escalated FROM bookings WHERE id = ?",
+        "calls": "SELECT name, phone, outcome, status FROM calls WHERE id = ?",
+        "messages": "SELECT v.name, v.phone, m.body FROM messages m JOIN conversations v ON v.id = m.conversation_id WHERE m.id = ?",
+    }[table]
+    with connect() as conn:
+        row = conn.execute(ask, (row_id,)).fetchone()
+    return dict(row) if row else None
+
+
 def init(path: str | None = None) -> None:
     # Use isolation_level=None with BEGIN IMMEDIATE to serialize concurrent startup
     raw_conn = _open(path or DB_PATH, timeout=10, isolation_level=None)
@@ -1566,6 +1692,7 @@ def init(path: str | None = None) -> None:
     raw_conn.execute("BEGIN IMMEDIATE")
     try:
         _migrate(raw_conn)
+        _watch_changes(raw_conn)
         raw_conn.execute("COMMIT")
     except Exception:
         raw_conn.execute("ROLLBACK")
@@ -2194,6 +2321,12 @@ def import_whatsapp_history(threads: list[dict]) -> int:
     """Commit bridge history in batches. Only a live delivery may claim a reply."""
     inserted, _ = import_whatsapp_history_detailed(threads)
     return inserted
+
+
+def has_live_message(wa_id: str) -> bool:
+    """Whether this WhatsApp message already arrived live. One known only from the imported history has not."""
+    with connect() as conn:
+        return bool(conn.execute("SELECT 1 FROM messages WHERE wa_id = ? AND imported = 0", (wa_id,)).fetchone())
 
 
 def add_message(phone: str, sender: str, kind: str, body: str, seconds: int | None = None,
@@ -3557,26 +3690,30 @@ def search_stock(query: str, agent_id: int | None = None) -> list[dict]:
     return [_stock_row(r) for r in rows]
 
 
+def _move_stock(conn, stock_id: int, entry_type: str, quantity: float, notes: str | None) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "INSERT INTO stock_entries (stock_id, entry_type, quantity, notes, created_at) VALUES (?,?,?,?,?)",
+        (stock_id, entry_type, quantity, notes, now),
+    )
+    # Update running total
+    if entry_type == "in":
+        conn.execute("UPDATE stock SET quantity = quantity + ?, updated_at = ? WHERE id = ?",
+                     (quantity, now, stock_id))
+    elif entry_type == "out":
+        conn.execute("UPDATE stock SET quantity = quantity - ?, updated_at = ? WHERE id = ?",
+                     (quantity, now, stock_id))
+    else:  # adjust — set absolute
+        conn.execute("UPDATE stock SET quantity = ?, updated_at = ? WHERE id = ?",
+                     (quantity, now, stock_id))
+
+
 def add_stock_entry(stock_id: int, entry_type: str, quantity: float,
                     notes: str | None = None) -> dict:
     """Record a stock movement and update the running total."""
-    now = datetime.now(timezone.utc).isoformat()
     with connect() as conn:
-        conn.execute(
-            "INSERT INTO stock_entries (stock_id, entry_type, quantity, notes, created_at) VALUES (?,?,?,?,?)",
-            (stock_id, entry_type, quantity, notes, now),
-        )
-        # Update running total
-        if entry_type == "in":
-            conn.execute("UPDATE stock SET quantity = quantity + ?, updated_at = ? WHERE id = ?",
-                         (quantity, now, stock_id))
-        elif entry_type == "out":
-            conn.execute("UPDATE stock SET quantity = quantity - ?, updated_at = ? WHERE id = ?",
-                         (quantity, now, stock_id))
-        else:  # adjust — set absolute
-            conn.execute("UPDATE stock SET quantity = ?, updated_at = ? WHERE id = ?",
-                         (quantity, now, stock_id))
-        item = get_stock_item(stock_id)
+        _move_stock(conn, stock_id, entry_type, quantity, notes)
+    item = get_stock_item(stock_id)  # after the save, or it still shows the old total
     return {"id": stock_id, "entry": entry_type, "quantity": quantity,
             "newQuantity": item["quantity"] if item else quantity}
 
@@ -3638,12 +3775,8 @@ def add_bill_item(bill_id: int, item_name: str, quantity: float, rate: float,
                WHERE id = ?""",
             (bill_id, bill_id, bill_id, bill_id),
         )
-    # Deduct from stock if linked
-    if stock_id:
-        try:
-            add_stock_entry(stock_id, "out", quantity, notes=f"Bill item: {item_name}")
-        except Exception:
-            pass  # stock deduction is best-effort
+        if stock_id:  # same transaction: never a sold item that is still in stock, nor the other way round
+            _move_stock(conn, stock_id, "out", quantity, f"Bill item: {item_name}")
     return {"itemName": item_name, "quantity": quantity, "rate": rate,
             "gst": gst, "amount": amount}
 
@@ -3983,6 +4116,20 @@ def claim_next_job() -> dict | None:
     result = dict(job)
     result["payload"] = json.loads(result["payload"])
     return result
+
+
+def oldest_waiting() -> dict[str, str]:
+    """What this shop still waits for although it should be done, and since when."""
+    now = datetime.now(timezone.utc)
+    asks = {"phone par khabar": ("SELECT MIN(at) FROM changes WHERE at <= ?", now)}
+    if get_setting("automation_enabled", "on") == "on":  # switched off by the shop: nothing is late
+        asks["reminder"] = ("SELECT MIN(run_at) FROM scheduled_jobs WHERE status IN ('pending', 'running') AND run_at <= ?", now)
+        if auto_reply_global():
+            asks["WhatsApp ka jawab"] = ("SELECT MIN(created_at) FROM messages WHERE needs_reply = 1 AND sender = 'them' AND created_at >= ?",
+                                         now - timedelta(days=1))
+    with connect() as conn:
+        found = {what: conn.execute(ask, (when.isoformat(),)).fetchone()[0] for what, (ask, when) in asks.items()}
+    return {what: since for what, since in found.items() if since}
 
 
 def recover_stuck_jobs(max_attempts: int = 3, timeout_minutes: int = 5) -> int:

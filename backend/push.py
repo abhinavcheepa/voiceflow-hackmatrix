@@ -50,8 +50,8 @@ def unsubscribe(endpoint: str) -> None:
 
 # --- sending ----------------------------------------------------------------
 
-def notify(title: str, body: str, data: dict | None = None, tag: str = "") -> int:
-    """Push a notification to every registered subscription.
+def notify(title: str, body: str, data: dict | None = None, tag: str = "", must_arrive: bool = False) -> int:
+    """Push a notification to every registered subscription. `must_arrive`: raise when a phone could not be reached.
 
     Returns the number of successfully delivered pushes. Failed subscriptions
     (404/410) are deleted automatically.
@@ -77,7 +77,7 @@ def notify(title: str, body: str, data: dict | None = None, tag: str = "") -> in
         "tag": tag,
     })
 
-    sent = 0
+    sent, problem = 0, None
     for row in subs:
         try:
             sub_info = json.loads(row["subscription_json"])
@@ -98,9 +98,13 @@ def notify(title: str, body: str, data: dict | None = None, tag: str = "") -> in
                 db.delete_push_subscription(row["endpoint"])
             else:
                 log.warning("push failed for %s…: %s", row["endpoint"][:60], e)
+                problem = e
         except Exception as e:  # noqa: BLE001
             log.warning("push error: %s", e)
+            problem = e
 
+    if must_arrive and problem:
+        raise RuntimeError("a phone could not be reached") from problem
     return sent
 
 

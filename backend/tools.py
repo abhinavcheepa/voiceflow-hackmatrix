@@ -16,6 +16,7 @@ import logging
 import re
 
 import db
+import saga
 
 log = logging.getLogger("voiceflow.tools")
 
@@ -255,13 +256,16 @@ def _create_bill(args: dict, ctx: dict) -> str:
         agent_id=ctx.get("agent_id"),
         channel=ctx.get("channel", "call"),
     )
-    ctx["_active_bill_id"] = bill["id"]
 
     # Rule (b): A spoken total is enough: creates or updates draft with total and one line item.
     if total > 0:
         desc = item_name or ("Stationery included" if "stationery" in item_name.lower() else "Bill item")
-        db.add_bill_item(bill["id"], desc, quantity=1, rate=total, gst_percent=0)
-        db.finalize_bill(bill["id"])
+        with saga.steps() as undo:  # no empty bill is left behind
+            undo(lambda: db.delete_bill(bill["id"]))
+            db.add_bill_item(bill["id"], desc, quantity=1, rate=total, gst_percent=0)
+            db.finalize_bill(bill["id"])
+    ctx["_active_bill_id"] = bill["id"]
+    if total > 0:
         return f"Bill {bill['billNumber']} created for {db.money(total)} ({desc})" + (f" for {name}" if name else "") + "."
 
     return (

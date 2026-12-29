@@ -27,11 +27,21 @@ jobs:
         with:
           node-version: "22"
       - run: docker build -t app ./backend
-      - name: Server libraries
-        # GHSA-rr9w-vmjp-9cg9 has no fix yet; it is in Pillow's ImageMath, which we never call.
+      # SBOM: the full list of what is inside, kept with the run. A package found bad later can be looked up here.
+      - name: List every library
         run: |
           docker run --rm app pip freeze > installed.txt
-          pipx run pip-audit -r installed.txt --no-deps --disable-pip --ignore-vuln GHSA-rr9w-vmjp-9cg9
+          docker run --rm app dpkg-query -W -f '${Package} ${Version}\n' > sbom-system.txt
+          pipx run pip-audit -r installed.txt --no-deps --disable-pip -f cyclonedx-json -o sbom-server.json || true
+          (cd wa-bridge && npm sbom --package-lock-only --omit=dev --sbom-format cyclonedx) > sbom-whatsapp.json
+          test -s sbom-server.json && test -s sbom-whatsapp.json && test -s sbom-system.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: sbom-*
+      - name: Server libraries
+        # GHSA-rr9w-vmjp-9cg9 has no fix yet; it is in Pillow's ImageMath, which we never call.
+        run: pipx run pip-audit -r installed.txt --no-deps --disable-pip --ignore-vuln GHSA-rr9w-vmjp-9cg9
       - name: WhatsApp bridge libraries
         if: always()
         # shortcut: only critical ones fail the run, the rest wait for a newer whatsapp-web.js than our patched 1.34.7.
@@ -43,3 +53,33 @@ jobs:
           docker run -d --name site -p 8000:8000 -e ENV=development -e DB_PATH=/tmp/voiceflow.db app
           curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://localhost:8000/health/ready
           docker run --rm --network host ghcr.io/zaproxy/zaproxy:stable zap-baseline.py -t http://localhost:8000/ -I
+
+  # DAST with real attacks, signed in as the owner, on a throwaway copy with an empty database: our staging.
+  attack-a-copy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      TOKEN: only-for-this-throwaway-copy-0123456789
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build --build-arg LIGHT=1 -t app ./backend
+      # On an inside-only network the copy cannot reach the internet, whatever the attacks make it do.
+      - run: |
+          docker network create --internal closed
+          docker run -d --name site --network closed -e ENV=development -e DB_PATH=/tmp/voiceflow.db -e API_TOKEN=$TOKEN app
+          docker exec site curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://localhost:8000/health/ready
+          docker exec site curl -fsS http://localhost:8000/openapi.json > openapi.json
+      - name: Strange input to every address must never crash the app
+        run: |
+          docker run --rm --network container:site -v "$PWD:/w" -w /w schemathesis/schemathesis:stable --config-file .github/schemathesis.toml run openapi.json --url http://localhost:8000 \
+            -H "Authorization: Bearer $TOKEN" --checks not_a_server_error --exclude-path /api/events \
+            --phases coverage,fuzzing --max-examples 15 --workers 4 --request-timeout 20 --max-time 420
+      - name: Known attacks (SQL, scripts, commands, files) on every address
+        if: always()
+        run: |
+          mkdir zap && cp openapi.json zap/ && chmod -R 777 zap
+          printf '%s\tFAIL\n' 6 7 40012 40014 40018 40024 90019 90020 90023 90035 > zap/rules.conf
+          docker run --rm --network container:site -v "$PWD/zap:/zap/wrk" -e ZAP_AUTH_HEADER_VALUE="Bearer $TOKEN" \
+            ghcr.io/zaproxy/zaproxy:stable zap-api-scan.py -t http://localhost:8000/openapi.json -f openapi -c rules.conf -I -T 25
+      - if: failure()
+        run: docker logs --tail 80 site

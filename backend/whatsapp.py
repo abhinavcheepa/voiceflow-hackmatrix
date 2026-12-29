@@ -14,15 +14,15 @@ import logging
 import os
 import random
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
 import brain
 import db
+import load
 import events
 import kb
-import push
 import voice
 import whatsapp_web
 
@@ -230,6 +230,7 @@ def parse(payload: dict) -> list[dict]:
                 caption = (image_info or {}).get("caption", "") if isinstance(image_info, dict) else ""
                 out.append({
                     "id": m.get("id"),
+                    "at": _sent_at(m.get("timestamp")),
                     "from": m.get("from", ""),
                     "name": names.get(m.get("from", "")),
                     "type": m_type,
@@ -238,6 +239,19 @@ def parse(payload: dict) -> list[dict]:
                     "image": image_info,
                 })
     return out
+
+
+def _sent_at(seconds) -> str | None:
+    """Meta writes the time as text, in seconds since 1970."""
+    try:
+        return datetime.fromtimestamp(int(seconds), timezone.utc).isoformat()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _too_old(at: str | None) -> bool:
+    """A message sent again a day later (or by somebody who recorded it) is kept, but gets no answer."""
+    return bool(at) and datetime.now(timezone.utc) - db._parse(at).astimezone(timezone.utc) > timedelta(hours=24)
 
 
 async def handle(message: dict) -> None:
@@ -251,6 +265,9 @@ async def handle(message: dict) -> None:
     is_voice = message["type"] in ("audio", "voice")
     is_image = message["type"] == "image"
     wa_id = message.get("id")
+    if wa_id and db.has_live_message(wa_id):  # before a voice note or picture costs money a second time
+        log.info("[whatsapp:trace] duplicate message %s from %s ignored", wa_id, db.mask_phone(sender))
+        return
 
     try:
         if is_voice:
@@ -330,6 +347,8 @@ async def handle(message: dict) -> None:
 
         # Central Gate evaluation (DEFAULT DENY)
         dec = db.may_auto_reply(phone=sender, is_group=is_group_or_broadcast)
+        if dec.allowed and _too_old(message.get("at")):
+            dec = db.AutoReplyDecision(False, "message is more than a day old")
 
         # Check for opt-out / STOP keywords (ISSUE-15)
         import opt_out
@@ -392,7 +411,6 @@ async def handle(message: dict) -> None:
             return
 
         events.broadcast("message_update", {"phone": sender, "direction": "them", "name": name})
-        push.notify(f"WhatsApp from {name or db.mask_phone(sender)}", incoming[:100], {"url": f"/app/whatsapp?phone={sender}"}, tag=f"wa-{sender}")
 
         if not dec.allowed:
             log.warning("[whatsapp:trace] handle() decision: auto-reply blocked (%s) for %s — stored only", dec.reason, db.mask_phone(sender))
@@ -696,12 +714,13 @@ async def sweep_forever() -> None:
     """
     while True:
         await asyncio.sleep(SWEEP_SECONDS)
-        try:
-            if not db.auto_reply_global() or db.get_setting("automation_enabled", "on") != "on":
-                continue
-            await answer_pending()
-        except Exception as e:  # noqa: BLE001 - the sweep must never die
-            log.warning("reply sweep failed: %s", describe(e))
+        for tenant in ("default", *db.tenant_ids()):
+            try:
+                with db.business(tenant):
+                    if await load.slow(db.pending_replies):  # in a thread: all shops together would hold up a live call
+                        await answer_pending()
+            except Exception as e:  # noqa: BLE001 - the sweep must never die
+                log.warning("reply sweep failed: %s", describe(e))
 
 
 def _estimate_seconds(text: str) -> int:

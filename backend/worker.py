@@ -20,7 +20,7 @@ import asyncio
 import logging
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import db
 import events
@@ -67,9 +67,11 @@ def schedule(job_type: str, payload: dict, delay_seconds: int = 0,
              run_at: str | None = None) -> int:
     """Enqueue a job. Returns the job ID."""
     if run_at is None:
-        from datetime import timedelta
         run_at = (datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)).isoformat()
     return db.add_job(job_type, payload, run_at)
+
+
+TOO_LATE = timedelta(days=1)  # "in an hour" said days later, after the app was off, only confuses
 
 
 async def _process_job(job: dict) -> None:
@@ -111,6 +113,9 @@ async def _process_job(job: dict) -> None:
 
         elif job_type == "reminder":
             import push
+            if job.get("run_at", "9") < (datetime.now(timezone.utc) - TOO_LATE).isoformat():
+                db.complete_job(job["id"], "failed", "more than a day late, not sent")
+                return
             push.notify("Reminder", payload.get("text", "Scheduled reminder"),
                         {"url": payload.get("url", "/app")}, tag="reminder")
 
@@ -136,13 +141,29 @@ def _backup_and_tidy() -> str:
 
 
 async def backup_daily() -> None:
-    """The only background job of the hosted site (serve.py): a copy of every database, once a day."""
+    """A copy of every database, once a day. Looks every hour, so a failed one is tried again."""
     while True:
         try:
             await load.slow(_backup_and_tidy)
         except Exception as e:  # noqa: BLE001
             log.error("daily backup failed: %s", e)
         await asyncio.sleep(3600)
+
+
+def _next_job() -> dict | None:
+    # Crash recovery: revert orphaned jobs stuck in 'running' for >5 min
+    recovered = db.recover_stuck_jobs(max_attempts=3, timeout_minutes=5)
+    if recovered > 0:
+        log.warning("recovered %d stuck job(s) back to pending", recovered)
+    # Atomically claim one pending job whose run_at has passed.
+    return db.claim_next_job() if automation_enabled() else None
+
+
+async def _work_off() -> None:
+    """Everything that is due in the active shop. Looked up in a thread: all shops together would hold up a live call."""
+    while job := await load.slow(_next_job):
+        _state["last_activity"] = datetime.now(timezone.utc).isoformat()
+        await _process_job(job)
 
 
 async def run_forever() -> None:
@@ -170,22 +191,14 @@ async def run_forever() -> None:
                     except Exception as pe:
                         log.warning("[privacy] daily purge error: %s", pe)
 
-                if _state.get("last_backup_date") != now_date:
-                    _state["last_backup_date"] = now_date  # a failed one is retried after a restart or tomorrow
-                    log.info("daily backup saved in %s", await load.slow(_backup_and_tidy))
-
-                # Crash recovery: revert orphaned jobs stuck in 'running' for >5 min
-                recovered = db.recover_stuck_jobs(max_attempts=3, timeout_minutes=5)
-                if recovered > 0:
-                    log.warning("recovered %d stuck job(s) back to pending", recovered)
-
-                if automation_enabled():
-                    # Atomically claim one pending job whose run_at has passed.
-                    job = db.claim_next_job()
-                    if job:
-                        _state["last_activity"] = datetime.now(timezone.utc).isoformat()
-                        await _process_job(job)
-                        continue  # check for more immediately
+                # shortcut: opens every shop's file each round (4 ms each), keep the next due time in platform.db beyond ~500 shops
+                for tenant in ("default", *db.tenant_ids()):
+                    try:
+                        with db.business(tenant):
+                            await _work_off()
+                    except Exception as e:  # noqa: BLE001 - the other shops still get their turn
+                        log.warning("jobs of %s not done: %s", tenant, e)
+                        _state["last_error"] = str(e)[:200]
             except Exception as e:  # noqa: BLE001
                 log.warning("worker tick failed: %s", e)
                 _state["last_error"] = str(e)[:200]
