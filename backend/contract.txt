@@ -102,6 +102,7 @@ POST /api/bulk
 POST /api/business/profile
 POST /api/calls/outbound
 POST /api/campaigns
+POST /api/campaigns/read-list
 POST /api/campaigns/{campaign_id}/start
 POST /api/campaigns/{campaign_id}/stop
 POST /api/customer-accounts/{account_id}/approve
@@ -115,6 +116,8 @@ POST /api/models/benchmark
 POST /api/models/switch
 POST /api/models/{model_id:path}/test
 POST /api/phone/answer
+POST /api/phone/outgoing
+POST /api/phone/over
 POST /api/push/subscribe
 POST /api/push/test
 POST /api/push/unsubscribe
@@ -152,6 +155,7 @@ PUT /api/admin/users/{tenant}/engine
 PUT /api/admin/users/{tenant}/two-step-off
 PUT /api/agents/{agent_id}
 PUT /api/agents/{agent_id}/answers-calls
+PUT /api/campaigns/{campaign_id}/targets/{target_id}
 PUT /api/contacts/{contact_id}
 PUT /api/conversations/{phone}/auto-reply
 PUT /api/learned/{learned_id}
@@ -295,6 +299,7 @@ shop bookings.tenant_id
 shop bookings.when_text
 shop calls.agent_id
 shop calls.caller_key
+shop calls.campaign
 shop calls.duration_sec
 shop calls.id
 shop calls.intent
@@ -316,12 +321,16 @@ shop campaign_targets.campaign_id
 shop campaign_targets.error
 shop campaign_targets.id
 shop campaign_targets.name
+shop campaign_targets.note
 shop campaign_targets.phone
 shop campaign_targets.status
 shop campaigns.agent_id
+shop campaigns.consent_at
 shop campaigns.created_at
 shop campaigns.id
 shop campaigns.name
+shop campaigns.purpose
+shop campaigns.reason
 shop campaigns.status
 shop campaigns.tenant_id
 shop changes.at
@@ -433,6 +442,8 @@ shop messages.reply_status
 shop messages.seconds
 shop messages.sender
 shop messages.wa_id
+shop no_calls.created_at
+shop no_calls.phone
 shop opt_outs.created_at
 shop opt_outs.phone
 shop opt_outs.reason

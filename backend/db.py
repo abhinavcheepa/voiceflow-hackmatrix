@@ -1644,6 +1644,24 @@ def _migrate(conn) -> None:
         )
         current_version = 10
 
+    if current_version < 11:
+        for table, column, kind in (
+            ("campaigns", "purpose", "TEXT"),      # what the agent should talk about
+            ("campaigns", "consent_at", "TEXT"),   # when the owner said these people agreed to be called
+            ("campaigns", "reason", "TEXT"),       # why it is paused, for the owner to read
+            ("campaign_targets", "note", "TEXT"),  # something about this one person
+            ("calls", "campaign", "TEXT"),         # the name of the campaign we made this call for
+        ):
+            if column not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        # Apart from opt_outs, which also stops WhatsApp, and kept when their campaign is deleted.
+        conn.execute("CREATE TABLE IF NOT EXISTS no_calls (phone TEXT PRIMARY KEY, created_at TEXT NOT NULL)")
+        conn.execute(
+            "INSERT INTO schema_version (version, applied_at, description) VALUES (11, ?, ?)",
+            (now, "Campaign calls from the shop's own number")
+        )
+        current_version = 11
+
 
 # Every saved change of these tables also writes a row to `changes`, inside the same transaction: either both
 # are there or neither, so a crash loses no news. outbox.py passes the rows on and then deletes them.
@@ -1851,8 +1869,26 @@ def get_languages() -> list[dict]:
     ]
 
 
+def _row_to_call(r) -> dict:
+    return {
+        "id": r["id"],
+        "name": r["name"],
+        "phone": r["phone"],
+        "language": r["language"],
+        "intent": r["intent"],
+        "duration": fmt_duration(r["duration_sec"]),
+        "outcome": r["outcome"],
+        "summary": (r["summary"] if "summary" in r.keys() else None) or "",
+        "success": (r["success"] if "success" in r.keys() else None),
+        "campaign": (r["campaign"] if "campaign" in r.keys() else None) or "",
+        "recordingUrl": r["recording_url"],
+        "recordUrl": r["record_url"],
+        "time": _ago(r["started_at"]),
+    }
+
+
 def get_calls(limit: int = 50, tenant_id: str = "default", q: str = "", outcome: str = "") -> list[dict]:
-    where, args = ["instr(lower(name || ' ' || phone || ' ' || intent || ' ' || language), ?) > 0"], [q.strip().lower()]
+    where, args = ["instr(lower(name || ' ' || phone || ' ' || intent || ' ' || language || ' ' || coalesce(campaign, '')), ?) > 0"], [q.strip().lower()]
     if outcome:
         where.append("outcome = ?")
         args.append(outcome)
@@ -1863,23 +1899,7 @@ def get_calls(limit: int = 50, tenant_id: str = "default", q: str = "", outcome:
         rows = conn.execute(
             f"SELECT * FROM calls WHERE {' AND '.join(where)} ORDER BY started_at DESC LIMIT ?", (*args, limit)
         ).fetchall()
-    return [
-        {
-            "id": r["id"],
-            "name": r["name"],
-            "phone": r["phone"],
-            "language": r["language"],
-            "intent": r["intent"],
-            "duration": fmt_duration(r["duration_sec"]),
-            "outcome": r["outcome"],
-            "summary": (r["summary"] if "summary" in r.keys() else None) or "",
-            "success": (r["success"] if "success" in r.keys() else None),
-            "recordingUrl": r["recording_url"],
-            "recordUrl": r["record_url"],
-            "time": _ago(r["started_at"]),
-        }
-        for r in rows
-    ]
+    return [_row_to_call(r) for r in rows]
 
 
 def get_call_by_id(call_id: str, tenant_id: str = "default") -> dict | None:
@@ -1892,22 +1912,7 @@ def get_call_by_id(call_id: str, tenant_id: str = "default") -> dict | None:
             ).fetchone()
         else:
             row = conn.execute("""SELECT * FROM calls WHERE id = ?""", (call_id,)).fetchone()
-    if not row:
-        return None
-    return {
-        "id": row["id"],
-        "name": row["name"],
-        "phone": row["phone"],
-        "language": row["language"],
-        "intent": row["intent"],
-        "duration": fmt_duration(row["duration_sec"]),
-        "outcome": row["outcome"],
-        "summary": (row["summary"] if "summary" in row.keys() else None) or "",
-        "success": (row["success"] if "success" in row.keys() else None),
-        "recordingUrl": row["recording_url"],
-        "recordUrl": row["record_url"],
-        "time": _ago(row["started_at"]),
-    }
+    return _row_to_call(row) if row else None
 
 
 _TENANT_TABLES = frozenset({
@@ -1951,6 +1956,15 @@ def get_call_owner(call_id: str) -> str | None:
             return None
         row = conn.execute("""SELECT tenant_id FROM calls WHERE id = ?""", (call_id,)).fetchone()
         return row["tenant_id"] if row else None
+
+
+def calls_with_words(limit: int = 300) -> list[dict]:
+    """The latest phone and web calls with everything that was said; not the owner's own talks with the assistant."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM calls WHERE status = 'ended' AND intent != 'Assistant' ORDER BY started_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [{**_row_to_call(r), "transcript": r["transcript"] or ""} for r in rows]
 
 
 def past_calls_for(caller_key: str, limit: int = 3) -> list[dict]:
@@ -3122,44 +3136,55 @@ def update_contact(contact_id: int, **fields) -> dict | None:
 
 # --- campaigns ----------------------------------------------------------
 
-def create_campaign(name: str, agent_id: int | None, targets: list[dict]) -> int:
+def create_campaign(name: str, agent_id: int | None, targets: list[dict], purpose: str = "", consent: bool = False) -> int:
+    now = datetime.now(timezone.utc).isoformat()
     with connect() as conn:
         conn.execute(
-            "INSERT INTO campaigns (name, agent_id, created_at) VALUES (?,?,?)",
-            (name, agent_id, datetime.now(timezone.utc).isoformat()),
+            "INSERT INTO campaigns (name, agent_id, created_at, purpose, consent_at) VALUES (?,?,?,?,?)",
+            (name, agent_id, now, purpose, now if consent else None),
         )
         cid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
         conn.executemany(
-            "INSERT INTO campaign_targets (campaign_id, name, phone) VALUES (?,?,?)",
-            [(cid, t.get("name"), normalize_phone(t["phone"])) for t in targets],
+            "INSERT INTO campaign_targets (campaign_id, name, phone, note, status) VALUES (?,?,?,?,?)",
+            [(cid, t.get("name"), normalize_phone(t["phone"]), t.get("note"), "skipped" if t.get("skip") else "pending")
+             for t in targets],
         )
     return cid
+
+
+def get_campaign(campaign_id: int) -> dict | None:
+    with connect() as conn:
+        r = conn.execute("SELECT * FROM campaigns WHERE id = ?", (campaign_id,)).fetchone()
+    return dict(r) if r else None
 
 
 def get_campaigns() -> list[dict]:
     with connect() as conn:
         rows = conn.execute(
-            """SELECT c.*, a.name AS agent_name,
-                      (SELECT COUNT(*) FROM campaign_targets t WHERE t.campaign_id = c.id) AS total,
-                      (SELECT COUNT(*) FROM campaign_targets t
-                        WHERE t.campaign_id = c.id AND t.status = 'called')                AS called,
-                      (SELECT COUNT(*) FROM campaign_targets t
-                        WHERE t.campaign_id = c.id AND t.status = 'failed')                AS failed
-               FROM campaigns c LEFT JOIN agents a ON a.id = c.agent_id
+            """SELECT c.*, a.name AS agent_name FROM campaigns c LEFT JOIN agents a ON a.id = c.agent_id
                ORDER BY c.created_at DESC"""
         ).fetchall()
+        counts: dict[int, dict] = {}
+        for cid, status, n in conn.execute("SELECT campaign_id, status, COUNT(*) FROM campaign_targets GROUP BY 1, 2"):
+            counts.setdefault(cid, {})[status] = n
     return [
         {
             "id": r["id"],
             "name": r["name"],
             "agentName": r["agent_name"] or "Default",
             "status": r["status"],
-            "total": r["total"],
-            "called": r["called"],
-            "failed": r["failed"],
+            "purpose": r["purpose"] or "",
+            "reason": (r["reason"] or "") if r["status"] == "paused" else "",
+            "total": sum(n.values()),
+            "called": n.get("called", 0),
+            "failed": n.get("failed", 0),
+            "noAnswer": n.get("no_answer", 0),
+            "optedOut": n.get("opted_out", 0),
+            "skipped": n.get("skipped", 0),
+            "left": n.get("pending", 0) + n.get("dialing", 0),
             "created": _ago(r["created_at"]),
         }
-        for r in rows
+        for r in rows for n in [counts.get(r["id"], {})]
     ]
 
 
@@ -3168,11 +3193,21 @@ def get_campaign_targets(campaign_id: int) -> list[dict]:
         rows = conn.execute(
             "SELECT * FROM campaign_targets WHERE campaign_id = ? ORDER BY id", (campaign_id,)
         ).fetchall()
+        calls = {r["id"]: _row_to_call(r) for r in conn.execute(
+            "SELECT * FROM calls WHERE id IN (SELECT call_id FROM campaign_targets WHERE campaign_id = ?)", (campaign_id,))}
     return [
-        {"id": r["id"], "name": r["name"] or "", "phone": r["phone"],
-         "status": r["status"], "error": r["error"] or ""}
+        {"id": r["id"], "name": r["name"] or "", "phone": r["phone"], "note": r["note"] or "",
+         "status": r["status"], "error": r["error"] or "", "call": calls.get(r["call_id"])}
         for r in rows
     ]
+
+
+def skip_target(campaign_id: int, target_id: int, skip: bool) -> bool:
+    """Whether this person is to be called. False once the call was made."""
+    with connect() as conn:
+        return conn.execute(
+            "UPDATE campaign_targets SET status = ? WHERE id = ? AND campaign_id = ? AND status IN ('pending', 'skipped')",
+            ("skipped" if skip else "pending", target_id, campaign_id)).rowcount > 0
 
 
 def claim_next_target(campaign_id: int) -> dict | None:
@@ -3189,12 +3224,13 @@ def claim_next_target(campaign_id: int) -> dict | None:
     return dict(r) if r else None
 
 
-def fail_interrupted_targets() -> None:
+def fail_interrupted_targets(reason: str = "App dobara chalu hui thi. 'Call shuru karein' dabaiye, baaki logon ko call jaayegi.") -> None:
     """A target still 'dialing' at startup was cut off by a crash. The phone may
-    already have rung, so it is reported, not dialed again."""
+    already have rung, so it is reported, not dialed again. Nobody runs the campaign now, so it is paused."""
     with connect() as conn:
         conn.execute("UPDATE campaign_targets SET status = 'failed', "
-                     "error = 'Server restarted while dialing' WHERE status = 'dialing'")
+                     "error = 'Call beech mein ruk gayi' WHERE status = 'dialing'")
+        conn.execute("UPDATE campaigns SET status = 'paused', reason = ? WHERE status = 'running'", (reason,))
 
 
 def set_target_status(target_id: int, status: str, call_id: str = "", error: str = "") -> None:
@@ -3205,9 +3241,9 @@ def set_target_status(target_id: int, status: str, call_id: str = "", error: str
         )
 
 
-def set_campaign_status(campaign_id: int, status: str) -> None:
+def set_campaign_status(campaign_id: int, status: str, reason: str = "") -> None:
     with connect() as conn:
-        conn.execute("UPDATE campaigns SET status = ? WHERE id = ?", (status, campaign_id))
+        conn.execute("UPDATE campaigns SET status = ?, reason = ? WHERE id = ?", (status, reason, campaign_id))
 
 
 # --- analytics ----------------------------------------------------------
@@ -4365,6 +4401,20 @@ def is_opted_out(phone: str, conn: sqlite3.Connection | None = None) -> bool:
     with connect() as conn:
         row = conn.execute("SELECT 1 FROM opt_outs WHERE phone = ?", (norm,)).fetchone()
         return bool(row)
+
+
+def no_more_calls(phone: str) -> None:
+    """This person told our agent not to ring again. Their WhatsApp goes on."""
+    with connect() as conn:
+        conn.execute("INSERT OR IGNORE INTO no_calls (phone, created_at) VALUES (?, ?)",
+                     (normalize_phone(phone), datetime.now(timezone.utc).isoformat()))
+
+
+def may_call(phone: str) -> bool:
+    phone = normalize_phone(phone)
+    with connect() as conn:
+        return not is_opted_out(phone, conn) and not conn.execute(
+            "SELECT 1 FROM no_calls WHERE phone = ?", (phone,)).fetchone()
 
 
 def get_opt_outs() -> list[dict]:

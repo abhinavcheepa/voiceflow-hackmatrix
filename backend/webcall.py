@@ -27,6 +27,7 @@ import brain
 import db
 import kb
 import load
+import opt_out
 import recording
 import tools
 import voice
@@ -100,6 +101,8 @@ Jarvis for Tony Stark. The person speaking is the OWNER, not a customer.
   or "theek hai?" yourself first. The tool replies "NOT SENT YET" and the owner
   is asked; stop there — their yes sends it. Never claim something was sent
   unless a tool result said so.
+- What somebody said, promised or agreed on the phone, or how a campaign went: use
+  call_details and answer exactly what was asked, with the day and amount if there is one.
 - "Allow / stop replying to this number", "auto-reply on/off": use
   auto_reply_settings. NEVER send someone a message to change a setting.
 - After a tool does something, tell the owner what was done in one sentence,
@@ -159,11 +162,43 @@ def mask_error(err: Any) -> str:
     return re.sub(r"(gsk_|nvapi-|sk-|Bearer\s+|ghp_|github_pat_|AIza)[A-Za-z0-9_\-\.]{4,}", r"\1***", s)
 
 
+OUTGOING_HELLO = {"Hindi": "Namaste! Main {agent}, {business} ki AI assistant bol rahi hoon. ",
+                  "English": "Hello! This is {agent}, the AI assistant of {business}. "}
+OUTGOING_ASK = {"Hindi": ("Kya meri baat {name} ji se ho rahi hai?", "Kya abhi do minute baat ho sakti hai?"),
+                "English": ("Am I speaking with {name}?", "Do you have two minutes to talk?")}
+OUTGOING_STRANGER = """YOU MADE THIS CALL for {business}, and you do not know yet who has picked up.
+- Ask whether you are speaking with {name}. Until they say yes, that is all you want.
+- If {name} is not there, ask when they can be reached, thank them and say goodbye.
+- If they ask why you are calling: it is something for {name} personally. You know no more than that."""
+OUTGOING_PROMPT = """YOU MADE THIS CALL. You rang {name} for {business}; they did not ring you, so never ask how you can help them.
+- Why you are calling: {purpose}
+- About this person: {note}
+- When they agree to talk, say in one sentence why you are calling and ask one question. Do not repeat it once they have answered.
+- Promise nothing that is not written here: no discount, price, amount or date of your own.
+- When they agree to something (a day, an amount, a visit), say it back once so that it is certain, thank them and say goodbye.
+- If they are busy, ask when to call, thank them and say goodbye.
+- If they do not want such calls, say sorry and that you will not call again, and say goodbye."""
+OUTGOING_REMINDER = "(You rang {name}. Why: {purpose} About them: {note} Stay on this. Promise nothing else.)"
+
+# Said by whoever picks up. "Haan, main unka bhai bol raha hoon" and "haan ek minute, deta hoon" are not the person we asked for.
+_YES_ITS_ME = re.compile(
+    r" (?:haan|haa|han|hanji|ji|yes|yeah|yep|speaking|boliye|boliyega|bolo|bataiye|batao"
+    r"|हाँ|हां|हा|जी|यस|बोलिए|बोलिये|बोलिएगा|बोलो|बताइए|बताइये|बताओ) ")
+_SOMEBODY_ELSE = re.compile(
+    r" (?:nahi|nahin|nai|no|not|wrong|galat|kaun|kon|who|unka|unki|unke|uska|uski|uske|his|her|wife|husband|brother|sister|son|daughter"
+    r"|ek min|ek minute|ruko|rukiye|deta|deti|bulata|bulati|hold|(?:ka|ki|ke|का|की|के) (?:bhai|beta|beti|papa|mummy|maa|staff|भाई|बेटा|बेटी|पापा|मम्मी|माँ|मां|स्टाफ)"
+    r"|नहीं|नही|नो|रॉन्ग|गलत|ग़लत|कौन|उनका|उनकी|उनके|उसका|उसकी|उसके|वाइफ|पत्नी|हस्बैंड|पति|एक मिनट|रुको|रुकिए|देता|देती|बुलाता|बुलाती) ")
+_SPEAKING = re.compile(r" (?:bol|बोल) (?:raha|rahi|rha|rhi|रहा|रही) ")
+_ME_SPEAKING = re.compile(r" (?:main|mai|mein|मैं|में) (?:hi |ही |to |तो )?(?:bol|बोल) ")
+
+
 class Session:
     """One browser call. History lives here, not in the WhatsApp tables."""
 
     def __init__(self, agent_id: int | None = None, caller_key: str | None = None,
-                 assistant: bool = False, phone: str = "") -> None:
+                 assistant: bool = False, phone: str = "", calling: dict | None = None) -> None:
+        self.calling = calling  # we rang them for a campaign: name, purpose, note, campaign
+        self.met = not (calling and calling["name"])  # until then nothing private is in the prompt: what it knows, it tells
         self.id = f"{'TEL' if phone else 'WEB'}-{uuid.uuid4().hex[:8].upper()}"
         self.phone = phone  # the caller's number on a real phone call, "" in the browser
         self.live = bool(phone)  # the line itself speaks each sentence, piece by piece
@@ -248,6 +283,12 @@ class Session:
                 persona=f"{persona}\n\n{brain.facts_block(self.agent.get('facts'))}".strip(),
             )
             full = f"{id_block}\n\n{base}"
+        if self.calling:
+            full += "\n\n" + (OUTGOING_PROMPT if self.met else OUTGOING_STRANGER).format(
+                name=self.calling["name"] or "this person", business=business_name or "the business",
+                purpose=self.calling["purpose"], note=self.calling["note"] or "nothing special")
+            if not self.met:
+                return full  # the memory of earlier calls is private too
         return f"{full}\n\n{self.memory}" if self.memory else full
 
     @property
@@ -255,7 +296,30 @@ class Session:
         # The stored greeting is the owner's text; only first-person verb forms
         # are corrected so it agrees with the voice.
         text = ASSISTANT_GREETING if self.assistant else (self.agent.get("greeting") or GREETING)
+        if self.calling:  # its own greeting is for people who ring the shop
+            language = "English" if self.language == "English" else "Hindi"
+            text = (OUTGOING_HELLO[language] + OUTGOING_ASK[language][not self.calling["name"]]).format(
+                name=self.calling["name"], agent=self.agent.get("name") or "agent",
+                business=self.agent.get("business_name") or db.business_identity()[0] or "dukaan")
         return brain.fix_gender(text, brain.agent_gender())
+
+    def meet(self, heard: str) -> None:
+        """Whether whoever picked up says that they are the person we rang."""
+        words = f" {opt_out._clean_text(heard)} "
+        if self.met or _SOMEBODY_ELSE.search(words):
+            return
+        if _SPEAKING.search(words) and not _ME_SPEAKING.search(words):  # "main Suresh bol raha hoon"
+            from difflib import SequenceMatcher
+            first = tools._name_tokens(self.calling["name"])[:1]
+            self.met = any(SequenceMatcher(None, a, b).ratio() >= 0.8 for a in first for b in tools._name_tokens(heard))
+        else:
+            self.met = bool(_YES_ITS_ME.search(words))
+
+    def reminder(self) -> str:
+        """Put behind their words on a call we made: a rule that stands only in the prompt is forgotten."""
+        if not self.met:
+            return f"(You rang to reach {self.calling['name']}. You are not sure that this is them: settle that first.)"
+        return OUTGOING_REMINDER.format(**self.calling)
 
     def follow_language(self, heard: str) -> None:
         """Speech-to-text writes English in Hindi letters, so the model alone kept answering it in Hindi."""
@@ -319,7 +383,7 @@ class Session:
         return {"history": [dict(m) for m in self.history], "log": list(self.log), "turns": self.turns,
                 "language": self.language, "agent": self.agent, "agents_seen": list(self.agents_seen),
                 "numbers": list(self.numbers), "asked_for": self.asked_for, "english": self.english,
-                "offered": self.offered}
+                "offered": self.offered, "met": self.met}
 
     def restore(self, saved: dict) -> None:
         self.__dict__.update(saved)
@@ -355,6 +419,7 @@ class Session:
             agent_id=self.agent.get("id"),
             caller_key=self.caller_key,
             started_at=datetime.now(timezone.utc).isoformat(),
+            **({"name": self.calling["name"], "campaign": self.calling["campaign"]} if self.calling else {}),
         )
 
     def transcript(self) -> str:
@@ -504,10 +569,12 @@ async def finalize(session: "Session") -> None:
     analysis: dict = {}
     if session.turns:
         try:
-            analysis = await brain.analyse_call(session.transcript(), session.language)
+            analysis = await brain.analyse_call(session.transcript(), session.language, calling=session.calling)
         except Exception as e:  # noqa: BLE001
             log.warning("analysis failed for %s: %s", session.id, e)
     fields = {k: analysis[k] for k in ("summary", "name", "intent", "outcome") if k in analysis}
+    if session.calling and session.calling["name"]:
+        fields.pop("name", None)  # the owner's list knows it better than a guess from the talk
     if "success" in analysis:
         fields["success"] = int(analysis["success"])
 
@@ -526,8 +593,8 @@ async def finalize(session: "Session") -> None:
         db.upsert_call(session.id, **fields)
 
     # Adaptive learning — extract Q&A pairs for future use. Not from the owner's
-    # commands: "send bill to 98xxx" is not a customer FAQ.
-    if session.turns and not session.assistant:
+    # commands: "send bill to 98xxx" is not a customer FAQ. Nor from calls we made: what one person owes is not for others.
+    if session.turns and not session.assistant and not session.calling:
         try:
             import adaptive
             await adaptive.extract_learnings(
@@ -764,6 +831,7 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
             session.language = detected
     if not session.assistant:  # the owner's "English mein likho" is about a message, not about the talk
         session.follow_language(heard)
+        session.meet(heard)
         session.language = session.reply_language or session.language
     session.add("user", heard)
     await ws.send_json({"type": "caller", "text": heard, "language": session.language})
@@ -851,6 +919,8 @@ async def respond(ws, session: Session, heard: str, stt_ms: int = 0) -> None:
                        "call the same tool again with the corrected details.")
         reminder = {"English": "The caller speaks English, written here in Hindi letters. Answer in English only.",
                     "Hindi": "The caller asked for Hindi. Answer in Hindi."}.get(session.reply_language, "")
+        if session.calling:
+            reminder = f"{reminder} {session.reminder()}".strip()
         if session.assistant and brain.is_english_in_hindi_letters(heard):
             prompt += ("\n- The caller just spoke ENGLISH; speech recognition wrote it in Hindi letters. "
                        "Reply in plain English.")

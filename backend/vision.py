@@ -80,6 +80,37 @@ def strip_exif_and_optimize(image_bytes: bytes) -> bytes:
         raise ValueError(f"Failed to decode or process image: {e}") from e
 
 
+READ_LIST = (
+    "List every person or business on this page that has a phone number. One per line, exactly as: name, phone. "
+    "Keep each name in the script it is written in. Copy the digits exactly; leave a line out if its number "
+    "cannot be read for certain. No other words."
+)
+
+
+async def read_phone_list(picture: bytes) -> str:
+    """"name, phone" lines from a photo the shop owner took of their own list. RuntimeError if no model can now."""
+    from brain import GROQ_URL, _secret  # brain is large and this module is also used without it
+
+    image = f"data:image/jpeg;base64,{base64.b64encode(picture).decode()}"
+    models = [
+        (GROQ_URL, _secret("GROQ_API_KEY"), os.getenv("GROQ_MODEL_VISION") or "qwen/qwen3.8-27b", {"reasoning_effort": "none"}),
+        (NVIDIA_BASE_URL, _secret("NVIDIA_KEY_VISION"), NVIDIA_MODEL_VISION, {"chat_template_kwargs": {"enable_thinking": False}}),
+    ]
+    for base, key, model, extra in models:
+        if not key:
+            continue
+        body = {"model": model, "temperature": 0, "max_tokens": 3000, **extra, "messages": [{"role": "user", "content": [
+            {"type": "text", "text": READ_LIST}, {"type": "image_url", "image_url": {"url": image}}]}]}
+        try:
+            r = await http().post(f"{base}/chat/completions", json=body, headers={"Authorization": f"Bearer {key}"}, timeout=45)
+            if r.status_code == 200:
+                return r.json()["choices"][0]["message"]["content"] or ""
+            log.warning("%s could not read a list: HTTP %d", model, r.status_code)
+        except (httpx.HTTPError, ValueError, KeyError) as e:
+            log.warning("%s could not read a list: %s", model, type(e).__name__)
+    raise RuntimeError("no model can read photos now")
+
+
 async def describe_image(
     image_bytes: bytes,
     caption: str = "",

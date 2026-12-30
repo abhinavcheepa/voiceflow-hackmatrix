@@ -55,6 +55,8 @@ ACTIONS = {
     ("DELETE", "/api/contacts/{contact_id}"): "Contact hataya",
     ("POST", "/api/bulk"): "Ek saath kai cheezein hatayi ya badli",
     ("POST", "/api/campaigns"): "Campaign banaya",
+    ("POST", "/api/campaigns/read-list"): "Campaign ke liye list padhi",
+    ("PUT", "/api/campaigns/{campaign_id}/targets/{target_id}"): "Campaign mein kise call karni hai, badla",
     ("POST", "/api/campaigns/{campaign_id}/start"): "Campaign shuru kiya",
     ("POST", "/api/campaigns/{campaign_id}/stop"): "Campaign roka",
     ("DELETE", "/api/campaigns/{campaign_id}"): "Campaign hataya",
@@ -81,7 +83,7 @@ ACTIONS = {
 
 # Sent by the page or by another service, not by a person. Sign-up and login name their business themselves.
 _NOISE = re.compile(r"/api/(auth|events|track|push|admin|studio|customer/login|assistant/auth|web-call"
-                    r"|whatsapp/webhook|whatsapp/web|vapi/webhook|phone/answer)(/|$)")
+                    r"|whatsapp/webhook|whatsapp/web|vapi/webhook|phone/(answer|outgoing|over))(/|$)")
 
 
 def label(method: str, route: str) -> str | None:

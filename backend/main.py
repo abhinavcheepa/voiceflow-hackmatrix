@@ -100,6 +100,7 @@ import adaptive  # noqa: E402
 import admin_link  # noqa: E402
 import bill_paper  # noqa: E402
 import billing  # noqa: E402
+import campaign_calls  # noqa: E402
 import egress  # noqa: E402
 import load  # noqa: E402
 import outbox  # noqa: E402
@@ -950,6 +951,8 @@ async def startup() -> None:
     for tenant in db.tenant_ids():  # a login lasts 30 days, too long to wait for a schema upgrade
         try:
             db.ensure_tenant_db(tenant)
+            with db.business(tenant):
+                db.fail_interrupted_targets()
         except Exception as e:
             log.warning("workspace %s could not be upgraded: %s", tenant, e)
     db.fail_interrupted_targets()
@@ -1570,7 +1573,7 @@ def _part(name: str, work):
 
 
 # What the list on a phone shows; the wide screen has room for the rest.
-_CALL_ON_PHONE = ("id", "name", "intent", "language", "outcome")
+_CALL_ON_PHONE = ("id", "name", "intent", "language", "outcome", "campaign", "summary")
 
 
 @app.get("/api/screens/dashboard")
@@ -2857,28 +2860,96 @@ def campaign_targets(campaign_id: int, tenant_id: str = Depends(auth.require_pri
     return db.get_campaign_targets(campaign_id)
 
 
+class Person(BaseModel):
+    name: str = Field("", max_length=60)
+    phone: str = Field(max_length=30)
+    note: str = Field("", max_length=200)
+    skip: bool = False
+
+
+def _not_the_shop(people: list[dict]) -> list[dict]:
+    """The shop's own numbers stand at the top of most lists."""
+    line = db.phone_line(db.current_tenant())
+    return [p for p in people if p["phone"] not in (line["ownNumber"], line["number"])]
+
+
+@app.post("/api/campaigns/read-list")
+async def campaign_read_list(file: UploadFile | None = File(None), text: str = Form("", max_length=100_000)) -> dict:
+    """Names and numbers from a PDF, a photo or pasted text, for the owner to check before anybody is called."""
+    if not file:
+        return {"people": _not_the_shop(campaign_calls.people_in(text))[:campaign_calls.MAX_PEOPLE]}
+    tenant = db.current_tenant()
+    try:
+        await _list_files.acquire(tenant)
+    except HTTPException:
+        raise HTTPException(429, "Aaj ke liye itni hi photo aur PDF padhi ja sakti hain. Number neeche likh kar jod dijiye.") from None
+    try:
+        people = await campaign_calls.read_file(await upload_security.read_bounded(file, bill_paper.MAX_FILE))
+    except HTTPException:
+        raise
+    except RuntimeError as e:
+        log.warning("a list was not read: %s", e)
+        raise HTTPException(503, "Photo abhi padhi nahi ja saki. Thodi der baad try karein ya number neeche likh dijiye.") from e
+    except Exception as e:  # noqa: BLE001 - a broken file can fail anywhere inside the readers
+        log.info("a list could not be opened: %s", type(e).__name__)
+        raise HTTPException(400, "Ye file khul nahi rahi. PDF ya saaf photo chuniye.") from e
+    finally:
+        await _list_files.release(tenant)
+    return {"people": _not_the_shop(people)[:campaign_calls.MAX_PEOPLE]}
+
+
+_list_files = upload_security.UploadQuotaManager(max_concurrent=1, max_daily=15)
+
+
 @app.post("/api/campaigns")
 def campaign_create(
-    name: str = Body(...),
-    numbers: str = Body(...),
+    name: str = Body(..., max_length=80),
+    numbers: str = Body("", max_length=100_000),
+    people: list[Person] = Body([]),
+    purpose: str = Body("", max_length=1000),
+    consent: bool = Body(False),
     agent_id: int = Body(None),
     tenant_id: str = Depends(auth.require_principal),
 ) -> dict:
-    """`numbers` is pasted text — one per line, optional "name, phone"."""
-    targets = _parse_numbers(numbers)
+    """`people` is the checked list. `numbers` is pasted text, from a page opened before this version."""
+    targets = [{**p.model_dump(), "phone": db.normalize_phone(p.phone)} for p in people] or campaign_calls.people_in(numbers)
+    if wrong := next((t for t in targets if not _INDIAN_NUMBER.fullmatch(t["phone"])), None):
+        raise HTTPException(422, f"Ye number sahi nahi hai: {wrong['name']} {wrong['phone']}".strip())
+    targets = list({t["phone"]: t for t in reversed(_not_the_shop(targets))}.values())[::-1]  # nobody twice
     if not targets:
-        raise HTTPException(400, "No valid phone numbers found")
-    return {"id": db.create_campaign(name, agent_id, targets), "targets": len(targets)}
+        raise HTTPException(400, "List mein koi sahi phone number nahi mila.")
+    if len(targets) > campaign_calls.MAX_PEOPLE:
+        raise HTTPException(422, f"Ek campaign mein {campaign_calls.MAX_PEOPLE} log tak ho sakte hain.")
+    if campaign_calls.is_offer(" . ".join([purpose, *(t.get("note", "") for t in targets)])):
+        raise HTTPException(422, "Is number se offer, discount ya scheme wali call karna sarkari niyam (TRAI) mein mana hai. "
+                                 "Udhaar, order, delivery ya appointment jaisi baat likhiye.")
+    return {"id": db.create_campaign(name, agent_id, targets, purpose.strip(), consent), "targets": len(targets)}
+
+
+@app.put("/api/campaigns/{campaign_id}/targets/{target_id}")
+def campaign_target_skip(campaign_id: int, target_id: int, skip: bool = Body(..., embed=True),
+                         tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("campaigns", campaign_id, tenant_id):
+        raise HTTPException(404, "No such campaign")
+    if not db.skip_target(campaign_id, target_id, skip):
+        raise HTTPException(409, "Inhe call ja chuki hai.")
+    return {"ok": True}
 
 
 @app.post("/api/campaigns/{campaign_id}/start")
-async def campaign_start(campaign_id: int, tasks: BackgroundTasks, tenant_id: str = Depends(auth.require_principal)) -> dict:
-    if not db.check_tenant_row("campaigns", campaign_id, tenant_id):
+async def campaign_start(campaign_id: int, tasks: BackgroundTasks, request: Request,
+                         tenant_id: str = Depends(auth.require_principal)) -> dict:
+    if not db.check_tenant_row("campaigns", campaign_id, tenant_id) or not (campaign := db.get_campaign(campaign_id)):
         raise HTTPException(404, "No such campaign")
-    if not vapi.configured() and not asterisk_ari.configured():
-        raise HTTPException(503, "No telephony configured — set VAPI_PRIVATE_KEY or Asterisk")
-    db.set_campaign_status(campaign_id, "running")
-    tasks.add_task(_run_campaign, campaign_id)
+    if not phone_call.can_ring() and (vapi.configured() or asterisk_ari.configured()):
+        db.set_campaign_status(campaign_id, "running")
+        tasks.add_task(_run_campaign, campaign_id)
+        return {"ok": True, "status": "running"}
+    if campaign_calls.busy():
+        raise HTTPException(409, "Abhi ek call chal rahi hai. Uske khatam hone par 'Call shuru karein' dabaiye.")
+    if why := campaign_calls.why_not(campaign):
+        raise HTTPException(409, why)
+    campaign_calls.start(campaign_id, _public_base(request))
     return {"ok": True, "status": "running"}
 
 
@@ -2890,27 +2961,8 @@ def campaign_stop(campaign_id: int, tenant_id: str = Depends(auth.require_princi
     return {"ok": True, "status": "paused"}
 
 
-PHONE_RE = re.compile(r"\+?\d[\d\s-]{7,18}\d")
-
-
-def _parse_numbers(text: str) -> list[dict]:
-    """Accept pasted lists: bare numbers, or "Name, +91..." per line."""
-    out, seen = [], set()
-    for line in text.splitlines():
-        match = PHONE_RE.search(line)
-        if not match:
-            continue
-        phone = re.sub(r"[\s-]", "", match.group())
-        if phone in seen:
-            continue
-        seen.add(phone)
-        name = line[: match.start()].strip(" ,\t") or None
-        out.append({"name": name, "phone": phone})
-    return out
-
-
 async def _run_campaign(campaign_id: int) -> None:
-    """Dial targets one at a time.
+    """Dial targets one at a time through Vapi or Asterisk; campaign_calls does it through Plivo.
 
     Sequential on purpose: a parallel dialer on an unverified trunk is how you
     get rate-limited or flagged for spam on the first run.
@@ -3689,12 +3741,14 @@ def admin_phone_line_assign(tenant: str, number: str = Body(..., embed=True)) ->
     return {"ok": True}
 
 
-@app.post("/api/phone/answer")
-async def phone_answer(request: Request) -> Response:
-    """Plivo asks what to do with a call. Only a shop with an agent switched on picks up."""
-    base = os.getenv("PUBLIC_URL", "").rstrip("/")
-    if not base:
-        base = f"http{'s' if auth.is_https_request(request) else ''}://{request.headers.get('host', '')}"
+def _public_base(request: Request) -> str:
+    return os.getenv("PUBLIC_URL", "").rstrip("/") or (
+        f"http{'s' if auth.is_https_request(request) else ''}://{request.headers.get('host', '')}")
+
+
+async def _from_plivo(request: Request) -> tuple[str, dict]:
+    """(our address as Plivo knows it, what it says). Anybody else is refused."""
+    base = _public_base(request)
     form = {k: str(v) for k, v in (await request.form()).items()}
     if not phone_call.signed_by_plivo(base + request.url.path, form,
                                       request.headers.get("x-plivo-signature-v3-nonce", ""),
@@ -3702,6 +3756,36 @@ async def phone_answer(request: Request) -> Response:
         raise HTTPException(403, "Bad signature")
     if not db.webhook_is_new("plivo", request.headers["x-plivo-signature-v3-nonce"]):
         raise HTTPException(409, "Already answered")
+    return base, form
+
+
+def _stream_xml(base: str, ticket: str) -> str:
+    return phone_call.answer_xml(f"{base.replace('http', 'ws', 1)}/api/phone/stream/{ticket}")
+
+
+@app.post("/api/phone/outgoing")
+async def phone_outgoing(request: Request) -> Response:
+    """Somebody a campaign rang has picked up."""
+    base, form = await _from_plivo(request)
+    call = campaign_calls.ringing(form)
+    xml = _stream_xml(base, phone_call.issue_ticket(call["tenant"], call["agent_id"], call["caller"], call)) if call else phone_call.HANG_UP
+    return Response(xml, media_type="application/xml")
+
+
+@app.post("/api/phone/over")
+async def phone_over(request: Request) -> dict:
+    """A call that a campaign made has ended, or was never picked up."""
+    _, form = await _from_plivo(request)
+    if call := campaign_calls.ringing(form):
+        call["outcome"] = form.get("CallStatus", "")
+        call["over"].set()
+    return {"ok": True}
+
+
+@app.post("/api/phone/answer")
+async def phone_answer(request: Request) -> Response:
+    """Plivo asks what to do with a call. Only a shop with an agent switched on picks up."""
+    base, form = await _from_plivo(request)
 
     def answer(xml: str, why: str) -> Response:
         log.info("phone call %s: %s", form.get("CallUUID"), why)
@@ -3723,19 +3807,20 @@ async def phone_answer(request: Request) -> Response:
     if not caller.isdigit() or caller == db.phone_line(tenant)["ownNumber"]:
         caller = "unknown"
     ticket = phone_call.issue_ticket(tenant, agent_id, caller)
-    return answer(phone_call.answer_xml(f"{base.replace('http', 'ws', 1)}/api/phone/stream/{ticket}"), "answered")
+    return answer(_stream_xml(base, ticket), "answered")
 
 
 @app.websocket("/api/phone/stream/{ticket}")
 async def phone_stream(ws: WebSocket, ticket: str) -> None:
-    """The caller's voice, for a call phone_answer just accepted."""
+    """The caller's voice, for a call that phone_answer or phone_outgoing just accepted."""
     call = phone_call.take_ticket(ticket)
     if not call:
         await ws.close(code=webcall_gate.WS_CLOSE_INVALID_TICKET)
         return
     with db.business(call["tenant"]):
-        caller = call["caller"]
-        session = webcall.Session(call["agent_id"], caller_key=None if caller == "unknown" else caller, phone=caller)
+        caller, ringing = call["caller"], call["ringing"]
+        session = webcall.Session(call["agent_id"], caller_key=None if caller == "unknown" else caller, phone=caller,
+                                  calling=ringing and ringing["calling"])
         if not await webcall_gate.gate.acquire_slot(session.id, "phone"):
             await ws.close(code=webcall_gate.WS_CLOSE_SERVER_BUSY)
             return
@@ -3743,6 +3828,9 @@ async def phone_stream(ws: WebSocket, ticket: str) -> None:
         try:
             await ws.accept()
             session.open_record()
+            if ringing:
+                ringing["answered"] = True
+                db.set_target_status(ringing["target"], "called", call_id=session.id)
             db.record_usage_event(call["tenant"], "call", "Phone call", db.CREDITS_PER_MINUTE)
             await phone_call.talk(ws, session)
             await ws.close()  # ends the call on Plivo's side too
@@ -3753,6 +3841,11 @@ async def phone_stream(ws: WebSocket, ticket: str) -> None:
             await webcall_gate.gate.release_slot(session.id)
             _charge_minutes(call["tenant"], time.time() - started)
             session.close_record()
+            if ringing:
+                if any(who == "Caller" and opt_out.wants_no_calls(text) for _, who, text in session.log):
+                    db.no_more_calls(caller)
+                    db.set_target_status(ringing["target"], "opted_out", session.id, "Inhone aage call karne se mana kiya")
+                ringing["over"].set()
             _finalize_later(session)
 
 

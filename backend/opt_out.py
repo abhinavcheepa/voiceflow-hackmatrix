@@ -74,6 +74,20 @@ def is_resubscribe_keyword(text: str) -> bool:
     return clean in RESUBSCRIBE_KEYWORDS
 
 
+_NO_CALLS = re.compile(
+    r" (?:call|calls|phone|fone|कॉल|फोन|फ़ोन)(?: \S+){0,2} (?:mat|nahi|nahin|na|मत|नहीं|नही|ना|न)"
+    r" (?:karo|karna|kariye|kariyega|karein|karen|kare|kijiye|kijiyega|करो|करना|करिए|करिएगा|करें|करे|कीजिए|कीजिये|कीजिएगा) "
+    r"| (?:don t|dont|do not|never|stop)(?: ever)? (?:call|calling|phone|phoning|ring|ringing) "
+    r"| (?:number|नंबर)(?: \S+){0,3} (?:hata|hatao|hataiye|delete|remove|हटा|हटाओ|हटाइए|डिलीट) ")
+_LATER = re.compile(r" (?:abhi|अभी|now)(?! (?:ke|के) (?:baad|बाद)) ")  # "abhi call mat karo" means later, not never
+
+
+def wants_no_calls(text: str) -> bool:
+    """Whether somebody on the phone just said that they do not want such calls."""
+    words = f" {_clean_text(text)} "
+    return bool(_NO_CALLS.search(words)) and not _LATER.search(words)
+
+
 def is_number_opted_out(number: str, channel: str = "voice") -> bool:
     """Return True if the phone number is suppressed across channels (no schema change)."""
     import db

@@ -23,6 +23,8 @@ from collections import deque
 from contextlib import aclosing
 from xml.sax.saxutils import escape
 
+import httpx
+
 import recording
 import voice
 import webcall
@@ -39,6 +41,7 @@ QUIET_FRAMES = 30  # 600 ms of quiet ends a turn
 MIN_LOUDNESS = 200
 MAX_TURN_BYTES = 15 * RATE
 TICKET_SECONDS = 60
+RING_SECONDS = 40  # how long a phone we call may ring
 
 HANG_UP = '<Response><Hangup reason="rejected"/></Response>'
 
@@ -48,6 +51,23 @@ _tickets: dict[str, dict] = {}
 
 def configured() -> bool:
     return bool(os.getenv("PLIVO_AUTH_TOKEN"))
+
+
+def can_ring() -> bool:
+    """Answering needs only the token; making calls also needs to know whose account pays."""
+    return configured() and bool(os.getenv("PLIVO_AUTH_ID"))
+
+
+async def ring(number: str, to: str, base: str) -> tuple[int, str]:
+    """Rings `to` from the shop's number. 201: Plivo tells the rest to the two addresses."""
+    account = os.environ["PLIVO_AUTH_ID"]
+    async with httpx.AsyncClient(timeout=20) as http:
+        r = await http.post(
+            f"https://api.plivo.com/v1/Account/{account}/Call/", auth=(account, os.environ["PLIVO_AUTH_TOKEN"]),
+            json={"from": number, "to": to, "ring_timeout": RING_SECONDS,
+                  "time_limit": webcall_gate.MAX_WEBCALL_DURATION_SECONDS + 30,
+                  "answer_url": f"{base}/api/phone/outgoing", "hangup_url": f"{base}/api/phone/over"})
+    return r.status_code, r.text
 
 
 def signed_by_plivo(url: str, params: dict[str, str], nonce: str, signatures: str) -> bool:
@@ -60,12 +80,14 @@ def signed_by_plivo(url: str, params: dict[str, str], nonce: str, signatures: st
     return any(hmac.compare_digest(mine, s.strip().encode()) for s in signatures.split(","))
 
 
-def issue_ticket(tenant: str, agent_id: int, caller: str) -> str:
+def issue_ticket(tenant: str, agent_id: int, caller: str, ringing: dict | None = None) -> str:
+    """`ringing`: the campaign call this is, when we rang them."""
     now = time.monotonic()
     for old in [t for t, call in _tickets.items() if call["expires"] < now]:
         del _tickets[old]
     ticket = secrets.token_urlsafe(32)
-    _tickets[ticket] = {"tenant": tenant, "agent_id": agent_id, "caller": caller, "expires": now + TICKET_SECONDS}
+    _tickets[ticket] = {"tenant": tenant, "agent_id": agent_id, "caller": caller, "ringing": ringing,
+                        "expires": now + TICKET_SECONDS}
     return ticket
 
 

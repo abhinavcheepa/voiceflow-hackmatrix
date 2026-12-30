@@ -610,6 +610,8 @@ def owner_schemas_for_turn(heard: str = "") -> list[dict]:
 
     if not needed:
         return all_schemas
+    if re.search(r"\bcalls?\b|campaign|\bbaat|\bbola|\bkaha\b|\bdeal|recording", h):  # "is number par kya baat hui"
+        needed |= {"call_details", "recent_activity"}
     return [s for s in all_schemas if s["function"]["name"] in needed]
 
 
@@ -682,6 +684,12 @@ def _owner_schemas() -> list[dict]:
            "calls (with summaries), WhatsApp chats, or low stock.",
            {"kind": {"type": "string", "enum": ["bookings", "bills", "calls", "whatsapp", "low_stock"]}},
            ["kind"]),
+        fn("call_details", "What was said, promised or agreed on phone calls: with one person, or in a whole campaign "
+           "(who was called, who picked up, what each one answered). Also for the next question about the same call "
+           "(\"kab dega?\", \"kitna?\"): give the same person again. Without both: the newest campaign.",
+           {"person": {"type": "string", "description": "Name or number of the person the owner asks about"},
+            "campaign": {"type": "string", "description": "The campaign's name, if the owner said one"}},
+           []),
         fn("update_bill", "Update the pending or latest draft bill: change total amount, item name, or customer.",
            {"bill_number": {"type": "string", "description": "e.g. BILL-0002; omit for latest/active draft"},
             "total": {"type": "number", "description": "New total amount in rupees (e.g. 1000)"},
@@ -1052,6 +1060,64 @@ def _recent_activity(args: dict, ctx: dict) -> str:
     return "\n".join(rows) or f"Nothing in {kind} yet."
 
 
+_TARGET_WORDS = {"pending": "abhi call nahi gayi", "dialing": "call chal rahi hai", "called": "baat hui",
+                 "no_answer": "phone nahi uthaya", "failed": "call nahi lagi", "skipped": "aapne call mana ki thi",
+                 "opted_out": "aage call karne se mana kiya"}
+
+
+async def _call_details(args: dict, ctx: dict) -> str:
+    """What the owner asked about their calls, read out of the calls themselves."""
+    import brain
+
+    found = _calls_found(args)
+    try:
+        return f"Tell the owner this, in their language and nothing else: {await brain.answer_from_calls(ctx.get('_heard_text', ''), found)}"
+    except Exception as e:  # noqa: BLE001 - the model that runs the talk then reads them itself
+        log.warning("calls were not read for the owner: %s", type(e).__name__)
+        return found
+
+
+def _calls_found(args: dict) -> str:
+    """One person's last calls with the words of the newest, or a whole campaign with one line for each person."""
+    person, wanted = str(args.get("person") or "").strip(), str(args.get("campaign") or "").strip()
+    digits = re.sub(r"\D", "", person)[-10:]
+
+    import brain
+
+    def score(name: str, asked: str) -> float:
+        return _score_contact(_name_tokens(asked), _name_tokens(name))
+
+    def is_them(row: dict) -> bool:
+        return row["phone"].endswith(digits) if len(digits) >= 4 else score(row["name"], person) >= NAME_MATCH
+
+    if person:
+        calls = [c for c in db.calls_with_words() if is_them(c)][:3]
+        lines = [f"{c['time']}, {c['name']}" + (f", campaign {c['campaign']}" if c["campaign"] else "")
+                 + f" [{c['outcome']}]: {c['summary'] or 'no summary'}" for c in calls]
+        for campaign in db.get_campaigns()[:20]:
+            lines += [f"Campaign {campaign['name']}: {t['name']}: {_TARGET_WORDS[t['status']]}"
+                      for t in db.get_campaign_targets(campaign["id"]) if t["status"] != "called" and is_them(t)]
+        if lines:
+            words = brain.both_sides(calls[0]["transcript"])[-3000:] if calls else ""
+            return "\n".join(lines[:8]) + (f"\n\nTHE NEWEST CALL, WORD FOR WORD:\n{words}" if words else "")
+
+    campaigns, nobody = db.get_campaigns(), f"No phone call with {person}. " if person else ""
+    if wanted:
+        campaigns = [c for c in campaigns if wanted.lower() in c["name"].lower()] or [
+            c for c in campaigns if score(c["name"], wanted) >= NAME_MATCH] or campaigns
+    if not campaigns:
+        return nobody + "There was no campaign so far."
+    c = campaigns[0]
+    head = (f"{nobody}Newest campaign {c['name']} ({c['status']}{', ' + c['reason'] if c['reason'] else ''}): {c['total']} people, "
+            f"{c['called']} talked, {c['noAnswer']} did not pick up, {c['left']} still to call.")
+    result = "\n".join([head] + [
+        f"- {t['name'] or t['phone']}: {(t['call'] or {}).get('summary') or _TARGET_WORDS[t['status']]}"
+        for t in db.get_campaign_targets(c["id"])])[:2 * MAX_RESULT_CHARS]
+    # shortcut: the words of the three newest talks only, search all of them when owners ask about older ones without a name
+    talks = [t for t in db.calls_with_words() if t["campaign"] == c["name"]][:3]
+    return result + "".join(f"\n\nCALL WITH {t['name']}, WORD FOR WORD:\n{brain.both_sides(t['transcript'])[-1500:]}" for t in talks)
+
+
 def _auto_reply_settings(args: dict, ctx: dict) -> str:
     """Who the agent answers on WhatsApp. Pure settings — nothing is sent."""
     import os
@@ -1091,6 +1157,7 @@ _OWNER_HANDLERS = {
     "send_bill": _send_bill,
     "start_whatsapp_chat": _start_whatsapp_chat,
     "recent_activity": _recent_activity,
+    "call_details": _call_details,
     "find_contact": _find_contact,
     "auto_reply_settings": _auto_reply_settings,
     "update_bill": _update_bill,

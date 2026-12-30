@@ -55,7 +55,7 @@ def test_every_call_gets_a_stitched_recording_and_a_text_record(monkeypatch):
     async def fake_reply(*a, **k):
         return "Study table 4800 rupaye ka hai."
 
-    async def fake_analysis(transcript, language="Hindi"):
+    async def fake_analysis(transcript, language="Hindi", **_):
         assert "Caller: Study table" in transcript  # built from the full log
         return {"summary": "Caller asked the study table price; agent quoted 4800.",
                 "name": "Ravi", "intent": "Price enquiry", "outcome": "Answered", "success": True}

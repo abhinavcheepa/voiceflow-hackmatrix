@@ -69,13 +69,14 @@ def _photo(data: bytes, side: int) -> np.ndarray:
         return np.array(img.convert("RGB"))
 
 
-def _pdf_page(data: bytes, side: int) -> np.ndarray:
+def pdf_pages(data: bytes, side: int, most: int = 1) -> list[np.ndarray]:
+    """The first pages of a PDF as pictures."""
     import pypdfium2
 
     pdf = pypdfium2.PdfDocument(data)
     try:
-        page = pdf[0]
-        return np.array(page.render(scale=side / max(page.get_size())).to_pil().convert("RGB"))
+        pages = [pdf[i] for i in range(min(most, len(pdf)))]
+        return [np.array(p.render(scale=side / max(p.get_size())).to_pil().convert("RGB")) for p in pages]
     finally:
         pdf.close()
 
@@ -263,7 +264,7 @@ def guess_layout(page: np.ndarray) -> dict:
 def _read(kind: str, data: bytes, crop: bool) -> dict:
     """The file as it is kept: kind of file, bytes, size, layout, and whether the table around the bill was cut off."""
     is_pdf = data.startswith(b"%PDF-")
-    page = _pdf_page(data, SIDE[kind]) if is_pdf else _photo(data, SIDE[kind])
+    page = pdf_pages(data, SIDE[kind])[0] if is_pdf else _photo(data, SIDE[kind])
     cropped = False
     if not is_pdf:
         cut = straighten(page) if crop else page
