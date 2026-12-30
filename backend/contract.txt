@@ -17,6 +17,7 @@ DELETE /api/voice/cloned-audios/{audio_id}
 DELETE /api/whatsapp/allowlist/{phone}
 DELETE /api/whatsapp/styles/{phone}
 GET /api/admin/engines
+GET /api/admin/keys
 GET /api/admin/latency
 GET /api/admin/live/{rest:path}
 GET /api/admin/overview
@@ -146,6 +147,7 @@ POST /api/whatsapp/sync
 POST /api/whatsapp/web/history
 POST /api/whatsapp/web/incoming
 POST /api/whatsapp/webhook
+PUT /api/admin/keys/{service}
 PUT /api/admin/live/{rest:path}
 PUT /api/admin/payments/{order_id}
 PUT /api/admin/phone-lines/{tenant}
@@ -205,6 +207,9 @@ central phone_lines.own_number
 central phone_lines.tenant_id
 central platform_settings.key
 central platform_settings.value
+central secrets.name
+central secrets.updated_at
+central secrets.value_enc
 central two_step.is_on
 central two_step.last_step
 central two_step.recovery

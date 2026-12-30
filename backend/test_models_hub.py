@@ -281,6 +281,8 @@ def test_switch_llm_uses_secrets_store_key(tmp_path, monkeypatch):
     import secrets_store
 
     monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "b3_secrets.db"))
+    monkeypatch.setattr(db, "PLATFORM_DB_PATH", str(tmp_path / "platform.db"))
+    db.init_platform()
     monkeypatch.setenv("SECRETS_KEY", Fernet.generate_key().decode("utf-8"))
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
     monkeypatch.delenv("CHAT_API_KEY", raising=False)

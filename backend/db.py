@@ -247,6 +247,11 @@ CREATE TABLE IF NOT EXISTS platform_settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS secrets (
+    name       TEXT PRIMARY KEY,
+    value_enc  BLOB NOT NULL,
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS phone_lines (
     tenant_id  TEXT PRIMARY KEY,
     own_number TEXT NOT NULL DEFAULT '',
@@ -3591,25 +3596,25 @@ def delete_learned(learned_id: int) -> None:
         conn.execute("DELETE FROM learned_answers WHERE id = ?", (learned_id,))
 
 
-def secret_get(name: str) -> bytes | None:
-    with connect() as conn:
-        row = conn.execute("SELECT value_enc FROM secrets WHERE name = ?", (name,)).fetchone()
-    return bytes(row["value_enc"]) if row else None
+def secrets_all() -> dict[str, bytes]:
+    """The companies' keys saved in the app, still encrypted. One set for every business."""
+    with _platform_connect() as conn:
+        return {r["name"]: bytes(r["value_enc"]) for r in conn.execute("SELECT name, value_enc FROM secrets")}
 
 
-def secret_set(name: str, value_enc: bytes) -> None:
+def secrets_set(values_enc: dict[str, bytes]) -> None:
     now = datetime.now(timezone.utc).isoformat()
-    with connect() as conn:
-        conn.execute(
+    with _platform_connect() as conn:
+        conn.executemany(
             """INSERT INTO secrets (name, value_enc, updated_at)
                VALUES (?, ?, ?)
                ON CONFLICT(name) DO UPDATE SET value_enc = excluded.value_enc, updated_at = excluded.updated_at""",
-            (name, sqlite3.Binary(value_enc), now),
+            [(name, sqlite3.Binary(enc), now) for name, enc in values_enc.items()],
         )
 
 
 def secret_delete(name: str) -> None:
-    with connect() as conn:
+    with _platform_connect() as conn:
         conn.execute("DELETE FROM secrets WHERE name = ?", (name,))
 
 

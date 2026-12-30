@@ -16,6 +16,8 @@ import secrets_store
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "keys_api.db"))
+    monkeypatch.setattr(db, "PLATFORM_DB_PATH", str(tmp_path / "platform.db"))
+    db.init_platform()
     monkeypatch.setenv("SECRETS_KEY", Fernet.generate_key().decode("utf-8"))
     secrets_store.clear_cache()
     main._KEY_WRITE_TIMESTAMPS.clear()

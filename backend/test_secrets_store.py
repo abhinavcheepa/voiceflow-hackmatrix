@@ -9,6 +9,8 @@ import secrets_store
 @pytest.fixture(autouse=True)
 def isolated_secrets(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "secrets.db"))
+    monkeypatch.setattr(db, "PLATFORM_DB_PATH", str(tmp_path / "platform.db"))
+    db.init_platform()
     monkeypatch.setenv("SECRETS_KEY", Fernet.generate_key().decode("utf-8"))
     secrets_store.clear_cache()
     secrets_store._WARNED_BAD_KEY = False
@@ -27,8 +29,7 @@ def test_secret_roundtrip_encrypted_and_env_fallback(monkeypatch):
     assert secrets_store.get("SARVAM_API_KEY") == raw_secret
 
     # Verify DB row stores Fernet ciphertext and NEVER plaintext
-    raw_blob = db.secret_get("SARVAM_API_KEY")
-    assert raw_blob is not None
+    raw_blob = db.secrets_all()["SARVAM_API_KEY"]
     assert raw_secret.encode("utf-8") not in raw_blob
     assert b"abcd1234" not in raw_blob
 

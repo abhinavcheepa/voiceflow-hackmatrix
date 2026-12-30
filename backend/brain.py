@@ -160,11 +160,32 @@ def chat_providers() -> list[dict]:
             providers = [{"base": picked["base_url"], "key": key, "model": picked["id"], "is_nvidia": picked["requires_nvidia"]},
                          *(p for p in providers if p["model"] != picked["id"])]
     # A model whose quota is used up goes last: asking it first costs the caller 1-6 s, every turn.
-    providers.sort(key=lambda p: _spent_until.get(p["model"], 0) > time.monotonic())
+    providers.sort(key=_used_up)
     return providers
 
 
-_spent_until: dict[str, float] = {}  # model -> when its quota is back
+# Both by (key, model): a limit belongs to one account, so a new key starts with nothing used.
+_spent_until: dict[tuple[str, str], float] = {}  # when its quota is back
+budget: dict[tuple[str, str], dict] = {}  # what the last answer said about today's limit
+
+
+def _used_up(p: dict) -> bool:
+    return _spent_until.get((p["key"], p["model"]), 0) > time.monotonic()
+
+
+def _key_of(r: httpx.Response) -> str:
+    return r.request.headers.get("authorization", "").removeprefix("Bearer ")
+
+
+def _note_budget(model: str, r: httpx.Response) -> None:
+    """Groq tells with every answer how many of the day's requests are left. Asking for it would use one up."""
+    try:
+        budget[_key_of(r), model] = {
+            "left": int(r.headers["x-ratelimit-remaining-requests"]), "total": int(r.headers["x-ratelimit-limit-requests"]),
+            "full_in": sum(float(n) * {"h": 3600, "m": 60, "s": 1, "ms": 0.001}[unit] for n, unit in re.findall(
+                r"([\d.]+)(ms|h|m|s)", r.headers["x-ratelimit-reset-requests"])), "at": time.time()}
+    except Exception:  # noqa: BLE001 - most companies do not say, and a count must never cost a customer the answer
+        pass
 
 
 def _spent(model: str, r: httpx.Response) -> bool:
@@ -175,7 +196,7 @@ def _spent(model: str, r: httpx.Response) -> bool:
         return False
     if wait <= MAX_BACKOFF_SECONDS:
         return False
-    _spent_until[model] = time.monotonic() + wait
+    _spent_until[_key_of(r), model] = time.monotonic() + wait
     return True
 
 # Transcription. Two backends, both real:
@@ -545,8 +566,6 @@ def stt_backend() -> str:
 RATE_LIMIT_TRIES = int(os.getenv("RATE_LIMIT_RETRIES") or 3)
 MAX_BACKOFF_SECONDS = 20
 
-# Last-seen rate-limit counters from the provider, surfaced on /health.
-budget: dict[str, str] = {}
 
 _pool: httpx.AsyncClient | None = None
 
@@ -678,15 +697,8 @@ async def _post(client: httpx.AsyncClient, url: str, **kwargs) -> httpx.Response
                 f"-H 'Authorization: Bearer $GROQ_API_KEY', then set CHAT_MODEL "
                 f"in backend/.env to one of them."
             )
+        _note_budget((kwargs.get("json") or kwargs.get("data") or {}).get("model", ""), r)
         if r.status_code != 429:
-            # Keep the provider's own budget counters. The free tier's cap is
-            # per MINUTE, and hitting it looks identical to a slow model from
-            # the outside — the backoff below is what the caller experiences.
-            # Surfacing the numbers is the difference between "it's laggy" and
-            # "you have 900 tokens left this minute".
-            for k, v in r.headers.items():
-                if k.lower().startswith("x-ratelimit-"):
-                    budget[k.lower()[len("x-ratelimit-"):]] = v
             r.raise_for_status()
             return r
         if attempt == RATE_LIMIT_TRIES - 1 or _spent((kwargs.get("json") or {}).get("model", ""), r):
@@ -1698,11 +1710,7 @@ async def _chat_once(messages: list[dict], with_tools: bool | list[dict], is_own
                     sum(len(str(m.get("content") or "")) for m in messages) // 4
                 )
                 last_turn_stats["llm_status"] = f"{p['model']} 200"
-                if i == 0:
-                    for k, v in r.headers.items():
-                        if k.lower().startswith("x-ratelimit-"):
-                            budget[k.lower()[len("x-ratelimit-"):]] = v
-                else:
+                if i:
                     log.warning("chat: primary failed, answered via fallback #%s (%s)",
                                 i, p["model"])
                 return data["choices"][0]["message"]
@@ -1876,6 +1884,7 @@ async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False,
 
         try:
             async with http().stream("POST", url, headers=headers, json=body, timeout=wait) as response:
+                _note_budget(p["model"], response)
                 if response.status_code != 200:
                     err_body = await response.aread()
                     if response.status_code == 429:

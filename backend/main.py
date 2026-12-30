@@ -98,6 +98,8 @@ import whatsapp  # noqa: E402
 import whatsapp_web  # noqa: E402
 import adaptive  # noqa: E402
 import admin_link  # noqa: E402
+import api_keys  # noqa: E402
+import secrets_store  # noqa: E402
 import bill_paper  # noqa: E402
 import billing  # noqa: E402
 import campaign_calls  # noqa: E402
@@ -948,6 +950,7 @@ async def startup() -> None:
     recover.if_asked()
     db.init()
     db.init_platform()  # central users + sessions store for multi-tenant login
+    secrets_store.load()  # keys changed in the admin panel, before anything uses the ones from the settings
     for tenant in db.tenant_ids():  # a login lasts 30 days, too long to wait for a schema upgrade
         try:
             db.ensure_tenant_db(tenant)
@@ -3130,6 +3133,29 @@ def admin_engine(tenant: str, choice: EngineChoice) -> dict:
 def admin_plans(new: Plans) -> dict:
     db.set_plans(new.model_dump())
     return _admin_plans()
+
+
+class NewKey(BaseModel):
+    key: str
+    id: str = ""  # Plivo's account, changed together with its token
+    anyway: bool = False
+
+
+@app.get("/api/admin/keys", dependencies=[Depends(_admin_panel_only)])
+async def admin_keys(fresh: bool = False) -> dict:
+    return {"services": await api_keys.look_at_all(fresh)}
+
+
+@app.put("/api/admin/keys/{service}", dependencies=[Depends(_admin_panel_only)])
+async def admin_key_change(service: str, new: NewKey, request: Request) -> dict:
+    if service not in api_keys.SERVICES:
+        raise HTTPException(404, "Not Found")
+    _enforce_key_write_rate(request)
+    try:
+        lost = await api_keys.change(service, [new.id, new.key] if service == "plivo" else [new.key], new.anyway)
+    except api_keys.Refused as e:
+        raise HTTPException(e.code, str(e)) from e
+    return {"saved": not lost, "confirm": lost, "service": await api_keys.look(service)}
 
 
 @app.api_route("/api/admin/live/{rest:path}", methods=["GET", "PUT"], dependencies=[Depends(_admin_panel_only)])

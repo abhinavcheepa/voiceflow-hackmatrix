@@ -73,7 +73,7 @@ def test_a_model_with_no_quota_left_is_asked_last_and_never_waited_for(monkeypat
     async def ask(retry_after):
         busy = httpx.MockTransport(lambda r: httpx.Response(429, headers={"retry-after": retry_after}, json={}))
         async with httpx.AsyncClient(transport=busy) as c:
-            await brain._post(c, "https://stub/chat/completions", json={"model": first})
+            await brain._post(c, "https://stub/chat/completions", json={"model": first}, headers={"Authorization": "Bearer test-key"})
 
     with pytest.raises(RuntimeError, match="Rate limited"):
         asyncio.run(ask("0"))
