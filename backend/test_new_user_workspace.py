@@ -1,8 +1,10 @@
 """A newly signed-up business starts empty and only ever speaks for itself."""
 
 import asyncio
+import time
 import uuid
 from contextlib import contextmanager
+from unittest.mock import AsyncMock
 
 import pytest
 from starlette.testclient import TestClient
@@ -122,9 +124,71 @@ def test_customer_call_uses_the_signed_in_business(tenant, offline):
 
 def test_system_check_leaves_no_call_behind(tenant, offline):
     with inside(tenant):
-        result = doctor.check_webcall()
+        result = asyncio.run(doctor.check_webcall())
         assert result["status"] == "OK", result
         assert db.get_calls() == [] and db.get_stats()["totalCalls"] == 0
+
+
+def _system_check(monkeypatch):
+    """The dashboard's System Check with only the pretend web call real. Returns its row, the longest time
+    nobody else was answered, and whether the shared connections stayed those of the server's own loop."""
+    monkeypatch.setattr(doctor, "run_async_checks", AsyncMock(return_value=[]))
+    monkeypatch.setattr(brain, "_pool", None)
+
+    async def scenario():
+        shared, waits = brain.http(), []
+
+        async def somebody_else():
+            while True:
+                asked = time.perf_counter()
+                await asyncio.sleep(0.02)
+                waits.append(time.perf_counter() - asked)
+
+        other = asyncio.create_task(somebody_else())
+        await asyncio.sleep(0.1)
+        rows = await doctor.run_doctor_checks()
+        await asyncio.sleep(0.1)
+        other.cancel()
+        row = next(r for r in rows if r["name"] == "Web-Call WebSocket")
+        return row, max(waits), brain.http() is shared, asyncio.get_running_loop()
+
+    return asyncio.run(scenario())
+
+
+def test_system_check_lets_everybody_else_be_answered(tenant, offline, monkeypatch):
+    loops = set()
+
+    async def slow_reply(*_a, **_k):
+        brain.http()
+        loops.add(asyncio.get_running_loop())
+        await asyncio.sleep(1.2)
+        yield "Namaste, boliye."
+
+    async def slow_sound(*_a, **_k):
+        loops.add(asyncio.get_running_loop())
+        await asyncio.sleep(1.2)
+        return b"sound"
+
+    monkeypatch.setattr(brain, "reply_stream", slow_reply)
+    monkeypatch.setattr(voice, "synthesize", slow_sound)
+    row, longest_wait, same_pool, server_loop = _system_check(monkeypatch)
+    assert row["status"] == "OK" and set(row) == {"name", "status", "message", "fix"}, row
+    assert longest_wait < 1, f"everybody else waited {longest_wait:.1f} s"
+    assert same_pool and loops == {server_loop}
+    assert db.get_calls() == []
+
+
+def test_system_check_gives_up_on_a_pretend_call_without_an_answer(tenant, offline, monkeypatch):
+    async def never(*_a, **_k):
+        await asyncio.sleep(3600)
+        yield ""
+
+    monkeypatch.setattr(brain, "reply_stream", never)
+    monkeypatch.setattr(doctor, "WEBCALL_SECONDS", 0.5)
+    row, longest_wait, same_pool, _ = _system_check(monkeypatch)
+    assert row["status"] == "WARN" and set(row) == {"name", "status", "message", "fix"}, row
+    assert longest_wait < 1 and same_pool
+    assert webcall_gate.gate.active_count == 0 and db.get_calls() == []  # the line is free again
 
 
 def test_a_cloned_voice_stays_with_the_business_that_recorded_it(tenant, tmp_path, monkeypatch):

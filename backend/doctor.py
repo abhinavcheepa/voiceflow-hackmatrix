@@ -432,19 +432,28 @@ def check_whatsapp() -> Dict[str, Any]:
     }
 
 
-def check_webcall() -> Dict[str, Any]:
-    """9. Web-call ticket issuance, WebSocket handshake, and turn response."""
-    from starlette.testclient import TestClient
+WEBCALL_SECONDS = 30  # a caller would have hung up long before
+
+
+async def check_webcall() -> Dict[str, Any]:
+    """9. Web-call ticket issuance, WebSocket handshake, and turn response.
+
+    The app is called directly, as a task on the running loop: everybody else is still answered
+    meanwhile, and the shared connections (brain.http()) stay those of the server's own loop."""
+    import httpx
+    from starlette.websockets import WebSocketDisconnect
     import main
-    import brain
     import webcall
 
-    brain._pool = None
-
-    client = TestClient(main.app)
+    visitor = ("testclient", 50000)  # its own call limits, not those of the owner's browser
+    to_app: asyncio.Queue = asyncio.Queue()
+    from_app: asyncio.Queue = asyncio.Queue()
+    call = None
     unsaved = webcall.diagnostic.set(True)
     try:
-        r = client.get("/api/web-call/ticket", headers={"Origin": "http://localhost:5174"})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(main.app, client=visitor),
+                                     base_url="http://testserver") as client:
+            r = await client.get("/api/web-call/ticket", headers={"Origin": "http://localhost:5174"})
         if r.status_code != 200:
             return {
                 "name": "Web-Call WebSocket",
@@ -454,25 +463,41 @@ def check_webcall() -> Dict[str, Any]:
             }
         ticket = r.json().get("ticket")
 
-        with client.websocket_connect(
-            "/api/web-call/ws",
-            subprotocols=[f"vf-ticket.{ticket}"],
-            headers={"Origin": "http://localhost:5174"},
-        ) as ws:
-            connected = ws.receive_json()
-            greeting_msg = ws.receive_json()
-
+        async with asyncio.timeout(WEBCALL_SECONDS):
             import json
 
-            def _drain_turn(max_frames: int = 20):
+            to_app.put_nowait({"type": "websocket.connect"})
+            call = asyncio.create_task(main.app({
+                "type": "websocket", "scheme": "ws", "path": "/api/web-call/ws", "query_string": b"",
+                "client": visitor, "server": ("testserver", 80),
+                "headers": [(b"host", b"testserver"), (b"origin", b"http://localhost:5174"),
+                            (b"sec-websocket-protocol", f"vf-ticket.{ticket}".encode())],
+            }, to_app.get, from_app.put))
+            # Also when the call breaks off, so that nobody waits for a frame that never comes.
+            call.add_done_callback(lambda _: from_app.put_nowait({"type": "websocket.close", "code": 1006}))
+
+            async def _receive():
+                frame = await from_app.get()
+                if frame["type"] == "websocket.close":
+                    if call.done():
+                        call.result()  # what broke it off says more than a close code
+                    raise WebSocketDisconnect(frame.get("code", 1000), frame.get("reason"))
+                return frame
+
+            await _receive()  # accepted
+            connected = json.loads((await _receive())["text"])
+            greeting_msg = json.loads((await _receive())["text"])
+
+            async def _drain_turn(max_frames: int = 20):
                 """Read frames tolerant of streamed multi-chunk audio and ordering.
                 The greeting and the reply each stream audio in one or more byte
                 frames, so never assume a fixed count or that text precedes bytes."""
                 caller_text = agent_text = ""
                 audio_bytes = 0
                 for _ in range(max_frames):
-                    fr = ws.receive()
-                    if fr.get("type") == "websocket.disconnect" or "code" in fr:
+                    try:
+                        fr = await _receive()
+                    except WebSocketDisconnect:
                         break
                     if fr.get("bytes"):
                         audio_bytes += len(fr["bytes"])
@@ -497,8 +522,8 @@ def check_webcall() -> Dict[str, Any]:
 
             # Execute a short typed say turn to verify the full turn pipeline.
             # Any leftover greeting-audio frames are consumed by the drain below.
-            ws.send_json({"type": "say", "text": "Namaste"})
-            heard, replied, turn_bytes = _drain_turn()
+            to_app.put_nowait({"type": "websocket.receive", "text": '{"type": "say", "text": "Namaste"}'})
+            heard, replied, turn_bytes = await _drain_turn()
 
             status = "OK" if (heard and replied) else "WARN"
             return {
@@ -511,6 +536,13 @@ def check_webcall() -> Dict[str, Any]:
                 ),
                 "fix": "None required." if status == "OK" else "Turn produced no agent reply; check LLM/TTS.",
             }
+    except TimeoutError:
+        return {
+            "name": "Web-Call WebSocket",
+            "status": "WARN",
+            "message": f"The pretend call was not answered within {WEBCALL_SECONDS} s",
+            "fix": "Turn produced no agent reply; check LLM/TTS.",
+        }
     except Exception as e:
         close_code = getattr(e, "code", None)
         code_str = f" (Close code: {close_code})" if close_code else ""
@@ -521,6 +553,9 @@ def check_webcall() -> Dict[str, Any]:
             "fix": "Check ALLOWED_ORIGINS, ticket validation, and audio format requirements in webcall.py.",
         }
     finally:
+        if call:
+            call.cancel()  # hangs up; waited for, so that its line is free again
+            await asyncio.wait([call], timeout=5)
         webcall.diagnostic.reset(unsaved)
 
 
@@ -588,10 +623,7 @@ async def run_async_checks() -> List[Dict[str, Any]]:
 async def run_doctor_checks() -> List[Dict[str, Any]]:
     """Run all 10 checks (callable from FastAPI /api/doctor)."""
     results = await run_async_checks()
-    wc = check_webcall()
-    if inspect.isawaitable(wc):
-        wc = await wc
-    results.append(wc)
+    results.append(await check_webcall())
     sec = check_security()
     if inspect.isawaitable(sec):
         sec = await sec
@@ -704,12 +736,7 @@ def main() -> int:
         print("OVERALL: PASSED (cloning prerequisites verified).", flush=True)
         return 0
 
-    # 1. Run async checks
-    results = asyncio.run(run_async_checks())
-
-    # 2. Run synchronous checks outside active event loop
-    results.append(check_webcall())
-    results.append(check_security())
+    results = asyncio.run(run_doctor_checks())
 
     has_fail = False
     for res in results:
