@@ -421,7 +421,23 @@ def test_words_that_never_come_are_taken_from_the_recording(call, monkeypatch, b
         await asyncio.sleep(0.05)
 
     asyncio.run(run())
-    assert call.ws.kinds() == ["sound"] and "फिर से".encode() in call.ws.got[0]
+    # The page says so too: when the internet is down, the spoken "say it again" does not arrive either.
+    assert call.ws.kinds() == ["warning", "sound", "warning"] and "फिर से".encode() in call.ws.got[1]
+
+
+def test_an_answer_without_a_voice_says_so_on_the_page(monkeypatch):
+    async def no_voice(*_, **__):
+        raise RuntimeError("no internet")
+
+    async def answer():
+        yield "Ladoo 400 rupaye kilo hai."
+        yield "Barfi 500 ki hai."
+
+    monkeypatch.setattr(webcall.voice, "synthesize", no_voice)
+    page = Browser()
+    asyncio.run(webcall.speak_stream(page, webcall.Session(caller_key="test-live-0002"), answer()))
+    # After the words, because the page takes an old warning away when an answer comes.
+    assert page.kinds() == ["agent", "warning"] and "internet" in page.got[1]["text"]
 
 
 def test_the_agent_does_not_start_over_a_caller_who_began_again(call):

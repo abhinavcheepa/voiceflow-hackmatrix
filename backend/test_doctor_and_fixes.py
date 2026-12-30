@@ -41,7 +41,7 @@ def test_generic_error_text_in_webcall_and_no_exception_leak():
     warning_payloads = [p for p in sent_payloads if p.get("type") == "warning"]
     assert len(warning_payloads) >= 1
     for w in warning_payloads:
-        assert w["text"] == "Voice abhi available nahi hai."
+        assert w["text"] == webcall.NO_VOICE
         assert "EdgeTTSConnectionFailed" not in w["text"]
 
     # 3. Test STT failure turn

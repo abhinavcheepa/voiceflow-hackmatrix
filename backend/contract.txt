@@ -252,6 +252,15 @@ shop auto_reply_decisions.masked_phone
 shop auto_reply_decisions.path
 shop auto_reply_decisions.phone
 shop auto_reply_decisions.reason
+shop bill_files.created_at
+shop bill_files.data
+shop bill_files.height
+shop bill_files.id
+shop bill_files.kind
+shop bill_files.layout
+shop bill_files.mime
+shop bill_files.name
+shop bill_files.width
 shop bill_items.amount
 shop bill_items.bill_id
 shop bill_items.gst_percent

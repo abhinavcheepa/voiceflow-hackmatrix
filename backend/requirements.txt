@@ -24,3 +24,5 @@ sqlcipher3>=0.7.0  # at-rest DB encryption (SQLCipher); optional, only used when
 numpy==2.4.6          # Audio DSP, embeddings comparison, and eval metrics
 soundfile==0.14.0     # Safe libsndfile WAV/FLAC/OGG decoding (IndicVoice & OmniVoice)
 pillow==13.0.0        # Image processing for WhatsApp vision attachments
+opencv-python-headless==4.14.0.94  # straightens and cleans the photo of a bill (bill_paper.py)
+pypdfium2==5.16.1     # first page of an uploaded bill PDF as a picture (bill_paper.py)

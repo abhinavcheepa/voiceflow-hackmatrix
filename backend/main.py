@@ -98,6 +98,7 @@ import whatsapp  # noqa: E402
 import whatsapp_web  # noqa: E402
 import adaptive  # noqa: E402
 import admin_link  # noqa: E402
+import bill_paper  # noqa: E402
 import billing  # noqa: E402
 import egress  # noqa: E402
 import load  # noqa: E402
@@ -122,6 +123,7 @@ app = FastAPI(
 )
 app.include_router(studio.router)
 app.include_router(billing.router)
+app.include_router(bill_paper.router)
 app.include_router(indicvoice_client.router)
 if not auth.IS_PROD:
     app.include_router(omnivoice_preview.router)
@@ -2633,6 +2635,8 @@ async def voice_preview(
         audio = await voice.synthesize(text, language, as_voice=voice_id, provider=chosen_provider)
     except indicvoice_client.IndicVoiceConsentError as err:
         raise HTTPException(err.status_code, err.reason) from err
+    except TimeoutError as e:
+        raise HTTPException(503, "Awaaz time par nahi bani, internet kamzor ho sakta hai. Thodi der baad dobara dabayein.") from e
     except RuntimeError as e:
         raise HTTPException(503, str(e))
     db.record_usage_event(tenant, "voice", "Awaaz banayi", math.ceil(len(text) / 300))

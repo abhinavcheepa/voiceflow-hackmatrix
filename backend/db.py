@@ -1209,6 +1209,19 @@ CREATE TABLE IF NOT EXISTS bill_items (
 );
 CREATE INDEX IF NOT EXISTS idx_bill_items_bill ON bill_items(bill_id);
 
+-- What the shop photographed or uploaded (bill_paper.py): its empty bill, on which new bills are written, and old bills.
+CREATE TABLE IF NOT EXISTS bill_files (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL CHECK (kind IN ('blank', 'old')),
+    name        TEXT NOT NULL,
+    mime        TEXT NOT NULL,
+    data        BLOB NOT NULL,
+    width       INTEGER NOT NULL,
+    height      INTEGER NOT NULL,
+    layout      TEXT,              -- blank only: JSON, where each thing is written
+    created_at  TEXT NOT NULL
+);
+
 -- Web Push subscriptions — the browser sends its PushSubscription object.
 CREATE TABLE IF NOT EXISTS push_subscriptions (
     endpoint         TEXT PRIMARY KEY,
@@ -3859,6 +3872,52 @@ def delete_bill(bill_id: int) -> None:
     with connect() as conn:
         conn.execute("DELETE FROM bill_items WHERE bill_id = ?", (bill_id,))
         conn.execute("DELETE FROM bills WHERE id = ?", (bill_id,))
+
+
+_BILL_FILE = "id, kind, name, mime, LENGTH(data) AS size, width, height, layout, created_at"
+
+
+def _bill_file(r) -> dict:
+    return {"id": r["id"], "kind": r["kind"], "name": r["name"], "type": r["mime"], "size": r["size"],
+            "width": r["width"], "height": r["height"], "layout": json.loads(r["layout"]) if r["layout"] else None,
+            "createdAt": r["created_at"]}
+
+
+def bill_files() -> list[dict]:
+    with connect() as conn:
+        return [_bill_file(r) for r in conn.execute(f"SELECT {_BILL_FILE} FROM bill_files ORDER BY id DESC")]
+
+
+def add_bill_file(kind: str, name: str, room: int, mime: str, data: bytes, width: int, height: int, layout: dict | None) -> dict | None:
+    """Keep one file; a new empty bill takes the place of the last one. None when the shop has used its `room` in bytes."""
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        used = conn.execute("SELECT COALESCE(SUM(LENGTH(data)), 0) FROM bill_files WHERE ? = 'old' OR kind = 'old'", (kind,)).fetchone()[0]
+        if used + len(data) > room:
+            return None
+        if kind == "blank":
+            conn.execute("DELETE FROM bill_files WHERE kind = 'blank'")
+        r = conn.execute("INSERT INTO bill_files (kind, name, mime, data, width, height, layout, created_at) VALUES (?,?,?,?,?,?,?,?) "
+                         f"RETURNING {_BILL_FILE}",
+                         (kind, name, mime, data, width, height, json.dumps(layout) if layout else None,
+                          datetime.now(timezone.utc).isoformat())).fetchone()
+        return _bill_file(r)
+
+
+def bill_file(file_id: int) -> dict | None:
+    with connect() as conn:
+        r = conn.execute("SELECT mime, data FROM bill_files WHERE id = ?", (file_id,)).fetchone()
+    return dict(r) if r else None
+
+
+def set_bill_layout(file_id: int, layout: str) -> bool:
+    with connect() as conn:
+        return conn.execute("UPDATE bill_files SET layout = ? WHERE id = ? AND kind = 'blank'", (layout, file_id)).rowcount == 1
+
+
+def delete_bill_file(file_id: int) -> None:
+    with connect() as conn:
+        conn.execute("DELETE FROM bill_files WHERE id = ?", (file_id,))
 
 
 def get_active_bill(channel: str = "call") -> dict | None:

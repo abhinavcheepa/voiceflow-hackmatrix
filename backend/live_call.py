@@ -533,6 +533,8 @@ class LiveCall:
         except Exception as e:  # noqa: BLE001 - they can say it once more
             log.warning("listening again failed on %s: %s", self.session.id, webcall.mask_error(e))
             words = ""
+            await self.send({"type": "warning", "text": "Aapki baat sunai nahi di, internet kamzor ho sakta hai. "
+                                                        "Dobara boliye ya neeche likhiye."})
             if not self.answering():
                 spawn(self._ask_again())
         if not words.strip():

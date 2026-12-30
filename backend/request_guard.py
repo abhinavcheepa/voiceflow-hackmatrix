@@ -39,7 +39,7 @@ GZIP = re.compile(
 SAFETY = {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "strict-origin-when-cross-origin",
-    "Permissions-Policy": "camera=(), geolocation=(), microphone=(self)",
+    "Permissions-Policy": "camera=(self), geolocation=(), microphone=(self)",
     "Strict-Transport-Security": "max-age=15552000",  # browsers ignore it on plain http
 }
 DOMAIN = "voiceguruai.in"  # Cloudflare passes it on (deploy/cloudflare-worker.js), so the Host header says Railway

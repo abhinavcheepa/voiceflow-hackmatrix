@@ -539,6 +539,9 @@ async def finalize(session: "Session") -> None:
             log.debug("learning extraction skipped for %s: %s", session.id, e)
 
 
+NO_VOICE = "Awaaz abhi nahi aa rahi, internet kamzor ho sakta hai. Jawab neeche likha hai."
+
+
 async def speak(ws, session: Session, text: str, stt_ms: int = 0) -> None:
     """Send one agent line: the words first, then sentence-streamed audio."""
     text = brain.sanitize_output(text, is_owner=session.assistant)
@@ -576,7 +579,7 @@ async def speak(ws, session: Session, text: str, stt_ms: int = 0) -> None:
             if "circuit breaker is OPEN" in str(e):
                 await ws.send_json({"type": "warning", "text": "Voice temporarily offline (text-only mode)."})
             else:
-                await ws.send_json({"type": "warning", "text": "Voice abhi available nahi hai."})
+                await ws.send_json({"type": "warning", "text": NO_VOICE})
         except Exception:
             pass
     finally:
@@ -620,7 +623,7 @@ async def speak_stream(ws, session: Session, sentence_gen, stt_ms: int = 0) -> s
     chunks = []
     chunk_idx = 0
     t0 = time.perf_counter()
-    first_audio_sent = False
+    first_audio_sent = silent = False
     session._interrupted_turn = False
 
     ready: asyncio.Queue = asyncio.Queue()
@@ -670,6 +673,7 @@ async def speak_stream(ws, session: Session, sentence_gen, stt_ms: int = 0) -> s
                     log.info("TURN STREAMED TTFA: %d ms (chunk 1) on %s", ttfa_ms, session.id)
             except Exception as e:
                 log.warning("TTS chunk %d failed on %s: %s", chunk_idx, session.id, mask_error(e))
+                silent = True
         else:
             await writer  # an AI failure is the caller's to answer, not ours to swallow
     finally:
@@ -679,6 +683,8 @@ async def speak_stream(ws, session: Session, sentence_gen, stt_ms: int = 0) -> s
     full_text = " ".join(chunks).strip()
     session.add("assistant", full_text)
     await ws.send_json({"type": "agent", "text": full_text, "agent": session.agent.get("name")})
+    if silent and not first_audio_sent:  # the page opens the microphone on this, not while sound is playing
+        await ws.send_json({"type": "warning", "text": NO_VOICE})
     return full_text
 
 

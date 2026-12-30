@@ -540,6 +540,16 @@ def test_only_the_main_owner_sees_technical_messages(site, monkeypatch):
     assert site.post("/api/voice/preview", headers=_as(TENANT), json={"text": "a", "provider": "zzz"}).json()["detail"] == "Unknown TTS provider: 'zzz'"
 
 
+def test_listening_to_a_voice_on_a_slow_line_says_what_is_wrong(site, monkeypatch):
+    """The voice took longer than 10 s: that was a "500" with "TTS provider edge exceeded total budget"."""
+    async def slow(*_, **__):
+        raise TimeoutError("TTS provider edge exceeded total budget (10.0s)")
+    monkeypatch.setattr(voice, "synthesize", slow)
+    r = site.post("/api/voice/preview", headers=_as(TENANT), json={"text": "Namaste"})
+    assert r.status_code == 503 and "internet" in r.json()["detail"]
+    assert db.credits(TENANT)["credits"] == 0
+
+
 def test_voice_providers_without_a_key_are_not_offered(site, monkeypatch):
     monkeypatch.setattr(voice, "_current_provider", lambda: "edge")  # the one in use is always listed
     monkeypatch.setattr(voice, "_cartesia_key", lambda: "")
