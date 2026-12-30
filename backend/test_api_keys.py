@@ -2,12 +2,15 @@
 
 import base64
 import json
+import os
+import re
 
 import httpx
 import pytest
 from cryptography.fernet import Fernet
 
 import api_keys
+import auth
 import brain
 import db
 import mailer
@@ -16,7 +19,7 @@ import phone_call
 import secrets_store
 import voice
 from test_admin_credits import PUBLIC, _admin, signed  # noqa: F401 (signed is a fixture)
-from test_production_ready import TENANT, _as, site  # noqa: F401 (site is a fixture)
+from test_production_ready import HERE, TENANT, _as, site  # noqa: F401 (site is a fixture)
 
 OLD = {"GROQ_API_KEY": "gsk-old-1111", "SARVAM_API_KEY": "srv-old-1111", "NVIDIA_KEY_LLM_1": "nv-old-1111",
        "PLIVO_AUTH_ID": "MA-old-1111", "PLIVO_AUTH_TOKEN": "pl-old-1111", "BREVO_API_KEY": "br-old-1111"}
@@ -227,3 +230,36 @@ def test_nobody_else_can_see_or_change_the_keys(site, companies, signed):
     body = json.dumps({"key": "gsk-new-2222"}).encode()  # from the owner's laptop, to the live site
     assert signed("GET", "/api/admin/keys").json()["services"][1]["last4"] == "1111"
     assert signed("PUT", "/api/admin/keys/groq", body).json()["service"]["last4"] == "2222"
+
+
+def test_no_shop_finds_a_key_at_any_address_or_changes_one(site, companies, monkeypatch):
+    """Every address of the server, asked by a signed-in shop that sends a key of its own along."""
+    async def silent(*_, **__):
+        raise RuntimeError("no voice here")
+    monkeypatch.setattr(voice, "synthesize", silent)
+    monkeypatch.setattr(auth, "API_TOKEN", "server-token-0123456789")
+    fill = {"service": "groq", "tenant": "default", "model_id": "sarvam"}
+    keys = {k: os.environ[k] for k in OLD}
+    hidden = [*OLD.values(), "server-token-0123456789", os.environ["SECRETS_KEY"]]
+    body = {"key": "gsk-thief-9999", "value": "gsk-thief-9999", "id": "x", "anyway": True, "tenant_id": "default"}
+    asked = 0
+    for route in main.app.routes:
+        for method in set(getattr(route, "methods", ())) - {"HEAD", "OPTIONS"}:
+            if route.path == "/api/events":
+                continue  # never ends; it carries news of calls and chats
+            url = re.sub(r"\{(\w+)(?::\w+)?\}", lambda m: fill.get(m[1], "1"), route.path)
+            r = site.request(method, url, headers={**PUBLIC, **_as(TENANT)}, json=None if method == "GET" else body, follow_redirects=False)
+            asked += 1
+            assert not [h for h in hidden if h in r.text + str(r.headers)], (method, url)
+            assert {k: os.environ[k] for k in OLD} == keys and not db.secrets_all(), (method, url)
+            assert not re.search(r"/keys?(/|$)|^/api/admin", url) or url == "/api/push/vapid-key" or r.status_code in (403, 404), (method, url, r.status_code)
+    assert asked > 150
+
+
+def test_even_the_main_owner_changes_a_key_only_at_the_laptop(site, companies, monkeypatch):
+    """A stolen password alone must not be enough, and this older address asks no company first."""
+    monkeypatch.setattr(auth, "API_TOKEN", "server-token-0123456789")
+    for method in ("PUT", "DELETE"):
+        r = site.request(method, "/api/models/sarvam/key", headers={**PUBLIC, **_as("default")}, json={"value": "srv-new-2222"})
+        assert r.status_code == 404 and not db.secrets_all()
+    assert site.put("/api/models/sarvam/key", headers={**HERE, **_as("default")}, json={"value": "srv-new-2222"}).status_code == 200

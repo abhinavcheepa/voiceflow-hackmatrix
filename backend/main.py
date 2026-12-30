@@ -1319,7 +1319,7 @@ def _require_key_management_allowed(request: Request) -> None:
     auth.require_strict_principal(request)
 
 
-@app.put("/api/models/{model_id:path}/key", dependencies=[Depends(_owner_only)])
+@app.put("/api/models/{model_id:path}/key", dependencies=[Depends(_admin_panel_only)])
 def set_model_key(model_id: str, request: Request, payload: dict = Body(...)) -> dict:
     import secrets_store
     _require_key_management_allowed(request)
@@ -1340,7 +1340,7 @@ def set_model_key(model_id: str, request: Request, payload: dict = Body(...)) ->
     return {"ok": True, "keyEnv": key_env, "keyStatus": secrets_store.status(key_env)}
 
 
-@app.delete("/api/models/{model_id:path}/key", dependencies=[Depends(_owner_only)])
+@app.delete("/api/models/{model_id:path}/key", dependencies=[Depends(_admin_panel_only)])
 def delete_model_key(model_id: str, request: Request) -> dict:
     import secrets_store
     _require_key_management_allowed(request)
