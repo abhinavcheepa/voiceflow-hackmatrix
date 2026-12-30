@@ -484,6 +484,19 @@ def test_pages_of_the_old_address_open_at_the_new_one_but_calls_stay(site):
     assert site.post("/api/phone/answer", headers=old, follow_redirects=False).status_code == 403  # not signed by Plivo
 
 
+def test_the_app_link_shows_a_stranger_the_website_first(site):
+    def go(path, **head):
+        r = site.get(path, headers={"Host": "voiceguruai.in", "X-Forwarded-For": "203.0.113.7", **head}, follow_redirects=False)
+        return r.status_code, r.headers.get("location")
+
+    assert go("/app") == go("/app/") == (302, "/")
+    assert go("/app?utm_source=ig") == (302, "/?utm_source=ig")  # the campaign is still counted
+    for path in ("/app?login=1", "/app?signup=1", "/app/calls"):  # the website's buttons, and a link from a notification
+        assert go(path) == (200, None), path
+    assert go("/app", Cookie=f"{auth.SESSION_COOKIE_NAME}={auth.issue_session('default')[0]}") == (200, None)
+    assert go("/app", Cookie=f"{auth.SESSION_COOKIE_NAME}=made-up") == (302, "/")
+
+
 @pytest.mark.parametrize("api_token", ["", "server-token"])  # the laptop has none, a hosted server must have one
 def test_a_shop_is_never_told_to_sign_in_again_on_its_own_pages(site, monkeypatch, api_token):
     """The dashboard empties every page on a 401, so one wrong 401 hid a signed-in shop's agents."""

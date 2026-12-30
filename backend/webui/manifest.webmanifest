@@ -3,7 +3,7 @@
   "short_name": "VoiceGuru",
   "description": "AI voice agent dashboard",
   "id": "/app",
-  "start_url": "/app",
+  "start_url": "/app?login=1",
   "scope": "/",
   "display": "standalone",
   "background_color": "#080c14",

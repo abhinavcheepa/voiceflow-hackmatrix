@@ -332,7 +332,7 @@ def test_public_pages_unknown_addresses_and_where_visitors_leave(site):
     def visit(path, ip="203.0.113.7", **head):
         return site.get(path, headers={**PUBLIC, "X-Forwarded-For": ip, "User-Agent": BROWSER, **head})
 
-    for path in ("/", "/pricing", "/how-it-works", "/privacy", "/terms", "/refunds", "/app", "/app/calls", "/me"):
+    for path in ("/", "/pricing", "/how-it-works", "/privacy", "/terms", "/refunds", "/app?login=1", "/app/calls", "/me"):
         r = visit(path)
         assert r.status_code == 200 and "text/html" in r.headers["content-type"], path
     for path in ("/kuch-bhi", "/404", "/admin", "/pricing/x", "/.env", "/site/../index.htm"):

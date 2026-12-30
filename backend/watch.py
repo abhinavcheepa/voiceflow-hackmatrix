@@ -27,7 +27,7 @@ EVERY = 600  # seconds
 LATE = timedelta(minutes=10)
 MIN_FREE = 50 * 1024 * 1024
 # What a stranger must get: the page with these words in it, or a closed door.
-VISIT = (("/", 200, "VoiceGuru"), ("/app", 200, "VoiceGuru"), ("/pricing", 200, "VoiceGuru"), ("/health/ready", 200, '"db":true'),
+VISIT = (("/", 200, "VoiceGuru"), ("/app?login=1", 200, "VoiceGuru"), ("/pricing", 200, "VoiceGuru"), ("/health/ready", 200, '"db":true'),
          ("/api/stats", 401, ""), ("/api/v1/calls", 401, ""), ("/api/admin/overview", 401, ""))
 
 _checks: dict[str, dict] = {}

@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 SITE = sys.argv[1].rstrip("/")
 # address, expected answer, words that must be in it
-VISIT = [("/", 200, "VoiceGuru"), ("/app", 200, "VoiceGuru"), ("/pricing", 200, "VoiceGuru"), ("/health/ready", 200, '"db":true'),
+VISIT = [("/", 200, "VoiceGuru"), ("/app?login=1", 200, "VoiceGuru"), ("/pricing", 200, "VoiceGuru"), ("/health/ready", 200, '"db":true'),
          ("/api/stats", 401, ""), ("/api/admin/overview", 401, "")]
 ROBOT_NEEDS = 90  # seconds after a start until the app's own robot (watch.py) has looked at everything
 

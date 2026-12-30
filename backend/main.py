@@ -3948,6 +3948,10 @@ if os.path.isdir(_WEBUI):
         name = full_path.strip("/") or "home"
         first = name.split("/")[0]
         here = _from_this_computer(request)
+        inside = first == "app" and auth.verify_session_token(request.cookies.get(auth.SESSION_COOKIE_NAME))
+        if name == "app" and not inside and not here and not {"login", "signup"} & request.query_params.keys():
+            # A shared link shows a stranger the website first. Its own buttons ask for the login by name.
+            return RedirectResponse("/" + (f"?{request.url.query}" if request.url.query else ""), 302, no_cache)
         if first in ("app", "me") or (first == "admin" and here) or not os.path.isdir(_SITE):
             page = os.path.join(_WEBUI, "index.html")
         else:
@@ -3956,6 +3960,5 @@ if os.path.isdir(_WEBUI):
                 return FileResponse(os.path.join(_SITE, "404.html"), 404, no_cache)
         agent = request.headers.get("user-agent", "")
         if "Mozilla" in agent and not re.search("bot|crawl|spider", agent, re.I) and not here:
-            inside = first == "app" and auth.verify_session_token(request.cookies.get(auth.SESSION_COOKIE_NAME))
             db.record_visit(_visitor(request), db.INSIDE if inside else _PAGES.get(first, first), _source(request))
         return FileResponse(page, headers=no_cache)
