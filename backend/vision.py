@@ -1,5 +1,5 @@
 """Part N5: Multimodal Vision for WhatsApp Images.
-Uses deepseek-ai/deepseek-v4.1-flash hosted on NVIDIA NIM.
+Uses nvidia/nemotron-3.5-super-vl-120b-a12b hosted on NVIDIA NIM.
 
 PRIVACY & SAFETY:
 - STRICTLY OPT-IN per agent or via WHATSAPP_VISION_ENABLED=1.
@@ -23,11 +23,11 @@ MAX_IMAGE_SIZE_BYTES = 2 * 1024 * 1024  # 2 MB cap
 MAX_IMAGE_DIMENSION = 1920
 
 NVIDIA_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
-NVIDIA_MODEL_VISION = os.getenv("NVIDIA_MODEL_VISION", "deepseek-ai/deepseek-v4.1-flash")
+NVIDIA_MODEL_VISION = os.getenv("NVIDIA_MODEL_VISION", "nvidia/nemotron-3.5-super-vl-120b-a12b")
 
 PRIVACY_NOTICE = (
     "Privacy Notice: Customer images sent to external cloud provider "
-    "(NVIDIA DeepSeek Vision) for OCR and description. Opt-in required per agent."
+    "(NVIDIA) for OCR and description. Opt-in required per agent."
 )
 
 _client: httpx.AsyncClient | None = None
@@ -87,7 +87,7 @@ async def describe_image(
     api_key: str | None = None,
     base_url: str | None = None,
 ) -> str:
-    """Describe/OCR a customer WhatsApp image into text using deepseek-ai/deepseek-v4.1-flash.
+    """Describe/OCR a customer WhatsApp image into text using nvidia/nemotron-3.5-super-vl-120b-a12b.
     
     Guards:
     1. Opt-in verification: rejects immediately if vision is disabled.
@@ -135,6 +135,7 @@ async def describe_image(
         ],
         "max_tokens": 512,
         "temperature": 0.2,
+        "chat_template_kwargs": {"enable_thinking": False},  # else the thinking uses up max_tokens
     }
 
     try:

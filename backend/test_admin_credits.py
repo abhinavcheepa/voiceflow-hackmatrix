@@ -127,11 +127,14 @@ def test_owner_picks_the_engine_of_one_shop_and_no_other(site, monkeypatch):
         assert voice.profile()["voiceId"] == "hi-IN-SwaraNeural"  # a voice that the new service has
     assert now() == before
     assert "providers" not in site.get("/api/voice/profile", headers=_as(TENANT)).json()
-    for bad in ({"tts": "cartesia"}, {"llm": "edge"}, {"stt": "voicestudio-asr"}, {"tts": "magpie"}, {"llm": "nvidia/nemotron-3.5-lightning-30b-a3b"}):
+    for bad in ({"tts": "cartesia"}, {"llm": "edge"}, {"stt": "voicestudio-asr"}, {"tts": "magpie"}, {"llm": "nvidia/nemotron-3.5-lightning-30b-a3b"}, {"llm": "deepseek-ai/deepseek-v4.1-flash"}):
         assert _admin(site, "PUT", f"users/{TENANT}/engine", **bad).status_code in (400, 422), bad
     assert _admin(site, "PUT", f"users/{TENANT}/engine", llm="", tts="", stt="").json()["engine"] == dict.fromkeys(choice, "")
     engines = _admin(site, "GET", "engines").json()
     assert {e["id"]: e["ready"] for e in engines["tts"]}["cartesia"] is False
+    shown = [e for part in engines.values() for e in part]
+    assert {e["id"] for e in shown} == set(main.PROVIDER_REGISTRY)  # none left out: one that cannot be used says why
+    assert all(e["why"] for e in shown if not e["ready"])
     assert "sarvam-105b-conversations" in [e["id"] for e in engines["llm"]]
 
 

@@ -110,7 +110,7 @@ def test_whatsapp_handle_image_opt_out(monkeypatch):
 
 
 def test_describe_image_payload_and_mock_response():
-    """When enabled, image is base64 encoded and sent with correct DeepSeek schema."""
+    """When enabled, image is base64 encoded and sent to the NVIDIA photo model."""
     async def _test():
         raw_bytes = _create_dummy_image_with_exif()
 
@@ -138,7 +138,7 @@ def test_describe_image_payload_and_mock_response():
             # Inspect call arguments
             call_kwargs = mock_client.post.call_args[1]
             json_payload = call_kwargs["json"]
-            assert json_payload["model"] == "deepseek-ai/deepseek-v4.1-flash"
+            assert json_payload["model"] == "nvidia/nemotron-3.5-super-vl-120b-a12b"
             content_items = json_payload["messages"][0]["content"]
             assert any(item.get("type") == "image_url" for item in content_items)
             assert any("data:image/jpeg;base64," in item.get("image_url", {}).get("url", "") for item in content_items)

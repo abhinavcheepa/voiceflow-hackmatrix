@@ -30,7 +30,7 @@ SLOTS = [
 
 TARGET_MODELS = [
     "nvidia/nemotron-3.5-lightning-30b-a3b",
-    "deepseek-ai/deepseek-v4.1-flash",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
     "whisper-large-v3",
     "magpie-tts-multilingual",
 ]

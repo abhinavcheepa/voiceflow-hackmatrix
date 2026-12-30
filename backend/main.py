@@ -1217,6 +1217,8 @@ def _usable_model(cat: str, model_id: str) -> dict:
     entry = PROVIDER_REGISTRY.get(model_id)
     if not entry or entry["type"] != cat:
         raise HTTPException(400, f"Unknown or unregistered model_id: '{model_id}' for type '{cat}'")
+    if entry.get("retired"):
+        raise HTTPException(400, entry["retired"])
     if model_id in (studio.TTS, studio.ASR):
         try:
             # This sync endpoint runs in FastAPI's worker thread. Confirm the
@@ -3010,19 +3012,21 @@ def admin_credits(tenant: str, change: CreditChange) -> dict:
     return _admin_row(tenant)
 
 
-# On the owner's own computer only, or for photos and not for talking.
-_NOT_PER_SHOP = {studio.TTS, studio.ASR, "indicvoice", "deepseek-ai/deepseek-v4.1-flash"}
-# Tried on 28 December 2026 with a Hindi sentence. Shown with the reason; take a line out once it works.
-_FAILED_TRIAL = {
-    "magpie": "Jaanch mein is awaaz se jawab nahi aaya",
-    "local": "Jaanch mein ye Hindi theek se nahi samajh paya",
+# Models no shop can get, with the reason the owner sees. Last tried on 30 December 2026; take a line out once it works.
+_NOT_FOR_SHOPS = {
+    studio.TTS: "Sirf aapke laptop ke VoiceStudio program se chalta hai, dukaanon ke liye nahi",
+    studio.ASR: "Sirf aapke laptop ke VoiceStudio program se chalta hai, dukaanon ke liye nahi",
+    "indicvoice": "Iske liye alag GPU server chahiye, jo abhi nahi hai",
+    "magpie": "Key sahi hai, par NVIDIA ki ye awaaz jawab nahi de rahi",
+    "local": "Laptop wala chhota Whisper Hindi galat likhta hai. Groq Whisper chunein, wo bada Whisper hai",
+    "nvidia/nemotron-3.5-lightning-30b-a3b": "Chalta hai, par dukaan ka pata aur time apne mann se bana deta hai. Nemotron Super 120B chunein",
 }
 
 
 def _shop_model(part: str, model_id: str) -> None:
     """Raises the reason if a shop cannot get this model."""
-    if model_id in _NOT_PER_SHOP or model_id in _FAILED_TRIAL:
-        raise HTTPException(422, _FAILED_TRIAL.get(model_id, f"{model_id} kisi dukaan ko nahi diya ja sakta."))
+    if model_id in _NOT_FOR_SHOPS:
+        raise HTTPException(422, _NOT_FOR_SHOPS[model_id])
     _usable_model(part, model_id)
 
 
@@ -3031,8 +3035,6 @@ def admin_engines() -> dict:
     """The models the owner can give a business, and why one cannot be used right now."""
     out: dict[str, list] = {part: [] for part in db.ENGINE_PARTS}
     for model_id, entry in PROVIDER_REGISTRY.items():
-        if model_id in _NOT_PER_SHOP:
-            continue
         why = ""
         try:
             _shop_model(entry["type"], model_id)
