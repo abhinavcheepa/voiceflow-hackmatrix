@@ -15,6 +15,7 @@ import io
 import json
 import logging
 import os
+import re
 import secrets
 import subprocess
 import time
@@ -68,6 +69,21 @@ async def ring(number: str, to: str, base: str) -> tuple[int, str]:
                   "time_limit": webcall_gate.MAX_WEBCALL_DURATION_SECONDS + 30,
                   "answer_url": f"{base}/api/phone/outgoing", "hangup_url": f"{base}/api/phone/over"})
     return r.status_code, r.text
+
+
+async def hang_up(call_id: str) -> None:
+    """Plivo's pages disagree on whether a call ends when our end of the sound does, so it is told to end it."""
+    account = os.getenv("PLIVO_AUTH_ID")
+    if not account or not re.fullmatch(r"[0-9A-Fa-f-]{36}", call_id):  # without an id it would end every call we have
+        return
+    try:
+        async with httpx.AsyncClient(timeout=10) as http:
+            r = await http.delete(f"https://api.plivo.com/v1/Account/{account}/Call/{call_id}/",
+                                  auth=(account, os.environ["PLIVO_AUTH_TOKEN"]))
+        if r.status_code not in (204, 404):  # 404: they put the phone down first
+            log.warning("Plivo did not end a call: %s", r.status_code)
+    except httpx.HTTPError as e:
+        log.warning("Plivo did not end a call: %s", type(e).__name__)
 
 
 def signed_by_plivo(url: str, params: dict[str, str], nonce: str, signatures: str) -> bool:
@@ -157,8 +173,8 @@ class Listener:
 class PlivoSocket:
     """Plivo's messages, in the shape of a browser's socket."""
 
-    def __init__(self, ws, stream_id: str) -> None:
-        self.ws, self.stream_id = ws, stream_id
+    def __init__(self, ws, stream_id: str, call_id: str = "") -> None:
+        self.ws, self.stream_id, self.call_id = ws, stream_id, call_id
 
     async def receive(self) -> dict:
         while True:
@@ -177,7 +193,8 @@ class PlivoSocket:
             await self.ws.send_json({"event": "clearAudio", "streamId": self.stream_id})
 
     async def close(self, code: int = 1000) -> None:
-        """main hangs up as soon as the talk is over."""
+        """main closes the socket itself as soon as the talk is over."""
+        await hang_up(self.call_id)
 
 
 class PhoneLine:
@@ -271,7 +288,7 @@ async def talk(ws, session: webcall.Session) -> None:
     message = {}
     while message.get("event") != "start":
         message = json.loads(await asyncio.wait_for(ws.receive_text(), 10))
-    ws = PlivoSocket(ws, message["start"]["streamId"])
+    ws = PlivoSocket(ws, message["start"]["streamId"], message["start"].get("callId", ""))
     import live_call  # it needs this module's sound helpers
 
     if live_call.available():
@@ -285,8 +302,10 @@ async def talk(ws, session: webcall.Session) -> None:
         while not answering.done():
             message = await asyncio.wait_for(ws.receive(), idle)
             now = time.monotonic()
-            if message["type"] == "websocket.disconnect" or now - started > webcall_gate.MAX_WEBCALL_DURATION_SECONDS:
+            if message["type"] == "websocket.disconnect":
                 return
+            if now - started > webcall_gate.MAX_WEBCALL_DURATION_SECONDS:
+                return await ws.close()
             rest += message["bytes"]
             while len(rest) >= FRAME:
                 frame, rest = rest[:FRAME], rest[FRAME:]
@@ -297,8 +316,9 @@ async def talk(ws, session: webcall.Session) -> None:
                     await line.hush()
             if listener.turn or line.busy:
                 last_heard = now
-            if now - max(last_heard, line.playing_until) > idle:
-                return
+            # shortcut: a silence without a goodbye still lasts a minute here, live_call ends it sooner
+            if now - max(last_heard, line.playing_until) > (webcall.AFTER_GOODBYE if session.over else idle):
+                return await ws.close()
         answering.result()  # it only stops by failing: say why in the log
     except asyncio.TimeoutError:
         log.info("no sound on %s, hanging up", session.id)

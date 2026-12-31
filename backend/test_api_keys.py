@@ -242,18 +242,18 @@ def test_no_shop_finds_a_key_at_any_address_or_changes_one(site, companies, monk
     keys = {k: os.environ[k] for k in OLD}
     hidden = [*OLD.values(), "server-token-0123456789", os.environ["SECRETS_KEY"]]
     body = {"key": "gsk-thief-9999", "value": "gsk-thief-9999", "id": "x", "anyway": True, "tenant_id": "default"}
-    asked = 0
-    for route in main.app.routes:
-        for method in set(getattr(route, "methods", ())) - {"HEAD", "OPTIONS"}:
-            if route.path == "/api/events":
-                continue  # never ends; it carries news of calls and chats
-            url = re.sub(r"\{(\w+)(?::\w+)?\}", lambda m: fill.get(m[1], "1"), route.path)
-            r = site.request(method, url, headers={**PUBLIC, **_as(TENANT)}, json=None if method == "GET" else body, follow_redirects=False)
-            asked += 1
-            assert not [h for h in hidden if h in r.text + str(r.headers)], (method, url)
-            assert {k: os.environ[k] for k in OLD} == keys and not db.secrets_all(), (method, url)
-            assert not re.search(r"/keys?(/|$)|^/api/admin", url) or url == "/api/push/vapid-key" or r.status_code in (403, 404), (method, url, r.status_code)
-    assert asked > 150
+    every = {(m, r.path) for r in main.app.routes for m in getattr(r, "methods", None) or ()}
+    # The added parts (bills, billing, cloned voices) are not in that list.
+    every |= {(m.upper(), path) for path, ways in main.app.openapi()["paths"].items() for m in ways}
+    assert {("GET", "/api/bill-files"), ("GET", "/api/admin/keys"), ("PUT", "/api/models/{model_id}/key")} <= every
+    for method, path in sorted(every):
+        if method in ("HEAD", "OPTIONS") or path == "/api/events":
+            continue  # /api/events never ends; it carries news of calls and chats
+        url = re.sub(r"\{(\w+)(?::\w+)?\}", lambda m: fill.get(m[1], "1"), path)
+        r = site.request(method, url, headers={**PUBLIC, **_as(TENANT)}, json=None if method == "GET" else body, follow_redirects=False)
+        assert not [h for h in hidden if h in r.text + str(r.headers)], (method, url)
+        assert {k: os.environ[k] for k in OLD} == keys and not db.secrets_all(), (method, url)
+        assert not re.search(r"/keys?(/|$)|^/api/admin", url) or url == "/api/push/vapid-key" or r.status_code in (403, 404), (method, url, r.status_code)
 
 
 def test_even_the_main_owner_changes_a_key_only_at_the_laptop(site, companies, monkeypatch):

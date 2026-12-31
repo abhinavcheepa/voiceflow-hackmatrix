@@ -14,6 +14,7 @@ import websockets
 import brain
 import db
 import live_call
+import voice
 import webcall
 
 LOUD = audioop.lin2ulaw(b"\x00\x20\x00\xe0" * (live_call.FRAME // 2), 2)
@@ -457,3 +458,135 @@ def test_a_breath_in_a_phone_number_does_not_split_it():
     ears = live_call.Ears("hi-IN", "")
     ears.heard = {0: "मेरा नंबर 987654।", 1: "", 2: "3210 है।"}
     assert ears.words() == "मेरा नंबर 987654 3210 है।"
+
+
+SUNITA = {"name": "Sunita", "note": "", "purpose": "Order ready hai", "campaign": "t"}
+
+
+@pytest.mark.parametrize("calling, heard, answer, over", [
+    # The model's own last lines, from trial calls.
+    (SUNITA, "अच्छा ठीक है, मैं शाम को आ जाऊँगी", "Ji, toh aap aaj shaam ko aa rahi hain, dhanyavaad. 🙏", True),
+    (SUNITA, "हाँ बोलो", "Ji, aap aaj shaam ko aa rahi hain, dhanyavaad, phir milte hain! 🙏", True),
+    (SUNITA, "हाँ पक्का", "ठीक है, शनिवार को 2000 रुपये देने की बात पक्की है। धन्यवाद, शुभ दिन। 🙏", True),
+    (SUNITA, "वो रात को मिलेगा", "ठीक है, धन्यवाद। मैं रात में उनसे बात कर लूँगी। नमस्कार! 🙏", True),
+    (SUNITA, "Okay I will come tomorrow, thank you", "Got it, you'll come tomorrow. Thank you, and goodbye! 😊", True),
+    (SUNITA, "नहीं, रॉन्ग नंबर है", "माफ़ कीजिए। तो मैं किस समय फिर से संपर्क करूँ? धन्यवाद।", False),
+    (SUNITA, "हाँ बोलो", "समय देने के लिए धन्यवाद। आपका ऑर्डर तैयार है।", False),
+    (None, "अच्छा ठीक है, धन्यवाद", "ठीक है, धन्यवाद! 🙏", True),
+    (None, "नहीं बस", "जी, धन्यवाद।", True),
+    (None, "आपका बताशा बहुत अच्छा था", "जी, धन्यवाद!", False),  # praise, not the end
+    (None, "चलो ठीक है, रखता हूँ", "ठीक है, कुछ और चाहिए? 😊", True),
+    (None, "कल सुबह आऊँगी। ओके बाय", "जी, ठीक है।", True),
+    (None, "मुझे दो किलो बताशा बाय करना है", "दो किलो 140 रुपये का पड़ेगा।", False),  # "buy"
+    (None, "आई वांट टू बाय", "Sure, two kilos are 140 rupees.", False),
+    (None, "आप फोन रखते हैं", "जी, हम फोन रखते हैं।", False),  # a shop that sells them
+    (None, "फोन रख दीजिए", "जी, ठीक है।", True),
+    (None, "नमस्ते", "नमस्ते!", False),
+    (None, "दुकान कहाँ है", "मस्जिद के बायीं तरफ।", False),
+    (None, "कोई ऑफर है", "जी, बाय वन गेट वन चल रहा है।", False),
+    (None, "ये कौन सी दुकान है", "जी, नमस्ते स्वीट्स है।", False),
+    (None, "कार्ड दिखाइए", "शुभ विवाह कार्ड 10 रुपये का है।", False),
+    (None, "धन्यवाद", "आपका दिन शुभ हो।", True),
+    (SUNITA, "हाँ बोल रही हूँ", "जी, धन्यवाद।", False),  # she has not been told anything yet
+    (SUNITA, "हाँ बोलो", "समय देने के लिए धन्यवाद, आपका ऑर्डर तैयार है।", False),
+    (None, "दुकान कब तक खुली है", "रात 9 बजे तक।", False),
+])
+def test_when_a_talk_is_over(calling, heard, answer, over):
+    s = webcall.Session(phone="919800000000", calling=calling)
+    s.add("assistant", s.greeting)
+    assert not s.over
+    if heard != "हाँ बोल रही हूँ":
+        s.add("user", "हाँ जी")
+        s.add("assistant", "जी, बताइए।")
+    s.add("user", heard)
+    assert not s.over
+    s.add("assistant", answer)
+    assert s.over is over
+    s.assistant = True  # the owner's "bye bol do" is an order
+    assert not s.over
+
+
+class Phone(Browser):
+    """A line that carries silence, and what the caller says at a given moment."""
+
+    def __init__(self, call_says=()):
+        super().__init__()
+        self.plan, self.began, self.closed = list(call_says), time.monotonic(), 0.0
+
+    async def receive(self):
+        await asyncio.sleep(0.01)
+        if self.plan and time.monotonic() - self.began > self.plan[0][0]:
+            return {"type": "websocket.receive", "text": json.dumps({"type": "say", "text": self.plan.pop(0)[1]})}
+        if time.monotonic() - self.began > 3:
+            return {"type": "websocket.disconnect"}
+        return {"type": "websocket.receive", "bytes": QUIET}
+
+    async def close(self, code=1000):
+        self.closed = time.monotonic() - self.began
+
+
+@pytest.fixture
+def line(monkeypatch):
+    """Runs a whole call: `line(what is said when, the agent's answer)`. Sounds are 0.1 s long, waits are short."""
+    async def speech(self, text):
+        yield b"\xff" * (self.rate // 10)
+
+    async def nothing(*_):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(live_call.LiveCall, "speech", speech)
+    monkeypatch.setattr(live_call.Ears, "run", nothing)
+    monkeypatch.setattr(live_call, "_shake_hands", lambda: asyncio.sleep(0))
+    monkeypatch.setattr(voice, "sarvam_voice", lambda *_: None)
+    monkeypatch.setattr(webcall, "AFTER_GOODBYE", 0.3)
+    monkeypatch.setattr(webcall, "AFTER_A_STATEMENT", 0.8)
+
+    def run(says, answers, on_phone=True):
+        answers = list(answers)
+
+        async def reply_stream(*_a, **_k):
+            yield answers.pop(0)
+
+        monkeypatch.setattr(brain, "reply_stream", reply_stream)
+        ws = Phone(says)
+        s = webcall.Session(phone="919800000000" if on_phone else "")
+        asyncio.run(live_call.talk(ws, s, on_phone=on_phone))
+        return ws, said_by(type("C", (), {"session": s}), "assistant")
+
+    return run
+
+
+@pytest.mark.parametrize("on_phone", [True, False])
+def test_the_agent_puts_the_phone_down_after_goodbye(line, on_phone):
+    ws, _ = line([(0.3, "ok bye")], ["Theek hai, bye."], on_phone)
+    assert 0.6 < ws.closed < 1.5
+
+
+def test_speaking_up_after_goodbye_keeps_the_call(line):
+    ws, said = line([(0.3, "ok bye"), (0.55, "ek baat aur, dukaan kab khulti hai")],
+                    ["Theek hai, bye.", "Subah 9 baje khulti hai, aaj kab aayenge?"])
+    assert not ws.closed and len(said) == 3
+
+
+def test_a_call_that_went_quiet_is_ended_with_a_goodbye(line):
+    ws, said = line([(0.3, "dukaan kab khulti hai")], ["Subah 9 baje."])
+    assert said[-1] in webcall.GOODBYE.values()
+    assert 1.4 < ws.closed < 2.6
+
+
+@pytest.mark.parametrize("words, answer", [
+    ("batasha chahiye", "Kitna kilo chahiye?"), ("batasha chahiye", "Ji, apna naam bata dijiye."),
+    ("ek minute rukiye", "Ji, main line par hoon.")])
+def test_somebody_who_is_thinking_is_waited_for(line, words, answer):
+    ws, said = line([(0.3, words)], [answer])
+    assert not ws.closed and said[-1] == answer
+
+
+def test_ok_bye_to_the_agents_goodbye_needs_no_second_goodbye(call):
+    async def run():
+        call.session.add("user", "kal aaunga")
+        call.session.add("assistant", "Theek hai, dhanyavaad, namaste.")
+        await says(call, "ok bye", 40)
+
+    asyncio.run(run())
+    assert not call.asked and not call.turn and call.session.over

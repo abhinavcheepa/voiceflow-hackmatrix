@@ -316,3 +316,44 @@ def test_caller_number_is_enough_to_book_but_not_to_hear_records(tenant):  # noq
         assert "saved" in tools.run("book_appointment", {"item": "Haircut", "when": "kal"}, ctx)
         assert db.bookings_for(CALLER)
         assert "not identified" in tools.run("search_knowledge", {"query": "haircut", "source": "bookings"}, ctx)
+
+
+@pytest.fixture
+def plivo(monkeypatch):
+    """What Plivo is told to hang up."""
+    asked, real = [], httpx.AsyncClient
+
+    def answer(request):
+        asked.append((request.method, str(request.url)))
+        return httpx.Response(204)
+
+    monkeypatch.setenv("PLIVO_AUTH_ID", "MATEST")
+    monkeypatch.setattr(phone_call.httpx, "AsyncClient", lambda **k: real(transport=httpx.MockTransport(answer)))
+    return asked
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_after_goodbye_plivo_is_told_to_end_this_call(shop, client, talk, plivo, monkeypatch, live):
+    call_id = "3a2e4c90-dcee-4931-8a59-f123ab507e60"
+
+    monkeypatch.setattr(live_call, "available", lambda: live)
+    monkeypatch.setattr(live_call.Ears, "run", lambda self: asyncio.sleep(60))
+    monkeypatch.setattr(live_call, "_shake_hands", lambda: asyncio.sleep(0))
+    monkeypatch.setattr(voice, "sarvam_voice", lambda *_: None)
+    monkeypatch.setattr(main.webcall, "AFTER_GOODBYE", 0.2)
+    monkeypatch.setattr(main.webcall.Session, "over", property(lambda self: bool(self.history)))
+    with _pick_up(client) as ws:
+        ws.send_json({"event": "start", "start": {"streamId": "s-1", "callId": call_id}})
+        _next(ws, "playAudio")
+        for _ in range(20):
+            _say(ws, QUIET * 5)
+            time.sleep(0.05)
+        assert webcall_gate.gate.active_count == 0
+    assert plivo == [("DELETE", f"https://api.plivo.com/v1/Account/MATEST/Call/{call_id}/")]
+
+
+@pytest.mark.parametrize("call_id", ["", "/", "..", "3a2e4c90-dcee-4931-8a59-f123ab507e60/../"])
+def test_no_call_is_ended_without_its_own_id(plivo, monkeypatch, call_id):
+    monkeypatch.setenv("PLIVO_AUTH_TOKEN", "test-token")
+    asyncio.run(phone_call.hang_up(call_id))
+    assert plivo == []  # Plivo ends every call of the account when the id is missing

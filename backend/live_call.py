@@ -56,7 +56,7 @@ LANGUAGES = {"English": "en-IN", "Marathi": "mr-IN", "Tamil": "ta-IN", "Telugu":
 _HANGING = set("और या कि के का की को से में पर तो लेकिन मगर अगर क्योंकि मतलब जैसे एक मेरा मेरी मेरे मुझे मैं हम वो अ उम "
                "aur ya ki ke ka ko se mein par to lekin magar agar kyunki matlab jaise ek mera meri mere mujhe main hum "
                "and or but if so because the a an my i to for with of is um uh".split())
-_NODS = set("हाँ हां जी हम्म हूँ हूं ओके अच्छा ठीक है सही haan ha ji hmm hm ok okay accha acha theek thik hai yes yeah right".split())
+_NODS = webcall.NODS
 _GO_ON = set("बोलिए बोलिये बोलो बताइए बताइये बताओ boliye bolo bataiye batao".split())
 _FILLERS = set("है हैं हूँ हूं जी प्लीज़ प्लीज hai hain hoon ji please".split())
 
@@ -497,8 +497,9 @@ class LiveCall:
             if not words:
                 return
         settled = self.ears.settled()
+        parted = not self.guessing() and self.session.over
         if self.answering():
-            meant = [w for w in _words(words) if w not in _NODS | _GO_ON]
+            meant = [w for w in _words(words) if w not in _NODS | _GO_ON | (webcall.PARTING if parted else set())]
             if not meant or is_echo(words, " ".join(self.line.said)):
                 if self.quiet >= DONE and settled:
                     self._forget_turn()
@@ -507,7 +508,7 @@ class LiveCall:
                 return  # one quick word may still turn out to be a "haan"
             await self.cut_in()
         words = f"{self.earlier} {words}".strip()
-        if needs_no_answer(words, self.session.history):
+        if needs_no_answer(words, self.session.history) or (parted and webcall.only(words, _NODS | webcall.PARTING)):
             if self.quiet >= DONE and (settled or self.quiet >= DONE + LATE_WORDS):
                 await self._drop()
                 self._forget_turn()
@@ -615,10 +616,10 @@ class LiveCall:
         await self._begin(text)
         await self.line.release()
 
-    async def greet(self) -> None:
-        self.line = Line(self)
+    async def say(self, text: str) -> None:
+        self.line, self.saved, self.answered = Line(self), None, ""
         await self.line.release()
-        self.task = asyncio.create_task(webcall.speak(self.line, self.session, self.session.greeting))
+        self.task = asyncio.create_task(webcall.speak(self.line, self.session, text))
 
     async def hang_up(self) -> None:
         self.over = True
@@ -641,9 +642,9 @@ async def talk(ws, session: webcall.Session, on_phone: bool = False) -> None:
     spawn(call.learn_to_nod())
     spawn(_shake_hands())
     started, received, rest = time.monotonic(), 0, b""
-    last_sound = started
+    last_sound, patience = started, 0.0
     try:
-        await call.greet()
+        await call.say(session.greeting)
         while not call.over:
             try:
                 message = await asyncio.wait_for(ws.receive(), webcall_gate.WEBCALL_IDLE_TIMEOUT_SECONDS)
@@ -665,10 +666,20 @@ async def talk(ws, session: webcall.Session, on_phone: bool = False) -> None:
                     frame, rest = rest[:frame_size], rest[frame_size:]
                     await call.hear(frame)
                 if call.turn or call.answering():
-                    last_sound = time.monotonic()
-                elif on_phone and time.monotonic() - last_sound > webcall_gate.WEBCALL_IDLE_TIMEOUT_SECONDS:
+                    last_sound, patience = time.monotonic(), 0.0
+                    continue
+                patience = patience or session.patience()
+                if time.monotonic() - last_sound <= patience:
+                    continue
+                if session.over:
+                    log.info("goodbye was said on %s, hanging up", session.id)
+                    await call.send({"type": "ended", "reason": "goodbye"})
+                    return await ws.close()
+                if on_phone and patience >= webcall_gate.WEBCALL_IDLE_TIMEOUT_SECONDS:
                     log.info("no sound on %s, hanging up", session.id)  # a forgotten phone call costs money
-                    return
+                    return await ws.close()
+                if on_phone:  # in the browser they may be reading or typing
+                    await call.say(webcall.GOODBYE["English" if session.reply_language == "English" else "Hindi"])
             elif text := message.get("text"):
                 try:
                     data = json.loads(text)

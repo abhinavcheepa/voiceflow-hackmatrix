@@ -31,6 +31,7 @@ import opt_out
 import recording
 import tools
 import voice
+import webcall_gate
 
 log = logging.getLogger("voiceflow.webcall")
 
@@ -189,7 +190,35 @@ _SOMEBODY_ELSE = re.compile(
     r"|ek min|ek minute|ruko|rukiye|deta|deti|bulata|bulati|hold|(?:ka|ki|ke|का|की|के) (?:bhai|beta|beti|papa|mummy|maa|staff|भाई|बेटा|बेटी|पापा|मम्मी|माँ|मां|स्टाफ)"
     r"|नहीं|नही|नो|रॉन्ग|गलत|ग़लत|कौन|उनका|उनकी|उनके|उसका|उसकी|उसके|वाइफ|पत्नी|हस्बैंड|पति|एक मिनट|रुको|रुकिए|देता|देती|बुलाता|बुलाती) ")
 _SPEAKING = re.compile(r" (?:bol|बोल) (?:raha|rahi|rha|rhi|रहा|रही) ")
-_ME_SPEAKING = re.compile(r" (?:main|mai|mein|मैं|में) (?:hi |ही |to |तो )?(?:bol|बोल) ")
+_ME_SPEAKING = re.compile(r" (?:main|mai|mein|मैं|में) (?:hi |ही |to |तो )?(?:bol|बोल) "
+                          r"|^ (?:(?:haan|haa|han|hanji|ji|yes|हाँ|हां|हा|जी) )*(?:bol|बोल) ")  # "haan ji, bol raha hoon"
+
+# How a talk ends. Hanging up on somebody is worse than waiting, so only the last words count.
+AFTER_GOODBYE = 2  # seconds of quiet, so that they can still add something
+AFTER_A_STATEMENT = 10
+GOODBYE = {"Hindi": "ठीक है, धन्यवाद। नमस्ते।", "English": "Okay, thank you. Goodbye!"}
+PARTING = set("bye goodbye alvida namaste namaskar thank thanks you dhanyavaad dhanyavad shukriya chalo chaliye "
+              "बाय गुडबाय अलविदा नमस्ते नमस्कार थैंक थैंक्स यू धन्यवाद शुक्रिया चलो चलिए".split())
+_NO_MORE = set("nahi no bas नहीं नही बस".split())
+_HELLO = set("hello hi namaste namaskar हेलो हैलो नमस्ते नमस्कार".split())
+NODS = set("हाँ हां जी हम्म हूँ हूं ओके अच्छा ठीक है सही haan ha ji hmm hm ok okay accha acha theek thik hai yes yeah right".split())
+# Both at the very end: "बाय वन गेट वन", "Namaste Sweets" and "धन्यवाद, आपका ऑर्डर तैयार है" are not a farewell.
+_THANKS = re.compile(r" (?:thank you|thanks|dhanyava+d|shukriya|धन्यवाद|शुक्रिया|थैंक यू|थैंक्स)(?: \S+){0,2} $")
+_AGENT_BYE = re.compile(
+    r" (?:(?:good ?)?bye|alvida|namaste|namaskar|(?:good|great|nice|lovely) day(?: ahead)?|take care|(?:phir|फिर) (?:milte|milenge|मिलते|मिलेंगे)(?: hain| हैं)?|shubh (?:din|ratri)|din shubh ho"
+    r"|(?:गुड ?)?बाय|अलविदा|नमस्ते|नमस्कार|शुभ (?:दिन|रात्रि|संध्या)|दिन (?:शुभ|अच्छा|मंगलमय) (?:हो|रहे)|ख्याल (?:रखिएगा|रखिए|रखें))(?: ji| जी)? $")
+_CALLER_BYE = re.compile(
+    r" (?:(?<! to )(?<! टू )(?:bye|बाय)|good ?bye|गुड ?बाय|alvida|अलविदा"  # "I want to buy" is written "आई वांट टू बाय"
+    r"|(?:chalo|theek hai|ok|okay|accha|phone|call|चलो|चलिए|ठीक है|ओके|अच्छा|फोन|फ़ोन|कॉल) (?:main |मैं )?(?:phone |फोन |फ़ोन )?"
+    r"(?:rakht[ai] h(?:oon|un|u)|रखत[ाी] ह[ूु][ँं]?)"
+    r"|(?:phone|call|फोन|फ़ोन|कॉल) (?:(?:rakh|kaat|kat|cut|रख|काट|कट) (?:kar |कर )?(?:do|dijiye|दो|दीजिए|दीजिये)|rakho|kaato|रखो|रखिए|काटो))"
+    r"(?: (?:ji|जी|thank you|thanks|dhanyavaad|थैंक यू|धन्यवाद|bye|बाय))* $")
+_ASKS = re.compile(r"\?|(?:बता|बोल|\bbata|\bbol)\S*(?: (?:दीजिए|दीजिये|दें|दो|dijiye|dein|do))?\W*$", re.I)
+_HOLD_ON = re.compile(r" (?:ek (?:min|sec)|ruk|hold|wait|एक (?:मिन|सेक)|रुक|होल्ड|वेट)")
+
+
+def only(words: str, known: set[str]) -> bool:
+    return all(w in known for w in opt_out._clean_text(words).split())
 
 
 class Session:
@@ -314,6 +343,38 @@ class Session:
             self.met = any(SequenceMatcher(None, a, b).ratio() >= 0.8 for a in first for b in tools._name_tokens(heard))
         else:
             self.met = bool(_YES_ITS_ME.search(words))
+
+    @property
+    def over(self) -> bool:
+        """Goodbye was said and nothing is open, so the phone can be put down."""
+        before, last = ([{}, {}] + self.history)[-2:]
+        if self.assistant or last.get("role") != "assistant":
+            return False
+        if last["content"] in GOODBYE.values():
+            return True
+        if before.get("role") != "user":  # a greeting
+            return False
+        heard = f" {opt_out._clean_text(before['content'])} "
+        if _CALLER_BYE.search(heard):
+            return True
+        if "?" in last["content"] or (only(heard, NODS | _HELLO) and not only(heard, NODS)):  # namaste, said to a hello
+            return False
+        end = next((f" {s} " for s in map(opt_out._clean_text, reversed(re.split(r"[।.!]", last["content"]))) if s), "")
+        if self.calling:  # thanks alone, before they were told why we ring, ends nothing
+            may_end = sum(who == "Caller" for _, who, _ in self.log) > 1
+        else:
+            may_end = _THANKS.search(heard) or only(heard, NODS | PARTING | _NO_MORE)
+        return bool(_AGENT_BYE.search(end) or (may_end and _THANKS.search(end)))
+
+    def patience(self) -> float:
+        """How long the line may stay silent after the agent's last words."""
+        if self.over:
+            return AFTER_GOODBYE
+        before, last = ([{}, {}] + self.history)[-2:]
+        if last.get("role") != "assistant" or before.get("role") != "user" or _ASKS.search(last["content"]) or (
+                _HOLD_ON.search(f" {opt_out._clean_text(before['content'])}")):
+            return webcall_gate.WEBCALL_IDLE_TIMEOUT_SECONDS
+        return AFTER_A_STATEMENT
 
     def reminder(self) -> str:
         """Put behind their words on a call we made: a rule that stands only in the prompt is forgotten."""

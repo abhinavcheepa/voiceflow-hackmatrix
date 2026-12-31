@@ -390,6 +390,7 @@ def test_the_agent_knows_that_it_made_the_call(tenant):  # noqa: F811
 
 
 @pytest.mark.parametrize("said, them", [
+    ("हाँ जी, बोल रही हूँ।", True), ("haan bol raha hoon", True), ("बोल रहा हूँ बोलिए", True), ("हाँ सुरेश बोल रहा हूँ", False),
     ("हाँ बोलिए", True), ("जी मैं ही बोल रहा हूँ", True), ("haan ji boliye", True), ("yes speaking", True), ("बोलो क्या काम है", True),
     ("हेलो", False), ("कौन बोल रहा है", False), ("हाँ मैं उसका भाई बोल रहा हूँ", False), ("वो घर पे नहीं है", False),
     ("haan unki wife bol rahi hoon", False), ("wrong number", False), ("जी नहीं", False)])
