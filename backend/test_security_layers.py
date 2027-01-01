@@ -137,13 +137,14 @@ def test_two_step_login_from_start_to_a_lost_phone(site):
     begun = site.post("/api/auth/two-step/begin", json={"password": PASSWORD}, headers=me).json()
     assert begun["qr"].startswith("data:image/svg+xml") and _login(site).status_code == 200  # not on until confirmed
     assert site.post("/api/auth/two-step/confirm", json={"code": "000000x"}, headers=me).status_code == 400
-    recovery = site.post("/api/auth/two-step/confirm", json={"code": _now(begun["secret"])}, headers=me).json()["recovery"]
+    used = _now(begun["secret"])
+    recovery = site.post("/api/auth/two-step/confirm", json={"code": used}, headers=me).json()["recovery"]
     assert len(set(recovery)) == 8
 
     asked = _login(site)
     assert asked.status_code == 403 and asked.json()["detail"]["needsCode"] and "sessionToken" not in asked.text
     assert _login(site, password="wrong-one-1", code=_now(begun["secret"], 1)).status_code == 401
-    assert _login(site, code=_now(begun["secret"])).status_code == 403  # used for the confirmation, a code works once
+    assert _login(site, code=used).status_code == 403  # used for the confirmation, a code works once
     assert _login(site, code=_now(begun["secret"], 1)).status_code == 200
     assert _login(site, code=recovery[0].upper()).status_code == 200
     assert _login(site, code=recovery[0]).status_code == 403
