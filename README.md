@@ -287,7 +287,7 @@ Then follow [wa-bridge/README.md](wa-bridge/README.md).
 
 ```powershell
 cd backend
-.\venv\Scripts\python.exe -m pytest -q
+.\venv\Scripts\python.exe -m pytest -q tests
 ```
 
 There are more than 800 automatic tests for the server. On every change GitHub runs six checks: the server, the web app, the WhatsApp bridge, a scan of the code, a scan of the libraries and the site, and a pretend attack on a copy of the app. One more check runs when the voice files change.
@@ -298,22 +298,32 @@ There are more than 800 automatic tests for the server. On every change GitHub r
 
 | Folder | What is inside |
 | :--- | :--- |
-| `backend/` | The server: calls, WhatsApp, agents, stock, bills, login, credits |
+| `backend/main.py` | Every web address of the server |
+| `backend/app/core/` | The base: database, live updates, background jobs, email |
+| `backend/app/security/` | Login, secret keys, firewall, upload checks |
+| `backend/app/ai/` | What the agent knows and answers |
+| `backend/app/speech/` | Voices, voice cloning, recordings |
+| `backend/app/calls/` | Calls in the browser and on the phone, campaigns |
+| `backend/app/chat/` | WhatsApp |
+| `backend/app/shop/` | Credits, payments, bills on the shop's own paper |
+| `backend/app/health/` | Is everything running |
+| `backend/tests/` | The automatic tests of the server |
 | `backend/webui/` | The web and mobile app, ready-built. This is what the live site shows |
 | `wa-bridge/` | The WhatsApp bridge |
 | `deploy/` | Files for putting it on a server, and the Cloudflare Worker |
 | `docs/` | Documents and pictures |
-| `src/` | An older version of the web app's source code |
+| `scripts/` | Tools run by hand: measurements and checks |
+| `old-web-app/` | An older version of the web app's source code |
 | `indic-tts/`, `voice-core/`, `asterisk/` | Older experiments, see below |
 
 ### Older experiments
 
 These are not used on the live site. The code and the notes are kept for learning.
 
-- **OmniVoice cloning** on a Kaggle GPU: [docs/OMNIVOICE_CLONING.md](docs/OMNIVOICE_CLONING.md), [docs/KAGGLE_OMNIVOICE_PIPELINE.md](docs/KAGGLE_OMNIVOICE_PIPELINE.md). Its licence (CC-BY-NC) does not allow business use.
-- **Our own voice for Indian languages:** [docs/INDIC_TTS_DESIGN.md](docs/INDIC_TTS_DESIGN.md)
-- **Own telephone exchange with Asterisk:** [docs/ASTERISK.md](docs/ASTERISK.md)
-- **Voice server `voice-core`:** [docs/voicestudio-integration.md](docs/voicestudio-integration.md)
+- **OmniVoice cloning** on a Kaggle GPU: [docs/voice-experiments/OMNIVOICE_CLONING.md](docs/voice-experiments/OMNIVOICE_CLONING.md), [docs/voice-experiments/KAGGLE_OMNIVOICE_PIPELINE.md](docs/voice-experiments/KAGGLE_OMNIVOICE_PIPELINE.md). Its licence (CC-BY-NC) does not allow business use.
+- **Our own voice for Indian languages:** [docs/voice-experiments/INDIC_TTS_DESIGN.md](docs/voice-experiments/INDIC_TTS_DESIGN.md)
+- **Own telephone exchange with Asterisk:** [docs/asterisk/ASTERISK.md](docs/asterisk/ASTERISK.md)
+- **Voice server `voice-core`:** [docs/voice-experiments/voicestudio-integration.md](docs/voice-experiments/voicestudio-integration.md)
 
 ---
 
@@ -327,5 +337,5 @@ These are not used on the live site. The code and the notes are kept for learnin
 
 - [docs/README.md](docs/README.md): list of all documents
 - [docs/SETUP.md](docs/SETUP.md): setup in detail
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how the code is arranged
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how the code is arranged, and where to change what
 - [docs/PHONE-SETUP.md](docs/PHONE-SETUP.md): getting a phone number in India

@@ -4,7 +4,6 @@ Measures: Time to First Token (TTFT), Total Latency, Safety & Grounding obedienc
 import asyncio
 import json
 import os
-import re
 import sys
 import time
 import dotenv

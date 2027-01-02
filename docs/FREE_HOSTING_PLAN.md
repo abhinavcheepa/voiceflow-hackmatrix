@@ -126,6 +126,6 @@ Private R&D: Kaggle GPU / local PC --> OmniVoice evaluation WAVs
 
 ## Evidence and verification
 
-The hosting layout follows the [pilot Compose file](../compose.pilot.yml), [Caddy routes](../Caddyfile), [single-worker backend image](../backend/Dockerfile), [SQLite data model](../backend/db.py), [Chromium session and loopback listener](../wa-bridge/index.js), [production router guard](../backend/main.py) and [optional speech stack](../voice-core/docker-compose.yml).
+The hosting layout follows the [pilot Compose file](../compose.pilot.yml), [Caddy routes](../Caddyfile), [single-worker backend image](../backend/Dockerfile), [SQLite data model](../backend/app/core/db.py), [Chromium session and loopback listener](../wa-bridge/index.js), [production router guard](../backend/main.py) and [optional speech stack](../voice-core/docker-compose.yml).
 
 Local verification passed for the production frontend build, the rendered Compose configuration and Caddy 2.11.9 configuration validation. The pilot publishes Caddy on ports 80 and 443 and places the bridge in the backend network namespace. All 11 focused dashboard authentication tests passed. Through the local dashboard proxy, anonymous system info returned HTTP 401. Owner login, authenticated system info, the development OmniVoice endpoint, live-event ticket issuance and logout each returned HTTP 200. Trial activation, server image builds, public DNS/TLS, cloud restore, WhatsApp pairing and call quality on the selected VM still need live verification. No public URL has been issued.

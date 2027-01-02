@@ -15,7 +15,7 @@ first. If you pick up, nothing changes. If you don't, the AI does.
 
 ## What is built: Plivo, one number per shop
 
-No Asterisk and no SIP server. `backend/phone_call.py` talks to Plivo directly.
+No Asterisk and no SIP server. `backend/app/calls/phone_call.py` talks to Plivo directly.
 
 Once, by the main owner:
 
@@ -138,7 +138,7 @@ If the judges want to see a phone ring, Path C gets you there in an hour.
 
 ## Once you have the number: wiring it up
 
-Everything below assumes Asterisk from [ASTERISK.md](ASTERISK.md) is running.
+Everything below assumes Asterisk from [ASTERISK.md](asterisk/ASTERISK.md) is running.
 
 **1. Add the trunk.** Uncomment the trunk block at the bottom of
 `asterisk/pjsip.conf` and fill in the credentials your provider gives you.
@@ -153,7 +153,7 @@ A ₹500/month VPS is enough.
 a weak SIP password gets scanned within hours and used to route international
 calls on your account. Bills of ₹1–5 lakh over a weekend are routine and the
 telco holds *you* liable. The checklist is at the end of
-[ASTERISK.md](ASTERISK.md); none of it is optional.
+[ASTERISK.md](asterisk/ASTERISK.md); none of it is optional.
 
 **4. Set the forwarding code** on your phone and call yourself from another
 number.

@@ -73,7 +73,7 @@ services:
       - "443:443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - ./dist:/srv/voiceflow:ro
+      - ./old-web-app/dist:/srv/voiceflow:ro
       - tls_data:/data
       - tls_config:/config
     depends_on:

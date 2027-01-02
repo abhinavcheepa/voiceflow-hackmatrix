@@ -13,9 +13,9 @@ os.environ.setdefault("WA_BRIDGE_URL", "http://127.0.0.1:9")  # dead port = brid
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import main  # noqa: E402  (loads .env/env, imports db with DB_ENCRYPTION_KEY)
-import whatsapp  # noqa: E402
-import whatsapp_web  # noqa: E402
-import asterisk_ari  # noqa: E402
+from app.chat import whatsapp  # noqa: E402
+from app.chat import whatsapp_web  # noqa: E402
+from app.calls import asterisk_ari  # noqa: E402
 
 
 async def _off(*a, **k):

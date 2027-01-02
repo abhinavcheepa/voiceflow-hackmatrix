@@ -37,7 +37,7 @@ for _key, _value in list(os.environ.items()):
     if _value == "":
         del os.environ[_key]
 
-import logsafe  # noqa: E402
+from app.security import logsafe  # noqa: E402
 
 logsafe.install()  # before anything can write a line
 
@@ -74,46 +74,46 @@ from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse  # noqa: E402
 from pydantic import BaseModel, Field, ValidationError  # noqa: E402
 
-import asterisk_ari  # noqa: E402
-import brain  # noqa: E402
-import db  # noqa: E402
-import mailer  # noqa: E402
+from app.calls import asterisk_ari  # noqa: E402
+from app.ai import brain  # noqa: E402
+from app.core import db  # noqa: E402
+from app.core import mailer  # noqa: E402
 import secrets  # noqa: E402
-import kb  # noqa: E402
-import live_call  # noqa: E402
-import opt_out  # noqa: E402
-import phone_call  # noqa: E402
-import rag  # noqa: E402
-import recording  # noqa: E402
-import vapi  # noqa: E402
-import voice  # noqa: E402
-import studio  # noqa: E402
-import omnivoice_preview  # noqa: E402
-import request_guard  # noqa: E402
-import indicvoice_client  # noqa: E402
-import webcall
-import webcall_gate  # noqa: E402
-import upload_security  # noqa: E402
-import whatsapp  # noqa: E402
-import whatsapp_web  # noqa: E402
-import admin_link  # noqa: E402
-import api_keys  # noqa: E402
-import secrets_store  # noqa: E402
-import bill_paper  # noqa: E402
-import billing  # noqa: E402
-import campaign_calls  # noqa: E402
-import egress  # noqa: E402
-import load  # noqa: E402
-import outbox  # noqa: E402
+from app.ai import kb  # noqa: E402
+from app.calls import live_call  # noqa: E402
+from app.chat import opt_out  # noqa: E402
+from app.calls import phone_call  # noqa: E402
+from app.ai import rag  # noqa: E402
+from app.speech import recording  # noqa: E402
+from app.calls import vapi  # noqa: E402
+from app.speech import voice  # noqa: E402
+from app.speech import studio  # noqa: E402
+from app.speech import omnivoice_preview  # noqa: E402
+from app.security import request_guard  # noqa: E402
+from app.speech import indicvoice_client  # noqa: E402
+from app.calls import webcall
+from app.security import webcall_gate  # noqa: E402
+from app.security import upload_security  # noqa: E402
+from app.chat import whatsapp  # noqa: E402
+from app.chat import whatsapp_web  # noqa: E402
+from app.security import admin_link  # noqa: E402
+from app.security import api_keys  # noqa: E402
+from app.security import secrets_store  # noqa: E402
+from app.shop import bill_paper  # noqa: E402
+from app.shop import billing  # noqa: E402
+from app.calls import campaign_calls  # noqa: E402
+from app.security import egress  # noqa: E402
+from app.core import load  # noqa: E402
+from app.core import outbox  # noqa: E402
 import recover  # noqa: E402
-import saga  # noqa: E402
-import watch  # noqa: E402
-import assistant_auth  # noqa: E402
-import auth
-from auth import TokenAuthMiddleware  # noqa: E402
-import events  # noqa: E402
-import push  # noqa: E402
-import worker  # noqa: E402
+from app.core import saga  # noqa: E402
+from app.health import watch  # noqa: E402
+from app.security import assistant_auth  # noqa: E402
+from app.security import auth
+from app.security.auth import TokenAuthMiddleware  # noqa: E402
+from app.core import events  # noqa: E402
+from app.core import push  # noqa: E402
+from app.core import worker  # noqa: E402
 
 # /docs and the OpenAPI schema list every endpoint; hide them in production.
 _DOCS_OFF = os.getenv("ENV", "").strip().lower() == "production"
@@ -904,7 +904,7 @@ def auth_session(request: Request) -> dict:
 
 async def run_startup_self_check() -> dict:
     """Check and print one-line status for STT, TTS, ffmpeg, LLM, and WhatsApp bridge."""
-    import recording
+    from app.speech import recording
     stt = brain.stt_status()
     tts = voice.tts_status()
     ff = recording.ffmpeg_status()
@@ -952,7 +952,7 @@ async def startup() -> None:
     if auth.IS_PROD and not auth.API_TOKEN:
         raise RuntimeError("FATAL: API_TOKEN must be configured when ENV=production")
     if os.getenv("WHATSAPP_PROVIDER", "web").lower() == "web":
-        import whatsapp_web
+        from app.chat import whatsapp_web
         b_tok = whatsapp_web.get_bridge_token()
         if b_tok and len(b_tok) < 32:
             raise RuntimeError("FATAL: WA_BRIDGE_TOKEN is too weak (< 32 characters)! Backend refuses to start with an insecure token (fail-closed).")
@@ -1065,7 +1065,7 @@ def health(request: Request) -> dict:  # not async: it reads the database for ~0
     if not auth.check_auth(request) and not auth.verify_session_token(
             auth._extract_token(request) or request.cookies.get(auth.SESSION_COOKIE_NAME)):
         return {"ok": True}
-    import recording
+    from app.speech import recording
     self_chk = getattr(app.state, "self_check", None)
     if not self_chk:
         self_chk = {
@@ -1075,8 +1075,8 @@ def health(request: Request) -> dict:  # not async: it reads the database for ~0
             "llm": brain.llm_status(),
             "whatsapp": {"provider": whatsapp.PROVIDER, "configured": whatsapp.configured()},
         }
-    import cloning as _cloning
-    import provider_router as _provider_router
+    from app.speech import cloning as _cloning
+    from app.speech import provider_router as _provider_router
     return {
         "ok": True,
         "vapi": vapi.configured(),
@@ -1103,7 +1103,7 @@ def health(request: Request) -> dict:  # not async: it reads the database for ~0
     }
 
 
-from provider_registry import (
+from app.ai.provider_registry import (
     PROVIDER_REGISTRY,
     is_nvidia_enabled,
     is_provider_configured,
@@ -1118,7 +1118,7 @@ def _effective_tts_provider() -> str:
 
 @app.get("/api/models/hub", dependencies=[Depends(_owner_only)])
 def get_models_hub() -> dict:
-    import secrets_store
+    from app.security import secrets_store
     active_llm = brain.CHAT_MODEL
     active_tts = _effective_tts_provider()
     active_stt = brain.stt_backend()
@@ -1192,7 +1192,7 @@ def get_models_hub() -> dict:
     else:
         tts_misconfigured_reason = None
 
-    import provider_router as _provider_router
+    from app.speech import provider_router as _provider_router
     return {
         "active": {
             "llm": active_llm,
@@ -1212,14 +1212,14 @@ def get_models_hub() -> dict:
 
 @app.get("/api/models/routing")
 def get_models_routing() -> dict:
-    import provider_router
+    from app.speech import provider_router
     return provider_router.routing_summary()
 
 
 @app.put("/api/models/routing", dependencies=[Depends(_owner_only)])
 def put_models_routing(request: Request, payload: dict = Body(...)) -> dict:
     _require_key_management_allowed(request)
-    import provider_router
+    from app.speech import provider_router
     mode = (payload.get("mode") or "").strip().lower()
     try:
         provider_router.set_routing_mode(mode)
@@ -1330,7 +1330,7 @@ def _require_key_management_allowed(request: Request) -> None:
 
 @app.put("/api/models/{model_id:path}/key", dependencies=[Depends(_admin_panel_only)])
 def set_model_key(model_id: str, request: Request, payload: dict = Body(...)) -> dict:
-    import secrets_store
+    from app.security import secrets_store
     _require_key_management_allowed(request)
     _enforce_key_write_rate(request)
     entry = PROVIDER_REGISTRY.get(model_id)
@@ -1351,7 +1351,7 @@ def set_model_key(model_id: str, request: Request, payload: dict = Body(...)) ->
 
 @app.delete("/api/models/{model_id:path}/key", dependencies=[Depends(_admin_panel_only)])
 def delete_model_key(model_id: str, request: Request) -> dict:
-    import secrets_store
+    from app.security import secrets_store
     _require_key_management_allowed(request)
     entry = PROVIDER_REGISTRY.get(model_id)
     if not entry:
@@ -1398,7 +1398,7 @@ async def test_model_provider(model_id: str, request: Request) -> dict:
                 headers = brain._stt_headers()
                 if not headers.get("Authorization"):
                     raise RuntimeError("GROQ_API_KEY missing")
-                import outbound_http
+                from app.security import outbound_http
                 outbound_http.check_outbound_url_policy(f"{brain.GROQ_URL}/models", purpose="stt")
                 async with httpx.AsyncClient(timeout=6.0) as client:
                     r = await client.get(f"{brain.GROQ_URL}/models", headers=headers)
@@ -1424,7 +1424,7 @@ async def test_model_provider(model_id: str, request: Request) -> dict:
             key = brain._secret(entry.get("key_env") or "CHAT_API_KEY") or brain._secret("GROQ_API_KEY")
             if not key and entry.get("key_env"):
                 raise RuntimeError(f"Missing {entry['key_env']}")
-            import outbound_http
+            from app.security import outbound_http
             outbound_http.check_outbound_url_policy(f"{entry['base_url']}/models", purpose="llm")
             async with httpx.AsyncClient(timeout=6.0) as client:
                 r = await client.get(f"{entry['base_url']}/models", headers={"Authorization": f"Bearer {key}"} if key else {})
@@ -1533,7 +1533,7 @@ def system_status() -> dict:
 async def get_doctor_diagnostics(request: Request) -> dict:
     """Run full diagnostic doctor checks and return results for the dashboard System Check card."""
     auth.require_auth(request)
-    import doctor
+    from app.health import doctor
     checks = await doctor.run_doctor_checks()
     return {
         "ok": all(c.get("status") != "FAIL" for c in checks),
@@ -1812,7 +1812,7 @@ async def _store_chat_history(threads: list[dict], tasks: BackgroundTasks | None
         events.broadcast("message_update", {"history": True, "messages": count})
     if touched_phones and tasks is not None:
         try:
-            import tone_adapter
+            from app.ai import tone_adapter
             if tone_adapter.is_globally_enabled():
                 tasks.add_task(tone_adapter.maybe_refresh_for_phones, touched_phones)
         except Exception as exc:
@@ -2117,7 +2117,7 @@ async def whatsapp_send(
     db.add_message(to, "us", "text", text, wa_id=whatsapp.receipt_id(result), origin="human_dashboard")
     events.broadcast("message_update", {"phone": to, "direction": "us"})
     try:
-        import tone_adapter
+        from app.ai import tone_adapter
         if tone_adapter.is_globally_enabled():
             tasks.add_task(tone_adapter.maybe_refresh_for_phones, [to], tenant_id)
     except Exception as exc:
@@ -2127,7 +2127,7 @@ async def whatsapp_send(
 
 @app.get("/api/whatsapp/tone-settings")
 def get_whatsapp_tone_settings(tenant_id: str = Depends(auth.require_principal)) -> dict:
-    import tone_adapter
+    from app.ai import tone_adapter
     return {
         "enabled": tone_adapter.is_globally_enabled(),
         "min_owner_messages": tone_adapter._min_owner_messages(),
@@ -2141,7 +2141,7 @@ def update_whatsapp_tone_settings(
     payload: dict = Body(...),
     tenant_id: str = Depends(auth.require_principal),
 ) -> dict:
-    import tone_adapter
+    from app.ai import tone_adapter
     if "enabled" in payload:
         db.set_setting(tone_adapter.ADAPTIVE_TONE_SETTING, "on" if bool(payload["enabled"]) else "off")
     if "min_owner_messages" in payload and payload["min_owner_messages"] is not None:
@@ -2162,13 +2162,13 @@ def update_whatsapp_tone_settings(
 
 @app.get("/api/whatsapp/styles")
 def list_whatsapp_styles(tenant_id: str = Depends(auth.require_principal)) -> list[dict]:
-    import tone_adapter
+    from app.ai import tone_adapter
     return tone_adapter.list_contact_styles(tenant_id=tenant_id)
 
 
 @app.get("/api/whatsapp/styles/{phone}")
 def get_whatsapp_contact_style(phone: str, tenant_id: str = Depends(auth.require_principal)) -> dict:
-    import tone_adapter
+    from app.ai import tone_adapter
     norm = db.normalize_phone(phone)
     if not norm or "@" in norm:
         raise HTTPException(422, "Invalid direct phone number")
@@ -2189,7 +2189,7 @@ def update_whatsapp_contact_style(
     payload: dict = Body(...),
     tenant_id: str = Depends(auth.require_principal),
 ) -> dict:
-    import tone_adapter
+    from app.ai import tone_adapter
     norm = db.normalize_phone(phone)
     if not norm or "@" in norm:
         raise HTTPException(422, "Invalid direct phone number")
@@ -2208,7 +2208,7 @@ def update_whatsapp_contact_style(
 
 @app.delete("/api/whatsapp/styles/{phone}")
 def delete_whatsapp_contact_style(phone: str, tenant_id: str = Depends(auth.require_principal)) -> dict:
-    import tone_adapter
+    from app.ai import tone_adapter
     norm = db.normalize_phone(phone)
     if not norm or "@" in norm:
         raise HTTPException(422, "Invalid direct phone number")
@@ -2251,7 +2251,7 @@ async def refresh_whatsapp_contact_style(
     phone: str,
     tenant_id: str = Depends(auth.require_principal),
 ) -> dict:
-    import tone_adapter
+    from app.ai import tone_adapter
     norm = db.normalize_phone(phone)
     if not norm or "@" in norm:
         raise HTTPException(422, "Tone learning applies to direct individual chats only")
@@ -2289,7 +2289,7 @@ def approve_whatsapp_contact_style(
     phone: str,
     tenant_id: str = Depends(auth.require_principal),
 ) -> dict:
-    import tone_adapter
+    from app.ai import tone_adapter
     norm = db.normalize_phone(phone)
     if not norm or "@" in norm:
         raise HTTPException(422, "Invalid direct phone number")
@@ -2305,7 +2305,7 @@ async def preview_whatsapp_contact_style(
     payload: dict = Body(...),
     tenant_id: str = Depends(auth.require_principal),
 ) -> dict:
-    import tone_adapter
+    from app.ai import tone_adapter
     norm = db.normalize_phone(phone)
     msg = (payload.get("message") or "").strip()
     if not norm or "@" in norm:
@@ -2678,7 +2678,7 @@ def list_cloned_audios(limit: int = 50, tenant_id: str = Depends(auth.require_pr
 @app.get("/api/voice/cloned-audios/play/{filename:path}")
 def play_cloned_audio(filename: str, tenant_id: str = Depends(auth.require_media_access)):
     """Serve saved cloned audio file with strict traversal and tenant checks."""
-    import cloning
+    from app.speech import cloning
     from pathlib import Path
     from fastapi.responses import FileResponse
     if not filename or "/" in filename or "\\" in filename or ".." in filename or Path(filename).name != filename:
@@ -3349,7 +3349,7 @@ def eval_create(
 
 @app.post("/api/evals/{case_id}/run", dependencies=[Depends(_needs_credits)])
 async def eval_run(case_id: int) -> dict:
-    import evals
+    from app.ai import evals
 
     case = db.get_eval_case(case_id)
     if not case:
@@ -3922,7 +3922,7 @@ async def webhook(request: Request, x_vapi_secret: str | None = Header(default=N
         _save_report(msg)
         # M6 post-call pipeline: emit telephony.call.ended event to trigger automation rules
         try:
-            import automation
+            from app.chat import automation
             call_obj = msg.get("call") or {}
             phone_num = _caller(call_obj)
             analysis = msg.get("analysis") or {}
@@ -3993,7 +3993,7 @@ def _save_report(msg: dict) -> None:
 def _run_tools(msg: dict) -> list[dict]:
     """Assistant-callable functions. Only what the demo needs, added on demand."""
     import json as _json
-    import tools
+    from app.ai import tools
 
     phone = _caller(msg.get("call") or {})
     results = []

@@ -57,7 +57,7 @@ global install and it will refuse to start.
 ## 4. Frontend and the WhatsApp bridge
 
 ```bash
-npm install
+npm install --prefix old-web-app
 npm install --prefix wa-bridge
 ```
 
@@ -107,7 +107,7 @@ cd backend && venv/bin/python -m uvicorn main:app --port 8000
 ```
 
 ```bash
-npm run dev
+npm run dev --prefix old-web-app
 ```
 
 Then open **http://localhost:5174**.

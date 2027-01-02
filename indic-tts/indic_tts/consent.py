@@ -26,7 +26,7 @@ _BACKEND_DIR = Path(__file__).resolve().parents[2] / "backend"
 if _BACKEND_DIR.is_dir() and str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
-from consent_challenge import (  # noqa: E402
+from app.speech.consent_challenge import (  # noqa: E402
     _BASE_PHRASES,
     _CODE_LABEL,
     _DIGIT_WORDS,

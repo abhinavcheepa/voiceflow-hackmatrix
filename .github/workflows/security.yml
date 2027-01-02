@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: pipx run bandit -q -r backend -x "backend/webui,*/test_*.py" -lll
+      - run: pipx run bandit -q -r backend -x "backend/webui,backend/tests" -lll
 
   # Known holes in the libraries of the server and the WhatsApp bridge, then
   # DAST: ZAP looks at the running site from outside.
@@ -68,7 +68,7 @@ jobs:
       - run: |
           docker network create --internal closed
           docker run -d --name site --network closed -e ENV=development -e DB_PATH=/tmp/voiceflow.db -e API_TOKEN=$TOKEN app python -c \
-            "import main, request_guard, uvicorn; request_guard.attack = lambda *a: None; uvicorn.run(main.app, host='0.0.0.0', port=8000)"
+            "import main, uvicorn; from app.security import request_guard; request_guard.attack = lambda *a: None; uvicorn.run(main.app, host='0.0.0.0', port=8000)"
           docker exec site curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://localhost:8000/health/ready
           docker exec site curl -fsS http://localhost:8000/openapi.json > openapi.json
       - name: Strange input to every address must never crash the app

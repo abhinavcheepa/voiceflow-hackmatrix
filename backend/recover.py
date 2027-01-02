@@ -18,8 +18,8 @@ import sys
 import tempfile
 import time
 
-import db
-import saga
+from app.core import db
+from app.core import saga
 
 log = logging.getLogger("voiceflow.recover")
 

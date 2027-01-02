@@ -58,21 +58,29 @@ or `db.py` changing at all.
 
 ```
 backend/
-├── main.py            every HTTP route and the two webhooks
-├── db.py              SQLite: schema, queries, migrations
-├── brain.py           LLM + STT (Groq Whisper, Sarvam STT saaras:v4, faster-whisper, Studio ASR, NVIDIA NIM, Ollama)
-├── voice.py           TTS router (Edge, Sarvam TTS, Cartesia, Magpie, VoiceStudio, OpenVoice, OmniVoice)
-├── provider_registry.py Explicit provider catalog, language support lists & credential checks
-├── provider_router.py Routing modes (manual, fastest, balanced, accurate) & budget-bounded failover
-├── omnivoice_preview.py Consented zero-shot OmniVoice cloning (dev-only)
-├── cloning.py         Local OpenVoice v2 tone conversion
-├── whatsapp.py        WhatsApp logic, provider-agnostic
-├── whatsapp_web.py    client for the local wa-bridge
-├── webcall.py         one browser call session
-├── vapi.py            hosted telephony
-├── asterisk_ari.py    self-hosted telephony
-└── test_brain.py      runnable checks
+├── main.py                 every web address; it only calls the folders below
+├── serve.py                start for the hosted site
+├── recover.py              puts the data of one day back from the daily copy
+├── set_owner_password.py   new password for the main owner
+├── app/
+│   ├── core/       the base: database (db), live updates, background jobs, email, phone notifications
+│   ├── security/   login (auth), secret keys, firewall (request_guard), upload checks, allowed services (egress)
+│   ├── ai/         the agent's mind: language model (brain), its actions (tools), documents (kb, rag), learning
+│   ├── speech/     the agent's voice (voice), choice of speech service, cloning, recordings
+│   ├── calls/      browser calls (webcall), phone calls (phone_call), both on live_call, campaigns
+│   ├── chat/       WhatsApp: answers, STOP, automatic rules
+│   ├── shop/       credits and payments (billing), bills on the shop's own paper (bill_paper)
+│   └── health/     check-up command (doctor), the robot that watches the app (watch)
+├── tests/          one test file per subject; contract.txt lists every web address
+└── webui/          the built web and mobile app that the live site shows
 ```
+
+Rules that keep it tidy:
+
+- A new file goes into the folder of what it does. Nothing new lies loose in `backend/`.
+- Import with the full place: `from app.security import auth`.
+- Databases, keys, recordings and `.env` lie in `backend/`, never inside `app/`. Code finds them with `from app import BACKEND`.
+- A new web address goes into `main.py`, then run `python -m tests.test_contract` once. Addresses are only added, never removed: phones keep an older app open.
 
 | File | Owns | Swap it if… |
 | ---- | ---- | ----------- |
@@ -89,7 +97,8 @@ Outside `backend/`:
 
 | Path | What |
 | ---- | ---- |
-| `src/` | React dashboard and landing page |
+| `old-web-app/` | An older copy of the web app's source code. The live site shows `backend/webui/` |
+| `scripts/` | Tools run by hand: measurements, comparisons, a look at the live site from outside |
 | `wa-bridge/` | Node service driving WhatsApp Web — [its own README](../wa-bridge/README.md) |
 | `asterisk/` | PBX config and the Ubuntu installer |
 | `start.ps1` | starts backend + dashboard + bridge together |
@@ -128,8 +137,7 @@ flowchart TD
     style DB fill:#ff8a3d22,stroke:#ff8a3d
 ```
 
-`db.py` is the leaf — it imports nothing of ours. One direction throughout, no
-cycles.
+`db.py` is the base: it imports nothing of ours.
 
 ---
 
@@ -249,7 +257,7 @@ Turn detection lives in the browser, and the thresholds in `WebCall.jsx` are
 load-bearing — see [§8](#8-decisions-that-look-arbitrary).
 
 Half-duplex by design. Barge-in needs the streaming media loop, which is
-[Phases 6–11](ASTERISK-PLAN.md).
+[Phases 6–11](asterisk/ASTERISK-PLAN.md).
 
 ---
 
@@ -311,7 +319,7 @@ flowchart LR
 
 Answering, logging and hangup work. The dashed step — getting audio out of
 Asterisk and synthesised audio back in over ARI ExternalMedia — is not built.
-Estimates in [ASTERISK-PLAN.md](ASTERISK-PLAN.md) §6.
+Estimates in [ASTERISK-PLAN.md](asterisk/ASTERISK-PLAN.md) §6.
 
 ---
 
@@ -482,8 +490,8 @@ it completely.
   - Sarvam TTS/STT (`SARVAM_API_KEY`) requires a commercial-licensing check for generated/cloned commercial audio; vendor pricing changes — check [sarvam.ai/api-pricing](https://www.sarvam.ai/api-pricing), [cartesia.ai/pricing](https://cartesia.ai/pricing), [console.groq.com](https://console.groq.com), and [build.nvidia.com](https://build.nvidia.com).
   - OmniVoice (`CC-BY-NC`) is blocked when `ENV=production`.
 - **Optional Services & `/health` Flags**: Vapi (`VAPI_PRIVATE_KEY`, `PUBLIC_URL`, webhook `/api/vapi/webhook` → `/health` `vapi: true`), Web Push (`python -m push generate-keys` → `push: true`), Asterisk (`ASTERISK_ARI_PASSWORD` → `asterisk: true`), WhatsApp Web Bridge (`cd wa-bridge && npm start`, dedicated SIM → `whatsapp: true`), and `ASSISTANT_PIN` (verified via `POST /api/assistant/auth`).
-- **Dashboard Authentication (`backend/auth.py`)**: Every `/api/*` route is guarded by `TokenAuthMiddleware` (`API_TOKEN` Bearer, Argon2id passphrase -> HMAC-signed `HttpOnly` `vf_session` cookie, and `X-CSRF-Token` `vf_csrf` validation).
-- **WebCall Security Gate (`backend/webcall_gate.py`)**: Single-use 30s WebSocket tickets (`vf-ticket.<token>` subprotocol only, never URL query params), independent ticket & WS rate limits, concurrency caps (10 active), 5-min duration cap, global/per-IP daily minute budgets, and strict customer vs owner (`My Assistant`) tool isolation.
+- **Dashboard Authentication (`backend/app/security/auth.py`)**: Every `/api/*` route is guarded by `TokenAuthMiddleware` (`API_TOKEN` Bearer, Argon2id passphrase -> HMAC-signed `HttpOnly` `vf_session` cookie, and `X-CSRF-Token` `vf_csrf` validation).
+- **WebCall Security Gate (`backend/app/security/webcall_gate.py`)**: Single-use 30s WebSocket tickets (`vf-ticket.<token>` subprotocol only, never URL query params), independent ticket & WS rate limits, concurrency caps (10 active), 5-min duration cap, global/per-IP daily minute budgets, and strict customer vs owner (`My Assistant`) tool isolation.
 - **Phone-call audio isn't wired.** Asterisk answers and logs; Vapi handles hosted calls.
 - **Background tasks are single-worker (`--workers 1`)**: SSE broadcaster and background worker (`worker.py`) run in-process alongside SQLite WAL mode.
 - **WhatsApp chat import is broken** by whatsapp-web.js drift. Live messages work.

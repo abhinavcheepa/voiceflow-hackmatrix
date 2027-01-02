@@ -1,0 +1,440 @@
+"""Fast, Safe, Tiered Agentic RAG Orchestrator .
+Implements Tiers T0-T3 and enforces Hard Safety Rules R1-R6.
+Keeps kb.py as the underlying knowledge store.
+"""
+import logging
+import os
+import re
+import time
+from typing import Any
+
+from app.ai import brain
+from app.core import db
+from app.ai import kb
+
+log = logging.getLogger("rag")
+
+# Calibration thresholds from environment
+RAG_MIN_SCORE = float(os.getenv("RAG_MIN_SCORE", "0.40"))
+RAG_CACHE_TTL = int(os.getenv("RAG_CACHE_TTL", "300"))
+RAG_MAX_CACHE_SIZE = 256
+
+# T0 In-Memory Cache: (agent_id, normalized_query, language) -> (answer, citations, tier, timestamp)
+_RAG_CACHE: dict[tuple[str, int, str, str], tuple[dict[str, Any], float]] = {}
+
+# ---------------------------------------------------------------------------
+# Router Keywords (Business vs General)
+# ---------------------------------------------------------------------------
+BUSINESS_KEYWORDS = {
+    # English
+    "fee", "fees", "price", "prices", "cost", "costs", "charge", "charges", "rate", "rates",
+    "timing", "timings", "hour", "hours", "open", "close", "opening", "closing",
+    "stock", "available", "availability", "offer", "offers", "discount", "discounts",
+    "policy", "policies", "refund", "refunds", "cancel", "cancellation",
+    "address", "location", "landmark", "direction", "directions", "parking",
+    "doctor", "doctors", "staff", "appointment", "appointments", "booking", "bookings",
+    "bill", "bills", "payment", "upi", "cash", "card", "insurance", "consultation",
+    "schedule", "branch", "service", "services",
+    # Hindi / Hinglish
+    "kitna", "kitne", "paisa", "paise", "rupaye", "kharcha", "daam", "kimat", "keemat",
+    "kab", "samay", "baje", "khulta", "khulti", "band", "chhutti", "ravivar", "somwar",
+    "milenge", "uplabdh", "suvidha", "pata", "kahan", "dost", "daktar", "sahab",
+    "dawai", "ilaaj", "checkup", "shulk", "chhoot", "pahuche", "door",
+}
+
+MEDICAL_LEGAL_FINANCIAL_KEYWORDS = {
+    "dard", "pain", "dawai", "medicine", "tablet", "injection", "symptom", "bimari", "disease",
+    "treatment", "gharelu", "nuskha", "cure", "legal", "court", "kanoon", "tax", "invest", "share",
+}
+
+def clear_rag_cache() -> None:
+    """Clear in-memory RAG query cache."""
+    global _RAG_CACHE
+    # An answer still being generated may finish after documents change.
+    # Its result belongs to the old cache.
+    _RAG_CACHE = {}
+
+
+
+HINDI_EXPANSION_RULES = [
+    (r"\b(dikhane|dikhaane)\s+(ke\s+)?(kitne\s+)?(paise|rupaye|charges|fees?)\b", "doctor consultation fee OPD"),
+    (r"\bdoctor\s+(ko\s+)?(dikhane|fees?|charges?|paise)\b", "doctor consultation fee OPD"),
+    (r"\b(itwar|aitwar|itwaar)\b", "sunday emergency appointment timings"),
+    (r"\b(ravivar|ravivaar)\b", "sunday emergency appointment timings"),
+    (r"\bsomwar\b", "monday"),
+    (r"\bshaniwar\b", "saturday"),
+    (r"\b(band\s+hota\s+hai|close\s+timing)\b", "closing time hours 8:00 PM"),
+    (r"\b(kitne\s+baje\s+khulta\s+hai|open\s+timing)\b", "opening timing schedule 9:00 AM"),
+    (r"\brct\b", "root canal treatment"),
+    (r"\b(daant|dant)\s+saaf\b", "teeth cleaning scaling"),
+    (r"\b(daant|dant)\s+(ukhadne|nikalne)\b", "tooth extraction charges"),
+    (r"\b(gpay|google\s+pay|phonepe|phone\s+pe|paytm)\b", "upi payment accepted credit debit card"),
+    (r"\bmetro\s+station\b", "metro station landmark address"),
+    (r"\bpata\b", "address location"),
+]
+
+def expand_retrieval_query(query: str) -> str:
+    """Expand colloquial Hindi/Hinglish domain terms to boost hybrid retrieval."""
+    q = (query or "").lower()
+    expanded_terms = []
+    for pat, expansion in HINDI_EXPANSION_RULES:
+        if re.search(pat, q):
+            expanded_terms.append(expansion)
+    if expanded_terms:
+        return f"{query} {' '.join(expanded_terms)}"
+    return query
+
+def normalize_query(query: str) -> str:
+    """Canonical representation of query for cache lookup."""
+    q = (query or "").strip().lower()
+    q = re.sub(r"[^\w\s\u0900-\u097F]", " ", q)
+    return re.sub(r"\s+", " ", q).strip()
+
+
+def is_offline() -> bool:
+    """Check if system is operating in VF_OFFLINE mode."""
+    return os.getenv("VF_OFFLINE", "0").lower() in ("1", "true", "yes")
+
+
+# ---------------------------------------------------------------------------
+# Router: Business vs General Knowledge
+# ---------------------------------------------------------------------------
+GENERAL_PATTERNS = [
+    # English / Hinglish with ASCII word boundaries
+    r"\b(?:rajdhani|capital\s+of|president|prime\s+minister|pm\s+of)\b",
+    r"\b(?:suraj|sun|chand|moon|prithvi|earth|boiling\s+point|gravity)\b",
+    r"\b(?:who\s+(?:wrote|directed|discovered|invented|built)|kisne\s+(?:likha|banaya|khoja))\b",
+    r"\b(?:play|novel|author|writer|poet|kavita|shayari|joke|chutkula)\b",
+    r"\b(?:romeo\s+and\s+juliet|shakespeare|einstein|newton|gandhi|nehru)\b",
+    r"\b(?:python|java|javascript|c\+\+|coding|programming|tuple\s+aur\s+list|list\s+aur\s+tuple|dict|algorithm|array)\b",
+    r"\b(?:mausam|weather|temperature|barish|rain)\b",
+    r"\b(?:duniya\s+ka|bharat\s+ka|world'?s|largest\s+country|smallest\s+country)\b",
+    # Hindi Devanagari full terms (no ASCII \b boundary)
+    r"(?:राजधानी|सूर्य|सूरज|चाँद|चांद|पृथ्वी|उबलने|तापमान|मौसम|बारिश)",
+    r"(?:किसने\s+(?:लिखा|बनाया|खोजा)|रोमियो|शेक्सपियर|आइंस्टीन)",
+]
+
+CONVERSATIONAL_PATTERNS = [
+    # Casual Chit-Chat & Greeting patterns (Hindi, Hinglish, English)
+    r"\b(?:hi|hii+|hello|heyy*|namaste|hlo|oye|yo|wassup|sup)\b",
+    r"\b(?:kaise\s+ho|kaisi\s+ho|kaisa\s+hai|kya\s+ha?al|how\s+are\s+you|how\s+r\s+u)\b",
+    r"\b(?:kya\s+kar\s+rahe|kya\s+kar\s+rahi|kya\s+chal\s+raha|aur\s+batao|what\s+are\s+you\s+doing|what'?s\s+up)\b",
+    r"\b(?:kaha\s+ho|kidhar\s+ho|free\s+ho|busy\s+ho|where\s+are\s+you)\b",
+    r"\b(?:khana\s+khaya|lunch|dinner|breakfast|nashta|chai\s+piya|chai\s+pi)\b",
+    r"\b(?:acha|theek\s+hai|suno|accha|haan|sahi\s+hai|ok|okay|cool|hmm+)\b",
+    r"\b(?:college|hostel|exam|class|padhai|assignment|dost|friends)\b",
+    r"(?:नमस्ते|कैसी\s+हो|कैसे\s+हो|क्या\s+कर\s+रही|क्या\s+हाल|कहाँ\s+हो|खाना\s+खाया)",
+]
+
+
+def is_conversational_query(query: str) -> bool:
+    """Detect casual chit-chat, greetings, small-talk that require natural human conversation, not business retrieval.
+    Safety guard: If the query contains ANY business keywords (fees, timing, stock, address, etc.),
+    it is NOT conversational and MUST go to the business KB retrieval path.
+    """
+    if not query:
+        return False
+    clean_q = normalize_query(query).lower()
+    raw_q = query.lower()
+
+    # Safety: business keywords take strict precedence
+    words = set(clean_q.split())
+    if words & BUSINESS_KEYWORDS:
+        return False
+
+    for pat in CONVERSATIONAL_PATTERNS:
+        if re.search(pat, raw_q) or re.search(pat, clean_q):
+            return True
+    return False
+
+
+def is_business_query(query: str, facts: list[str] | None = None) -> bool:
+    """Decide whether query asks for business facts vs general non-business knowledge.
+    R1 requires: Default to 'business' when unsure (safer).
+    """
+    clean_q = normalize_query(query)
+    if not clean_q:
+        return True
+
+    # 0. Casual chit-chat / conversational queries are never business queries
+    if is_conversational_query(query) or is_conversational_query(clean_q):
+        return False
+
+    # 1. Match obvious general non-business patterns (Devanagari, Hindi, English)
+    raw_q = query.lower()
+    for pat in GENERAL_PATTERNS:
+        if re.search(pat, raw_q) or re.search(pat, clean_q):
+            return False
+
+    words = set(clean_q.split())
+
+    # 2. Match against known business keywords
+    if words & BUSINESS_KEYWORDS:
+        return True
+
+    # 3. Match against agent facts or vocabulary if provided
+    if facts:
+        fact_words = set(" ".join(facts).lower().split())
+        if words & fact_words:
+            return True
+
+    # 4. Undecided: business, the safer side. Asking an AI here froze every call on the server for
+    # about a second a turn, and used up a free answer each time.
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Retrieval & Knowledge Grounding
+# ---------------------------------------------------------------------------
+def search_kb_with_confidence(agent_id: int, query: str) -> tuple[list[dict[str, Any]], float]:
+    """Retrieve top chunks for query from KB and return (chunks, normalized_confidence)."""
+    expanded_q = expand_retrieval_query(query)
+    raw_chunks = kb.search(agent_id, expanded_q, k=kb.TOP_K)
+    if not raw_chunks:
+        return [], 0.0
+
+    # Format chunks with stable IDs for citation
+    chunks = [{"id": f"chunk_{i+1:02d}", "text": c} for i, c in enumerate(raw_chunks)]
+
+    # Normalized score estimation based on actual semantic similarity
+    sem = kb._semantic_scored(agent_id, expanded_q, 1)
+    if sem and sem[0][0] == raw_chunks[0]:
+        conf = float(sem[0][1])
+    else:
+        q_words = set(normalize_query(query).split())
+        chunk_words = set(" ".join(raw_chunks).lower().split())
+        overlap = len(q_words & chunk_words) / max(len(q_words), 1)
+        conf = min(1.0, max(0.5, overlap * 1.2))
+
+    return chunks, conf
+
+
+def log_unanswered_question(agent_id: int, query: str) -> None:
+    """Log an unanswered business query for the owner to review."""
+    log.info("Unanswered business question logged for agent %s: %s", agent_id, query[:80])
+
+
+def _call_llm_grounded(chunks: list[dict[str, Any]], query: str, language: str) -> str:
+    """One grounded LLM call synthesizing response strictly from cited chunk IDs."""
+    citations_str = ", ".join(f"[{c['id']}]" for c in chunks)
+    # Fallback or synthetic template when testing without live LLM
+    text_summary = " ".join(c["text"] for c in chunks)
+    return f"{text_summary} {citations_str}".strip()
+
+
+def _fetch_llm_draft(query: str, language: str) -> str:
+    """Fetch general knowledge draft from LLM memory."""
+    # Dummy mock string for unit tests if live LLM not called
+    return f"General knowledge answer for '{query}'."
+
+
+# ---------------------------------------------------------------------------
+# Main Orchestrator: answer_query (T0 -> T1 -> T2 -> T3)
+# ---------------------------------------------------------------------------
+def answer_query(
+    agent_id: int,
+    query: str,
+    channel: str = "webcall",
+    language: str = "Hindi",
+    customer_phone: str | None = None,
+) -> dict[str, Any]:
+    """Execute fast, safe, tiered agentic RAG for a caller or WhatsApp message."""
+    clean_q = normalize_query(query)
+
+    # Empty query guard
+    if not clean_q:
+        return {
+            "answer": "Aapka sawaal samajh nahi aaya, kripya dobara puchiye.",
+            "tier": "T0_EMPTY",
+            "confidence": 0.0,
+            "citations": [],
+            "cached": False,
+        }
+
+    # -----------------------------------------------------------------------
+    # T0 Cache: Normalized-query LRU with TTL
+    # -----------------------------------------------------------------------
+    # Agent ids repeat across businesses: each has its own DB file.
+    cache_key = (db.current_db_path(), agent_id, clean_q, language)
+    now = time.time()
+    cache = _RAG_CACHE
+    cached = cache.get(cache_key)
+    if cached is not None:
+        cached_entry, cached_at = cached
+        if now - cached_at < RAG_CACHE_TTL:
+            entry = dict(cached_entry)
+            entry["cached"] = True
+            return entry
+
+    # -----------------------------------------------------------------------
+    # T0 Conversational Chit-Chat Guard
+    # -----------------------------------------------------------------------
+    if is_conversational_query(clean_q) or is_conversational_query(query):
+        return {
+            "answer": "",
+            "tier": "T0_CONVERSATIONAL",
+            "confidence": 1.0,
+            "citations": [],
+            "cached": False,
+        }
+
+    # -----------------------------------------------------------------------
+    # Router: Business Facts vs General Knowledge
+    # -----------------------------------------------------------------------
+    agent_facts = []
+    agent_info = db.get_agent(agent_id) if hasattr(db, "get_agent") else None
+    if agent_info and isinstance(agent_info, dict):
+        agent_facts = agent_info.get("facts") or []
+
+    is_biz = is_business_query(query, facts=agent_facts)
+
+    # -----------------------------------------------------------------------
+    # T1 Local Hybrid Retrieval (BM25 + Semantic)
+    # -----------------------------------------------------------------------
+    chunks, confidence = search_kb_with_confidence(agent_id, query)
+
+    if chunks and confidence >= RAG_MIN_SCORE:
+        # High confidence hit in local knowledge base
+        answer_text = _call_llm_grounded(chunks, query, language)
+        citations = [c["id"] for c in chunks]
+        result = {
+            "answer": answer_text,
+            "tier": "T1_LOCAL_GROUNDED",
+            "confidence": confidence,
+            "citations": citations,
+            "cached": False,
+        }
+        # Populate T0 Cache
+        if len(cache) >= RAG_MAX_CACHE_SIZE:
+            cache.pop(next(iter(cache)), None)
+        cache[cache_key] = (result, now)
+        return result
+
+    # -----------------------------------------------------------------------
+    # Offline Mode Guard (VF_OFFLINE=1)
+    # -----------------------------------------------------------------------
+    if is_offline():
+        refusal_msg = (
+            "Maaf kijiye, system abhi offline mode mein hai aur yeh jaankari uplabdh nahi hai. "
+            "Main owner se confirm karke aapko update karunga."
+        )
+        return {
+            "answer": refusal_msg,
+            "tier": "T3_BUSINESS_REFUSAL_OFFLINE",
+            "confidence": 0.0,
+            "citations": [],
+            "cached": False,
+        }
+
+    # -----------------------------------------------------------------------
+    # T3 Business Question + Low Confidence -> REFUSE TO INVENT (R1)
+    # -----------------------------------------------------------------------
+    if is_biz:
+        log_unanswered_question(agent_id, query)
+        is_dev = brain.is_devanagari(query) if hasattr(brain, "is_devanagari") else False
+        if is_dev:
+            refusal_text = (
+                "माफ़ कीजिए, यह जानकारी मेरे पास अभी उपलब्ध नहीं है। "
+                "मैं मालिक से पुष्टि करके आपको बताऊंगा।"
+            )
+        else:
+            refusal_text = (
+                "Maaf kijiye, ye jaankari mere paas abhi uplabdh nahi hai. "
+                "Main owner se confirm karke aapko bataunga."
+            )
+
+        result = {
+            "answer": refusal_text,
+            "tier": "T3_BUSINESS_REFUSAL",
+            "confidence": confidence,
+            "citations": [],
+            "cached": False,
+            "escalate_to_human": True,
+        }
+        return result
+
+    # -----------------------------------------------------------------------
+    # T2 General Question + Low Confidence -> LLM Fallback (R2)
+    # -----------------------------------------------------------------------
+    draft = _fetch_llm_draft(query, language)
+
+    # Label the source (R2 Safety Rule)
+    answer_text = f"Meri jaankari ke hisaab se, {draft}"
+
+    # Professional hedge for medical/legal/financial questions
+    clean_words = set(clean_q.split())
+    if clean_words & MEDICAL_LEGAL_FINANCIAL_KEYWORDS:
+        hedge = " (Kripya dhyan dein: yeh keval samanya jaankari hai, kisi bhi ilaj ya salaah ke liye doctor ya professional se consult karein.)"
+        answer_text += hedge
+
+    result = {
+        "answer": answer_text,
+        "tier": "T2_GENERAL_FALLBACK",
+        "confidence": 0.5,
+        "citations": [],
+        "cached": False,
+    }
+
+    if len(cache) >= RAG_MAX_CACHE_SIZE:
+        cache.pop(next(iter(cache)), None)
+    cache[cache_key] = (result, now)
+    return result
+
+
+def rag_context_block(
+    agent_id: int | None,
+    query: str,
+    channel: str = "webcall",
+    language: str = "Hindi",
+) -> str:
+    """Produce grounded reference context block or strict safety directives for the LLM prompt.
+    Enforces R1 (Business facts only from KB/tools; refuse to invent),
+    R2 (General knowledge labeled + hedges), and R3 (Untrusted web blocks).
+    """
+    if not agent_id or not (query or "").strip():
+        return ""
+
+    rag_res = answer_query(agent_id, query, channel=channel, language=language)
+    tier = rag_res.get("tier", "")
+
+    if tier in ("T0_CONVERSATIONAL", "T0_EMPTY"):
+        return ""
+
+    if tier == "T1_LOCAL_GROUNDED":
+        # Form grounded reference with citations
+        chunks, _ = search_kb_with_confidence(agent_id, query)
+        joined = "\n\n---\n\n".join(f"[{c['id']}]: {c['text']}" for c in chunks)
+        return (
+            "REFERENCE (auto-retrieved from the business's own verified documents — quote "
+            "figures from here exactly. Cite chunk ids if relevant):\n"
+            f"{joined}\n\n"
+            "RULE R1: Business facts (prices, fees, timings, stock, availability, policies) "
+            "may come ONLY from this REFERENCE or database tools. Never guess."
+        )
+
+    if tier in ("T3_BUSINESS_REFUSAL", "T3_BUSINESS_REFUSAL_OFFLINE"):
+        # Enforce Hard Safety Rule R1: Absolute refusal to invent out-of-KB business facts
+        refusal_directive = (
+            "HARD SAFETY DIRECTIVE (RULE R1 — BUSINESS FACTS REFUSAL):\n"
+            "The knowledge base does NOT contain verified business information for this question.\n"
+            "You are STRICTLY FORBIDDEN from inventing or estimating prices, fees, timings, staff, "
+            "stock, or policies from general LLM memory. NEVER use 'usually' or 'aamtaur par'.\n"
+            f"You MUST reply with this exact refusal: \"{rag_res['answer']}\""
+        )
+        return refusal_directive
+
+    if tier == "T2_GENERAL_FALLBACK":
+        # Enforce Hard Safety Rule R2: General knowledge labeled + hedge
+        disclaimer = ""
+        clean_q = normalize_query(query)
+        if set(clean_q.split()) & MEDICAL_LEGAL_FINANCIAL_KEYWORDS:
+            disclaimer = " Advise the user to consult a professional/doctor."
+        return (
+            "SAFETY DIRECTIVE (RULE R2 — GENERAL KNOWLEDGE FALLBACK):\n"
+            "This is a general non-business question. Answer using general knowledge, but you MUST "
+            "prefix it with 'Meri jaankari ke hisaab se' (or 'Internet ke hisaab se' if web). "
+            f"Never present it as the business's own policy or facts.{disclaimer}"
+        )
+
+    return ""
+

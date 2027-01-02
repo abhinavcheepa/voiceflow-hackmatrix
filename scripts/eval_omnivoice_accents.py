@@ -1,7 +1,7 @@
 """Offline OmniVoice accent & similarity evaluation harness (F164).
 
 Generates 12 fixed sentences per language (hi, mr, ta, en) using:
-  (a) cloning from tests/data/own_voice/sample.wav
+  (a) cloning from backend/tests/data/own_voice/sample.wav
   (b) voice design with accent instruction
 Reports RTF, peak memory, speaker-embedding similarity (or NOT VERIFIED),
 and emits a native-speaker listening-test sheet (1-5 scales).
@@ -18,7 +18,7 @@ import tracemalloc
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-OWN_VOICE_DIR = ROOT / "tests" / "data" / "own_voice"
+OWN_VOICE_DIR = ROOT / "backend" / "tests" / "data" / "own_voice"
 OUT_DIR = ROOT / "eval_outputs"
 
 SENTENCES: dict[str, list[str]] = {
@@ -189,7 +189,7 @@ def main() -> int:
     transcript_file = OWN_VOICE_DIR / "transcript.txt"
     consent_file = OWN_VOICE_DIR / "consent.txt"
     if not (sample_wav.is_file() and transcript_file.is_file() and consent_file.is_file()):
-        print("NOT VERIFIED: missing tests/data/own_voice/{sample.wav,transcript.txt,consent.txt}", file=sys.stderr)
+        print("NOT VERIFIED: missing backend/tests/data/own_voice/{sample.wav,transcript.txt,consent.txt}", file=sys.stderr)
         return 2
 
     import psutil

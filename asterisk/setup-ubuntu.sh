@@ -26,7 +26,7 @@ warn()  { printf '\033[0;33m%s\033[0m\n' "$*"; }
 die()   { printf '\033[0;31m%s\033[0m\n' "$*" >&2; exit 1; }
 
 [[ $EUID -eq 0 ]] && die "Do not run as root — the script calls sudo where it needs to."
-command -v apt-get >/dev/null || die "This is for Ubuntu/Debian. See docs/GSM-GATEWAY.md."
+command -v apt-get >/dev/null || die "This is for Ubuntu/Debian. See docs/asterisk/GSM-GATEWAY.md."
 
 # ── 1. Version check ────────────────────────────────────────────────────
 VERSION_ID="$(. /etc/os-release && echo "${VERSION_ID:-unknown}")"
@@ -142,5 +142,5 @@ Next — pairing is interactive, so do these by hand:
   6. Call the SIM from another phone, watching:
        sudo asterisk -rvvv
 
-Full walkthrough and troubleshooting: docs/GSM-GATEWAY.md
+Full walkthrough and troubleshooting: docs/asterisk/GSM-GATEWAY.md
 NEXT

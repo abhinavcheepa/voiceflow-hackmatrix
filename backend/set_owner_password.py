@@ -5,8 +5,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-import auth  # noqa: E402
-import db  # noqa: E402
+from app.security import auth  # noqa: E402
+from app.core import db  # noqa: E402
 
 
 def set_password(password: str) -> str:

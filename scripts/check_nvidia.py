@@ -4,7 +4,6 @@ Prints ONLY: slot name, masked key (first 6 chars + ****), HTTP status, latency,
 NEVER prints raw secrets or response payloads.
 """
 import os
-import sys
 import time
 import re
 import httpx

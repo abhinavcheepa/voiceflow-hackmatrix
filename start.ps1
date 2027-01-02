@@ -227,11 +227,11 @@ Start-Process cmd.exe -ArgumentList '/k', "`"$t1Bat`"" -WorkingDirectory "$root\
 # TERMINAL 2: Frontend (React 19, Vite, WebCall Audio UI, Model Hub)
 # ==============================================================================
 Write-Host '[2/4] Spawning Terminal 2: Frontend (React Vite :5174)...' -ForegroundColor Magenta
-if (-not (Test-Path (Join-Path $root 'node_modules'))) {
+if (-not (Test-Path (Join-Path $root 'old-web-app\node_modules'))) {
     Write-Host '  Installing frontend dependencies (first run only)...' -ForegroundColor Yellow
-    & npm.cmd install --prefix $root | Out-Null
+    & npm.cmd install --prefix "$root\old-web-app" | Out-Null
 }
-$t2Bat = Join-Path $root 'run_frontend.bat'
+$t2Bat = Join-Path $root 'old-web-app\run_frontend.bat'
 Start-Process cmd.exe -ArgumentList '/k', "`"$t2Bat`"" -WorkingDirectory $root -WindowStyle $windowStyle
 
 # ==============================================================================

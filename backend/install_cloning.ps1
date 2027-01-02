@@ -140,11 +140,12 @@ $CkptDest = Join-Path $CheckpointsDir "checkpoint.pth"
 Download-WithResume -Url $CkptUrl -DestinationPath $CkptDest -ExpectedSize 137847381
 
 # ------------------------------------------------------------------------------
-# (c) Verification via doctor.py --cloning
+# (c) Verification via the doctor (app/health/doctor.py --cloning)
 # ------------------------------------------------------------------------------
 Write-Host "`n[Step 3/3] Verifying Voice Cloning Installation via doctor.py --cloning..." -ForegroundColor Yellow
-$DoctorScript = Join-Path $ScriptDir "doctor.py"
-python $DoctorScript --cloning
+Push-Location $ScriptDir
+python -m app.health.doctor --cloning
+Pop-Location
 
 if ($LASTEXITCODE -eq 0) {
     Write-Host "`nVoice cloning prerequisites installed and verified successfully!" -ForegroundColor Green

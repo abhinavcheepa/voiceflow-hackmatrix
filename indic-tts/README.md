@@ -68,7 +68,7 @@ huggingface-cli login   # required once after accepting the ai4bharat/indicvoice
 
 ## Cloud GPU Workflow (Kaggle & Colab)
 
-See [`../docs/GPU_RUNBOOK.md`](../docs/GPU_RUNBOOK.md) for step-by-step instructions covering private dataset upload, secrets (`HF_TOKEN`, `GITHUB_TOKEN`), `--smoke` checks, `precision: auto` (`bf16` or `fp16 + GradScaler`), `--resume auto`, and the notebooks under `indic-tts/notebooks/`.
+See [`../docs/voice-experiments/GPU_RUNBOOK.md`](../docs/voice-experiments/GPU_RUNBOOK.md) for step-by-step instructions covering private dataset upload, secrets (`HF_TOKEN`, `GITHUB_TOKEN`), `--smoke` checks, `precision: auto` (`bf16` or `fp16 + GradScaler`), `--resume auto`, and the notebooks under `indic-tts/notebooks/`.
 
 ## Phase 3b: Full Dataset Tokenization (`mimi_k8`, Resumable Shards)
 
@@ -148,7 +148,7 @@ python indic-tts/scripts/evaluate.py `
 
 ## Phase 7: VoiceGuru Microservice & Integration
 
-IndicVoice runs as an internal FastAPI microservice (`indic-tts/service/app.py`) consumed by VoiceGuru's `backend/indicvoice_client.py` and `backend/voice.py` (`VOICE_PROVIDER=indicvoice`, OFF by default). Voices and consent are stored exclusively in `voice-core` Postgres (`voices`, `voice_consents`, `deletion_records`, `audio_assets`, `provider_calls`).
+IndicVoice runs as an internal FastAPI microservice (`indic-tts/service/app.py`) consumed by VoiceGuru's `backend/app/speech/indicvoice_client.py` and `backend/app/speech/voice.py` (`VOICE_PROVIDER=indicvoice`, OFF by default). Voices and consent are stored exclusively in `voice-core` Postgres (`voices`, `voice_consents`, `deletion_records`, `audio_assets`, `provider_calls`).
 
 ### Run Locally Without a Checkpoint / Mock Model (Dev & Tests)
 
