@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import io
-import os
 import struct
 import tempfile
 import wave
@@ -194,7 +193,7 @@ def test_hindi_asr_nuqta_and_digit_normalization(omni_client, monkeypatch):
 def test_consent_binding_expired_replay_separate_ref_and_ratelimit(omni_client, monkeypatch):
     """F172: reject expired nonce, replayed nonce, separate reference audio, and challenge floods."""
     import time as _time
-    omnivoice_preview.reset_challenge_rate_limits()
+    omnivoice_preview._CHALLENGE_RATE.clear()
     headers_a = {"Authorization": "Bearer omni-test-token-32-chars-minimum", "X-Tenant-ID": "tenant_a"}
     ch = omni_client.post("/api/voice/omnivoice/challenge", json={"language": "en"}, headers=headers_a).json()
     cid = ch["challenge_id"]
@@ -224,12 +223,12 @@ def test_consent_binding_expired_replay_separate_ref_and_ratelimit(omni_client, 
 
     # Rate-limit on challenge issuance -> 429
     monkeypatch.setattr(omnivoice_preview, "_CHALLENGE_MAX_ATTEMPTS", 3)
-    omnivoice_preview.reset_challenge_rate_limits()
+    omnivoice_preview._CHALLENGE_RATE.clear()
     for _ in range(3):
         assert omni_client.post("/api/voice/omnivoice/challenge", json={"language": "en"}, headers=headers_a).status_code == 200
     limited = omni_client.post("/api/voice/omnivoice/challenge", json={"language": "en"}, headers=headers_a)
     assert limited.status_code == 429
-    omnivoice_preview.reset_challenge_rate_limits()
+    omnivoice_preview._CHALLENGE_RATE.clear()
 
 
 def test_kaggle_gpu_pipeline_routing_and_hinglish(omni_client, monkeypatch, tmp_path):

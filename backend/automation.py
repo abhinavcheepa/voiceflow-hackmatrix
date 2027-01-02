@@ -2,11 +2,10 @@ import json
 import logging
 import uuid
 import datetime
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, Optional
 import httpx
 from db import connect
 import whatsapp
-import whatsapp_web
 from voice_core_client import voice_core_client
 
 logger = logging.getLogger("voiceflow.automation")

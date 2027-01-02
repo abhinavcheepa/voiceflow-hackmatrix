@@ -59,7 +59,6 @@ def test_image_size_cap_enforced():
         vision.strip_exif_and_optimize(huge_bytes)
 
 
-import anyio
 
 def test_no_image_leaves_machine_when_disabled():
     """When disabled, describe_image must refuse and never make HTTP calls."""

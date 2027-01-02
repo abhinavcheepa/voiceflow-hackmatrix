@@ -25,7 +25,6 @@ from typing import Any
 
 import brain
 import db
-import kb
 import load
 import opt_out
 import recording
@@ -127,12 +126,6 @@ MIN_AUDIO_BYTES = 400
 # Gendered to match the voice — "paayi" from a male voice is the same mismatch
 # the prompt rule fixes for replies.
 LLM_FALLBACK_TEXT = "Abhi thodi takleef hai, thodi der mein try karein."
-FALLBACK = {
-    "female": LLM_FALLBACK_TEXT,
-    "male": LLM_FALLBACK_TEXT,
-}
-
-
 def get_fallback_text(language: str | None, heard: str = "") -> str:
     """Return language- and script-appropriate fallback message on LLM/system errors."""
     is_dev = brain.is_devanagari(heard) or brain.is_devanagari(language or "")
@@ -142,19 +135,6 @@ def get_fallback_text(language: str | None, heard: str = "") -> str:
     if lang in ("english", "en"):
         return "Sorry, we are experiencing technical difficulties. Please try again shortly."
     return LLM_FALLBACK_TEXT
-
-
-def get_refusal_text(language: str | None, heard: str = "") -> str:
-    """Return language- and script-appropriate safe refusal text for missing business facts."""
-    lang = (language or "Hinglish").strip().lower()
-    is_dev = brain.is_devanagari(heard) or brain.is_devanagari(language or "")
-    if is_dev or lang in ("hindi", "hi"):
-        if is_dev:
-            return "माफ़ कीजिए, यह जानकारी मेरे पास अभी उपलब्ध नहीं है। मैं मालिक से पुष्टि करके आपको बताऊंगा।"
-        return "Maaf kijiye, ye jaankari mere paas abhi uplabdh nahi hai. Main owner se confirm karke aapko bataunga."
-    elif lang in ("english", "en"):
-        return "I apologize, I do not have this information right now. I will confirm with the owner and update you."
-    return "Maaf kijiye, ye jaankari mere paas abhi uplabdh nahi hai. Main owner se confirm karke aapko bataunga."
 
 
 def mask_error(err: Any) -> str:

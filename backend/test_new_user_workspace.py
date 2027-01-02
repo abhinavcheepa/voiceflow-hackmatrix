@@ -230,7 +230,7 @@ def test_voice_library_page_lists_only_the_signed_in_business(tenant, monkeypatc
     monkeypatch.setattr("omnivoice_preview.list_usable_voices", lambda who: asked.append(who) or [])
     monkeypatch.setattr(voice, "PROVIDER", "sarvam")
     monkeypatch.setenv("VOICE_PROVIDER", "sarvam")
-    token, _ = auth.issue_session_token(tenant)
+    token = auth.issue_session(tenant)[0]
     with TestClient(main.app) as client:
         r = client.get("/api/voice/library", headers={"Authorization": f"Bearer {token}"})
     assert r.status_code == 200 and asked == [tenant]
@@ -252,7 +252,7 @@ def test_an_indic_voice_stays_with_the_business_that_recorded_it(tenant, monkeyp
             return {"voice_id": voice_id}
 
     monkeypatch.setattr(indicvoice_client, "voice_core_client", VoiceCore())
-    token, _ = auth.issue_session_token(tenant)
+    token = auth.issue_session(tenant)[0]
     with TestClient(main.app, headers={"Authorization": f"Bearer {token}"}) as client:
         assert [v["voice_id"] for v in client.get("/api/voice/indic").json()["voices"]] == ["mine"]
         assert client.delete("/api/voice/indic/theirs").status_code == 404

@@ -1,6 +1,5 @@
 """Tests for Model Hub API (Explicit Provider Registry, Switch Safety, Failover Chain & Persistence).
 """
-import os
 import re
 import pytest
 from fastapi import HTTPException, Request
@@ -10,7 +9,6 @@ import brain
 import voice
 import auth
 import db
-from provider_registry import PROVIDER_REGISTRY
 
 
 TEST_VALID_TOKEN = "test_valid_modelhub_token"

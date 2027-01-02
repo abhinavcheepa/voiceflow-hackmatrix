@@ -1249,10 +1249,6 @@ def clear_phrase_cache() -> None:
     _PHRASE_CACHE.clear()
 
 
-def phrase_cache_size() -> int:
-    return len(_PHRASE_CACHE)
-
-
 async def _edge_speak(text: str, vid: str, locale: str, prosody: dict | None = None) -> bytes:
     if not _allow_external_tts():
         raise RuntimeError("External TTS disabled by policy (ALLOW_EXTERNAL_TTS=false). Edge TTS connects to external cloud endpoints.")

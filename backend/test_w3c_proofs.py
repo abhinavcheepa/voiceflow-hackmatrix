@@ -1,13 +1,10 @@
 import pytest
-import os
 from unittest.mock import AsyncMock, patch
-import httpx
 import db
 import whatsapp
 import brain
-import voice
 import vapi
-from outbound_http import check_outbound_url_policy, PolicyTransport, get_policy_client
+from outbound_http import check_outbound_url_policy
 
 
 @pytest.fixture(autouse=True)

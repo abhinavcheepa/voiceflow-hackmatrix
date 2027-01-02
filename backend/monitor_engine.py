@@ -6,7 +6,6 @@ import asyncio
 import datetime
 import os
 import sys
-import time
 import httpx
 import dotenv
 
@@ -54,7 +53,6 @@ async def main():
         else:
             print("[WARN] Backend taking longer to start; continuing telemetry loop...", flush=True)
 
-        last_stats = {}
         iteration = 0
         while True:
             await asyncio.sleep(4)

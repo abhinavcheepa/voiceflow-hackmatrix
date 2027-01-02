@@ -10,13 +10,10 @@ client for it.
 """
 
 import base64
+import logging
 import os
 
 import httpx
-
-import logging
-import os
-import hmac
 
 import db
 

@@ -4,7 +4,6 @@ import asyncio
 import audioop
 import base64
 import json
-import os
 import time
 from contextlib import contextmanager
 

@@ -1,7 +1,6 @@
 """The firewall, two-step login, the list of devices, and what keeps the app up when much happens at once."""
 
 import asyncio
-import json
 import socket
 import threading
 import time
@@ -17,7 +16,6 @@ import events
 import load
 import main
 import request_guard
-import site_fetch
 
 SHOP, OTHER = "t_00000000000000aa", "t_00000000000000bb"
 PASSWORD = "gulab-jamun-77"
@@ -93,7 +91,9 @@ def test_a_crowd_of_strangers_does_not_lock_out_people_who_are_logged_in(site, m
 
 def test_too_big_uploads_are_refused_with_or_without_a_stated_size(site, monkeypatch):
     monkeypatch.setattr(request_guard, "MAX_BODY", 1000)
+    monkeypatch.setattr(request_guard, "MAX_TEXT", 1000)
     assert site.post("/api/auth/login", content=b"x" * 2000, headers=STRANGER).status_code == 413
+    assert site.post("/api/kb", files={"file": b"x" * 2000}, headers=STRANGER).status_code == 413
     assert site.post("/api/auth/login", content=iter([b"x" * 600] * 3), headers=STRANGER).status_code >= 400
     assert request_guard._busy == 0
 
@@ -215,7 +215,6 @@ def test_data_can_leave_only_to_known_services(monkeypatch):
         with pytest.raises(socket.gaierror):
             socket.getaddrinfo(host, 443)
     assert "evil.example" not in asked and egress.refused["evil.example"] == 1
-    assert site_fetch.resolve_public_target("https://a-shop.example/menu")[1] == ("93.184.216.34",)  # checked there
 
 
 def test_every_service_named_in_the_code_is_on_the_list():

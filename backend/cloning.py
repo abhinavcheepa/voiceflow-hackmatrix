@@ -9,12 +9,11 @@ from __future__ import annotations
 import io
 import os
 import re
-import sys
 import time
 import shutil
 import hashlib
 import logging
-from typing import Optional, Tuple, Dict
+from typing import Tuple, Dict
 from pathlib import Path
 
 logger = logging.getLogger("cloning")
@@ -180,11 +179,6 @@ def _path(clone_id: str) -> Path:
     return target
 
 
-def enroll_sample(sample_path: str, clone_id: str) -> dict:
-    """Extract speaker embedding from sample audio and save to disk + cache."""
-    return enroll_samples([sample_path], clone_id)
-
-
 def enroll_samples(sample_paths: list[str], clone_id: str) -> dict:
     """Extract speaker embedding from sample audios directly and save to disk + cache.
 
@@ -269,7 +263,6 @@ def convert(
 
     t0 = time.time()
     import tempfile
-    import torch
     import soundfile as sf
     import numpy as np
 

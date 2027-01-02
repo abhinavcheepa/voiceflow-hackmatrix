@@ -6,7 +6,6 @@
 4. TTS circuit breaker (5 failures / 30s trips OPEN, 60s probe, text-only fallback).
 5. WhatsApp allowlist status reporting auto_reply_mode.
 """
-import asyncio
 import time
 from unittest.mock import AsyncMock, patch
 import pytest
@@ -14,7 +13,6 @@ from starlette.testclient import TestClient
 
 import auth
 import brain
-import db
 import voice
 import webcall
 from main import app

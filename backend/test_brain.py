@@ -137,20 +137,20 @@ def test_reply_needs_all_three_switches(monkeypatch):
     db.set_allowlist([])
     db.set_auto_reply_global(True)
     db.set_auto_reply_for(phone, True)
-    assert db.should_auto_reply(phone), "empty allowlist means everyone"
+    assert db.auto_reply_block(phone) is None, "empty allowlist means everyone"
 
     db.set_auto_reply_global(False)
-    assert not db.should_auto_reply(phone), "global off must silence everyone"
+    assert db.auto_reply_block(phone), "global off must silence everyone"
 
     db.set_auto_reply_global(True)
     db.set_allowlist(["9198000000099"])
-    assert not db.should_auto_reply(phone), "a number outside the allowlist must stay silent"
+    assert db.auto_reply_block(phone), "a number outside the allowlist must stay silent"
 
     db.set_allowlist([phone])
-    assert db.should_auto_reply(phone), "an allowlisted number must be answered"
+    assert db.auto_reply_block(phone) is None, "an allowlisted number must be answered"
 
     db.set_auto_reply_for(phone, False)
-    assert not db.should_auto_reply(phone), "per-thread off must win"
+    assert db.auto_reply_block(phone), "per-thread off must win"
 
     db.set_allowlist([])  # leave the temp db tidy for the next test
 

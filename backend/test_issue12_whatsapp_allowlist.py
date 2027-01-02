@@ -1,16 +1,12 @@
 """Tests for WhatsApp allowlist, rate limits, status endpoint, and assistant controls."""
-import asyncio
-import os
 import pytest
 from unittest.mock import AsyncMock, patch
 from starlette.testclient import TestClient
 
 import auth
-import brain
 import db
 from main import app
 import tools
-import voice
 import whatsapp
 
 

@@ -51,7 +51,7 @@ _RE_URL = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 _RE_EMAIL = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 _RE_UPI = re.compile(r"\b[A-Za-z0-9._\-]{2,}@[A-Za-z]{2,24}\b")
 _RE_AMOUNT = re.compile(
-    r"(?:₹\s*\d[\d,]*(?:\.\d+)?|\b(?:rs\.?|inr)\s*\d[\d,]*(?:\.\d+)?|\b\d[\d,]*(?:\.\d+)?\s*(?:rs\.?|inr|rupees?|rupaye|rupaiye)\b)",
+    r"(?:₹\s*\d[\d,]*(?:\.\d+)?|\b(?:rs\.?|inr)\s*\d[\d,]*(?:\.\d+)?|\b\d[\d,]{0,15}(?:\.\d+)?\s*(?:rs\.?|inr|rupees?|rupaye|rupaiye)\b)",
     re.IGNORECASE,
 )
 _RE_AMOUNT_WORDS = re.compile(
@@ -431,15 +431,6 @@ def _clean_text_field(text: str | None, max_len: int) -> str:
     s = _RE_STRIP_UNSAFE.sub(" ", str(text or ""))
     s = " ".join(s.split()).strip()
     return s[:max_len]
-
-
-def _normalize_for_blocklist(text: str) -> str:
-    s = (text or "").casefold().translate(_LEET_TRANS)
-    s = _RE_PROFANITY_SEPS.sub("", s)
-    s = " ".join(s.split())
-    s = _RE_SPACED_LETTERS.sub(lambda m: m.group(0).replace(" ", ""), s)
-    s = _RE_REPEAT_LETTERS.sub(r"\1", s)
-    return s
 
 
 def _contains_profanity(text: str) -> bool:
@@ -997,7 +988,7 @@ def style_prompt_block(
     if not norm or "@" in norm or db.is_opted_out(norm):
         return ""
 
-    cache_key = (str(db.DB_PATH), clean_tenant, norm, bool(include_pending))
+    cache_key = (db.current_db_path(), clean_tenant, norm, bool(include_pending))
     now_mono = time.monotonic()
     cached = _STYLE_CACHE.get(cache_key)
     if cached and cached[0] > now_mono:

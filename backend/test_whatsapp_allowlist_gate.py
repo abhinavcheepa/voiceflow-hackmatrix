@@ -12,15 +12,12 @@ Validates that:
 9. Decision log records every decision with masked phone and path.
 """
 
-import asyncio
-import os
 import pytest
 from unittest.mock import AsyncMock, patch
 
 import db
 import whatsapp
 import worker
-import opt_out
 
 
 @pytest.fixture(autouse=True)

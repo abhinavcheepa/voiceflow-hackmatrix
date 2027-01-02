@@ -1,10 +1,8 @@
 """Tests for Part N1: NVIDIA Provider Abstraction & Failover Layer.
 Tests use mocks only: no network, no live keys.
 """
-import asyncio
-import os
 import pytest
-from unittest.mock import AsyncMock, patch, MagicMock
+from unittest.mock import patch, MagicMock
 import httpx
 
 import brain

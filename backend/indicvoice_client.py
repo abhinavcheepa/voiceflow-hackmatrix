@@ -6,24 +6,20 @@ import asyncio
 import hashlib
 import hmac
 import io
-import json
 import logging
 import os
-import secrets
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 import time
-import unicodedata
 import wave
 from pathlib import Path
-from typing import Any, Literal
-from uuid import UUID, uuid4
+from typing import Any
+from uuid import uuid4
 
 import httpx
-from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Response, UploadFile
 
 import auth
 import brain

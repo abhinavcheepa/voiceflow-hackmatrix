@@ -438,11 +438,6 @@ def username_exists(username: str) -> bool:
         return bool(conn.execute("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (username.strip(),)).fetchone())
 
 
-def set_user_verified(tenant_id: str) -> None:
-    with _platform_connect() as conn:
-        conn.execute("UPDATE users SET verified = 1 WHERE tenant_id = ?", (tenant_id,))
-
-
 def tenant_exists(tenant_id: str) -> bool:
     """True for the owner ('default') or a real registered business. Used to
     reject inbound WhatsApp tagged with an unknown tenant (no silent fallback
@@ -2349,12 +2344,6 @@ def import_whatsapp_history_detailed(threads: list[dict]) -> tuple[int, list[str
     return inserted, touched_direct_phones
 
 
-def import_whatsapp_history(threads: list[dict]) -> int:
-    """Commit bridge history in batches. Only a live delivery may claim a reply."""
-    inserted, _ = import_whatsapp_history_detailed(threads)
-    return inserted
-
-
 def has_live_message(wa_id: str) -> bool:
     """Whether this WhatsApp message already arrived live. One known only from the imported history has not."""
     with connect() as conn:
@@ -2555,7 +2544,6 @@ def set_auto_reply_for(phone: str, enabled: bool) -> dict:
     - Enabling adds phone to allowlist and sets conversations.auto_reply = 1.
     - Disabling removes phone from allowlist and sets conversations.auto_reply = 0.
     """
-    raw_phone = phone
     norm = normalize_phone(phone)
     if not norm:
         return {"phone": phone, "enabled": False, "allowlist": get_allowlist()}
@@ -2748,11 +2736,6 @@ def purge_old_non_allowed_messages(days: int | None = None) -> int:
                 _invalidate_tone_cache(norm, r["tenant_id"])
         return cur.rowcount
 
-
-
-def should_auto_reply(phone: str) -> bool:
-    """Both switches must be on. Incoming messages are always stored either way."""
-    return auto_reply_block(phone) is None
 
 
 # --- agents -------------------------------------------------------------
@@ -4134,19 +4117,6 @@ def conversation_brief(phone: str) -> dict:
     return {"agent_id": r["agent_id"], "goal": r["goal"]} if r else {"agent_id": None, "goal": None}
 
 
-def set_thread_auto_reply(phone: str, enabled: bool) -> None:
-    """Per-number auto-reply, creating the thread if this number never wrote yet
-    (set_auto_reply_for only touches existing threads)."""
-    phone = normalize_phone(phone)
-    now = datetime.now(timezone.utc).isoformat()
-    with connect() as conn:
-        conn.execute(
-            """INSERT INTO conversations (name, phone, updated_at) VALUES (?,?,?)
-               ON CONFLICT(phone) DO NOTHING""",
-            (phone, phone, now),
-        )
-        conn.execute("UPDATE conversations SET auto_reply = ? WHERE phone = ?", (int(enabled), phone))
-
 # --- push subscriptions ---------------------------------------------------
 
 def upsert_push_subscription(endpoint: str, subscription_json: str) -> None:
@@ -4420,13 +4390,6 @@ def may_call(phone: str) -> bool:
     with connect() as conn:
         return not is_opted_out(phone, conn) and not conn.execute(
             "SELECT 1 FROM no_calls WHERE phone = ?", (phone,)).fetchone()
-
-
-def get_opt_outs() -> list[dict]:
-    """Return list of all opted-out entries."""
-    with connect() as conn:
-        rows = conn.execute("SELECT phone, reason, created_at FROM opt_outs ORDER BY created_at DESC").fetchall()
-        return [dict(r) for r in rows]
 
 
 def has_owner_credential(tenant_id: str = "default") -> bool:

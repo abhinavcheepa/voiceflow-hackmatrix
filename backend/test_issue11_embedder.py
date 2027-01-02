@@ -1,9 +1,7 @@
 """Test for ISSUE-11: KB embedder timeout, offline mode, and BM25 fallback."""
 
-import os
 import time
 from unittest.mock import patch
-import pytest
 
 import kb
 
@@ -15,7 +13,6 @@ def test_offline_mode_skips_embedding(monkeypatch):
     monkeypatch.setattr(kb, "_embed_unavailable", False)
 
     assert kb._get_embedder() is None
-    assert kb.embeddings_ready() is False
     assert kb._embed(["test text"]) is None
 
 
@@ -39,7 +36,6 @@ def test_embedder_timeout_falls_back_to_bm25(monkeypatch):
 
         assert res is None, "Timed out loader must return None"
         assert elapsed < 0.8, f"Loader should have timed out quickly, took {elapsed}s"
-        assert kb.embeddings_ready() is False
 
 
 def test_embedder_failure_cooldown(monkeypatch):

@@ -7,8 +7,6 @@ import asyncio
 import os
 import sys
 import time
-import httpx
-import re
 
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -85,7 +83,7 @@ async def run_benchmark():
     print(f"LIVE BENCHMARK: {len(BENCHMARK_TURNS)} NOVEL TURNS (UNCHUNKED vs STREAMED)")
     print(f"Provider: Groq ({brain.CHAT_BASE_URL}) | Model: {brain.CHAT_MODEL}")
     print(f"TTS Provider: Edge TTS ({voice.PROVIDER}) | Primary: hi-IN-SwaraNeural | Fallback: hi-IN-MadhurNeural")
-    print(f"Cartesia: Not configured (CARTESIA_API_KEY absent) — Alternative proposed: Deepgram Aura or ElevenLabs")
+    print("Cartesia: Not configured (CARTESIA_API_KEY absent) — Alternative proposed: Deepgram Aura or ElevenLabs")
     print("=========================================================================================\n", flush=True)
 
     if not brain.configured():
@@ -134,7 +132,7 @@ async def run_benchmark():
         try:
             audio_a = await voice.synthesize(full_reply, "Hindi")
             t_tts_a = (time.perf_counter() - t_tts_a_start) * 1000.0
-        except Exception as e:
+        except Exception:
             u_failed = True
             t_tts_a = (time.perf_counter() - t_tts_a_start) * 1000.0
 
@@ -163,10 +161,10 @@ async def run_benchmark():
                     try:
                         c1_audio = await voice.synthesize(chunk, "Hindi")
                         t_tts_chunk1 = (time.perf_counter() - t_tts_c1_start) * 1000.0
-                    except Exception as e:
+                    except Exception:
                         s_failed = True
                         t_tts_chunk1 = (time.perf_counter() - t_tts_c1_start) * 1000.0
-        except Exception as e:
+        except Exception:
             s_failed = True
 
         if s_failed or not c1_audio:
@@ -266,7 +264,7 @@ async def run_benchmark():
     print(f"{'4. Time-to-First-Audio (TTFA)':<32} | {p50_u:11.1f} ms | {p95_u:11.1f} ms | {p50_s:10.1f} ms | {p95_s:10.1f} ms")
     print("=" * 95)
 
-    print(f"\nKEY BENCHMARK REPORTING METRICS:")
+    print("\nKEY BENCHMARK REPORTING METRICS:")
     print(f"Total Turns Evaluated: {len(results)}")
     print(f"Unchunked Failure Rate: {unchunked_fails}/{len(results)} ({unchunked_fails/len(results)*100.0:.1f}%)")
     print(f"Streamed Failure Rate: {streamed_fails}/{len(results)} ({streamed_fails/len(results)*100.0:.1f}%)")
@@ -275,7 +273,7 @@ async def run_benchmark():
     print(f"Measured TTFA p50 Improvement: {pct_diff:+.1f}%")
     print(f"Edge TTS First Chunk Novel Texts p50: {p50_exact(valid_s_ttsc1):.1f} ms | p95: {p95_exact(valid_s_ttsc1):.1f} ms")
     print(f"Edge TTS Phrase Cache Hits Reported: Unchunked={cache_hits_unchunked}, Streamed={cache_hits_streamed} (cache isolated between arms)")
-    print(f"Cartesia Status: Unavailable (no API key). Proposed production alternative: Deepgram Aura or ElevenLabs")
+    print("Cartesia Status: Unavailable (no API key). Proposed production alternative: Deepgram Aura or ElevenLabs")
 
 if __name__ == "__main__":
     asyncio.run(run_benchmark())

@@ -1,12 +1,11 @@
 import pytest
 import os
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 from starlette.testclient import TestClient
 import main
 import brain
 import voice
 import recording
-import whatsapp
 
 
 def test_stt_status_structure():
@@ -57,7 +56,7 @@ async def test_startup_self_check_returns_all_components():
 def test_health_endpoint_exposes_self_check():
     """GET /health exposes ffmpeg availability and structured self_check."""
     client = TestClient(main.app)
-    token, _ = main.auth.issue_session_token("default")
+    token = main.auth.issue_session("default")[0]
     res = client.get("/health", headers={"Authorization": f"Bearer {token}"})
     assert res.status_code == 200
     data = res.json()

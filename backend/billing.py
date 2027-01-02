@@ -172,7 +172,7 @@ async def billing_confirm(razorpay_order_id: str = Body(...), razorpay_payment_i
     tenant = db.current_tenant()
     order = next((o for o in db.orders(tenant) if o["order_id"] == razorpay_order_id), None)
     good = hmac.new(_keys()[1].encode(), f"{razorpay_order_id}|{razorpay_payment_id}".encode(), hashlib.sha256).hexdigest()
-    if not order or not hmac.compare_digest(good, razorpay_signature):
+    if not order or not hmac.compare_digest(good.encode(), razorpay_signature.encode()):
         raise HTTPException(400, "Ye payment pehchana nahi gaya.")
     try:
         paid = await _settle(order)

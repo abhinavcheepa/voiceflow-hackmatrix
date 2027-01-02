@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import sys
+from urllib.parse import urlsplit
 
 import db
 
@@ -27,6 +28,10 @@ log = logging.getLogger("voiceflow.push")
 VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY", "")
 VAPID_PRIVATE_KEY = os.getenv("VAPID_PRIVATE_KEY", "")
 VAPID_CLAIMS = {"sub": os.getenv("VAPID_CONTACT", "mailto:admin@voiceflow.local")}
+
+
+# Where browsers receive notifications. Any other address would make this server call it.
+SERVICES = ("fcm.googleapis.com", "push.services.mozilla.com", "notify.windows.com", "push.apple.com")
 
 
 def configured() -> bool:
@@ -38,8 +43,9 @@ def configured() -> bool:
 def subscribe(subscription_json: dict) -> None:
     """Store a PushSubscription object from the browser."""
     endpoint = subscription_json.get("endpoint", "")
-    if not endpoint:
-        raise ValueError("subscription has no endpoint")
+    to = urlsplit(str(endpoint))
+    if to.scheme != "https" or not any(f".{to.hostname}".endswith(f".{s}") for s in SERVICES):
+        raise ValueError("Is browser par notification nahi chal sakti.")
     db.upsert_push_subscription(endpoint, json.dumps(subscription_json))
 
 
@@ -139,7 +145,7 @@ def _generate_keys():
     print("\n# Add these to backend/.env:\n")
     print(f"VAPID_PUBLIC_KEY={public_b64}")
     print(f"VAPID_PRIVATE_KEY={private_b64}")
-    print(f"VAPID_CONTACT=mailto:you@example.com")
+    print("VAPID_CONTACT=mailto:you@example.com")
     print("\n# And set VAPID_PUBLIC_KEY in the frontend too (or it reads from /api/push/vapid-key).\n")
 
 

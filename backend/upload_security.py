@@ -10,12 +10,10 @@ Enforces:
 
 import asyncio
 from datetime import datetime, timezone
-import io
 import logging
 import os
 from pathlib import Path
 import re
-from typing import Any
 from fastapi import HTTPException, UploadFile
 
 log = logging.getLogger("voiceflow.uploads")
@@ -47,10 +45,6 @@ DANGEROUS_MAGIC_HEADERS = [
     (b"7z\xbc\xaf\x27\x1c", "7-Zip archive"),
     (b"Rar!\x1a\x07", "RAR archive"),
 ]
-
-AUDIO_EXTENSIONS = {".wav", ".mp3", ".ogg", ".flac", ".m4a", ".aac", ".webm"}
-DOCUMENT_EXTENSIONS = {".pdf", ".txt", ".md", ".csv", ".tsv", ".json", ".yaml", ".yml", ".log", ".xml"}
-
 
 def get_current_storage_bytes() -> int:
     """Calculate total stored bytes across voice clones directory and database KB text chunks."""

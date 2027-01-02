@@ -8,7 +8,6 @@ from pathlib import Path
 import tempfile
 import wave
 
-import httpx
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient

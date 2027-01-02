@@ -1,6 +1,5 @@
 """Tests for ISSUE-09: ASSISTANT_PIN authentication, rate limiting, session token management, and lockout protection."""
 
-import asyncio
 import hmac
 import logging
 import time
@@ -11,7 +10,6 @@ from starlette.testclient import TestClient
 
 import assistant_auth
 import db
-import main
 from main import app
 
 
@@ -75,7 +73,6 @@ def test_default_pin_refused(monkeypatch, caplog):
         with caplog.at_level(logging.WARNING):
             is_ok = assistant_auth.auth_manager.check_startup()
         assert is_ok is False
-        assert assistant_auth.auth_manager.is_pin_configured() is False
 
         success, token, _, _ = assistant_auth.auth_manager.authenticate(default_pin, ip="192.168.1.50")
         assert success is False

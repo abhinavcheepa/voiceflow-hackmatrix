@@ -8,9 +8,7 @@ Exits with code 1 if any check FAILs.
 
 import asyncio
 import inspect
-import io
 import os
-import re
 import shutil
 import socket
 import sys
@@ -18,7 +16,7 @@ import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List
 
 # Ensure backend directory is in python path
 BACKEND_DIR = Path(__file__).resolve().parent
@@ -44,13 +42,11 @@ if os.getenv("VF_TEST_MODE") != "1":
         dotenv.load_dotenv(str(root_env_path))
         loaded_env_file = ".env"
 
-import auth
 import brain
 import db
 import recording
 import upload_security
 import voice
-import webcall_gate
 
 
 def _mask(s: str | None, keep: int = 4) -> str:
@@ -76,7 +72,7 @@ async def check_network() -> Dict[str, Any]:
     async with httpx.AsyncClient(timeout=4.0) as client:
         for host, purpose in targets:
             try:
-                ip = socket.gethostbyname(host)
+                socket.gethostbyname(host)
             except Exception as e:
                 failed.append((host, f"DNS failed ({e})", purpose))
                 continue
@@ -84,7 +80,7 @@ async def check_network() -> Dict[str, Any]:
             try:
                 r = await client.head(f"https://{host}", follow_redirects=True)
                 details.append(f"{host} [OK {r.status_code}] ({purpose})")
-            except Exception as e:
+            except Exception:
                 try:
                     r = await client.get(f"https://{host}", follow_redirects=True)
                     details.append(f"{host} [OK {r.status_code}] ({purpose})")
@@ -204,7 +200,7 @@ async def check_stt() -> Dict[str, Any]:
     t0 = time.time()
     try:
         if brain._local_stt_available():
-            model_inst = brain._load_local()
+            brain._load_local()
             load_time_ms = int((time.time() - t0) * 1000)
             cached = True
     except Exception:

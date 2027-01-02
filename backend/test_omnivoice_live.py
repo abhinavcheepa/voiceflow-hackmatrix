@@ -149,7 +149,7 @@ async def test_call_channel_with_live_calls_off_uses_base_voice_and_records_reas
     assert voice.profile()["omniLastError"] == omnivoice_preview.last_result["error"]
 
     # Also verify /health includes omnivoice last_result
-    token, _ = main.auth.issue_session_token("default")
+    token = main.auth.issue_session("default")[0]
     res = TestClient(main.app).get("/health", headers={"Authorization": f"Bearer {token}"})
     assert res.status_code == 200
     assert res.json()["omnivoice"]["error"] == "omni disabled for live calls"

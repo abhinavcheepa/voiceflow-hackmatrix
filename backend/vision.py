@@ -13,7 +13,6 @@ import io
 import logging
 import os
 import re
-from typing import Any
 import httpx
 from PIL import Image
 
@@ -24,11 +23,6 @@ MAX_IMAGE_DIMENSION = 1920
 
 NVIDIA_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
 NVIDIA_MODEL_VISION = os.getenv("NVIDIA_MODEL_VISION", "nvidia/nemotron-3.5-super-vl-120b-a12b")
-
-PRIVACY_NOTICE = (
-    "Privacy Notice: Customer images sent to external cloud provider "
-    "(NVIDIA) for OCR and description. Opt-in required per agent."
-)
 
 _client: httpx.AsyncClient | None = None
 

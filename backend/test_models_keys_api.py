@@ -1,7 +1,5 @@
 """Security and API tests for ModelHub encrypted UI key management (Phase 2B K2/K5)."""
-import json
-import re
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient

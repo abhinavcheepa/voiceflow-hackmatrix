@@ -166,7 +166,7 @@ _HASH_SLOTS = threading.BoundedSemaphore(2)
 LOGIN_MAX_ATTEMPTS = int(os.getenv("LOGIN_MAX_ATTEMPTS", "5"))
 LOGIN_WINDOW_SECONDS = int(os.getenv("LOGIN_WINDOW_SECONDS", "300"))
 LOGIN_LOCKOUT_SECONDS = int(os.getenv("LOGIN_LOCKOUT_SECONDS", "300"))
-_LOGIN_LOCK = threading.Lock()
+_LOGIN_LOCK = threading.RLock()
 _LOGIN_ATTEMPTS: dict[str, dict] = {}
 # Checked when no such account exists, so a wrong name takes as long as a wrong password and tells nothing.
 NOBODY = _PASSWORD_HASHER.hash(secrets.token_hex(16))
@@ -304,6 +304,15 @@ def record_login_failure(key: str) -> int | None:
         return None
 
 
+def take_login_try(key: str) -> int | None:
+    """Count a guess before it is checked, so that many sent at once get no extra ones. Seconds to wait when none is left."""
+    with _LOGIN_LOCK:
+        wait = check_login_rate_limit(key)
+        if wait is None:
+            record_login_failure(key)
+        return wait
+
+
 def clear_login_failures(key: str) -> None:
     with _LOGIN_LOCK:
         _LOGIN_ATTEMPTS.pop(key, None)
@@ -380,12 +389,6 @@ def issue_session(tenant_id: str = "default", ttl_seconds: int = SESSION_TTL_SEC
     return f"{clean_tenant}.{exp}.{jti}.{sig}", csrf_token, ttl_seconds
 
 
-def issue_session_token(tenant_id: str = "default", ttl_seconds: int = SESSION_TTL_SECONDS) -> tuple[str, int]:
-    """Issue a short-lived HMAC-signed session token for the dashboard."""
-    tok, _csrf, ttl = issue_session(tenant_id=tenant_id, ttl_seconds=ttl_seconds)
-    return tok, ttl
-
-
 def signed_jti(token: str | None) -> str | None:
     """The session id, if this server signed the token and it has not expired. It may have been revoked since."""
     if not token or token.count(".") != 3:
@@ -451,10 +454,6 @@ def revoke_session_token(token: str | None) -> bool:
     return True
 
 
-def get_tenant_id(request: Request) -> str:
-    return (request.headers.get("x-tenant-id") or "default").strip() or "default"
-
-
 def sign_media_url(path: str, tenant_id: str = "default", ttl_seconds: int = 300) -> str:
     """Create a short-lived HMAC-signed URL for <audio> and download elements."""
     exp = int(time.time()) + ttl_seconds
@@ -478,17 +477,17 @@ def verify_media_signature(request: Request, path: str) -> str | None:
         return None
     msg = f"{path}|{tenant}|{exp}".encode("utf-8")
     expected = hmac.new(_media_signing_key(), msg, hashlib.sha256).hexdigest()
-    if hmac.compare_digest(sig, expected):
+    if hmac.compare_digest(sig.encode(), expected.encode()):
         return tenant
     return None
 
 
 def check_auth(request: Request) -> bool:
     configured = _configured_api_token()
-    if not configured and not db.has_any_owner_credential():
+    if not configured and _no_login_needed():
         return True
     token = _extract_token(request)
-    if token and configured and hmac.compare_digest(token, configured):
+    if token and configured and hmac.compare_digest(token.encode(), configured.encode()):
         return True
     # The dashboard exchanges the owner's credential for a revocable session.
     # Tenant-specific sessions retain their existing non-owner privileges.
@@ -512,7 +511,7 @@ def require_principal(request: Request) -> str:
     token = _extract_token(request)
     configured = _configured_api_token()
     if token:
-        if configured and hmac.compare_digest(token, configured):
+        if configured and hmac.compare_digest(token.encode(), configured.encode()):
             return "default"
         if verify_session_token(token) is not None:
             return "default"
@@ -533,7 +532,7 @@ def require_strict_principal(request: Request) -> str:
     token = _extract_token(request)
     configured = _configured_api_token()
     if token:
-        if configured and hmac.compare_digest(token, configured):
+        if configured and hmac.compare_digest(token.encode(), configured.encode()):
             return "default"
         session_tenant = verify_session_token(token)
         if session_tenant is not None:
@@ -576,7 +575,7 @@ def _verify_cookie_csrf(request: Request, session_record: dict) -> JSONResponse 
         return None
     header_csrf = request.headers.get("x-csrf-token", "").strip()
     expected_csrf = str(session_record.get("csrf_token") or "")
-    if not header_csrf or not expected_csrf or not hmac.compare_digest(header_csrf, expected_csrf):
+    if not header_csrf or not expected_csrf or not hmac.compare_digest(header_csrf.encode(), expected_csrf.encode()):
         return JSONResponse({"detail": "Missing or invalid CSRF token"}, status_code=403)
     return None
 
@@ -619,7 +618,7 @@ class TokenAuthMiddleware(BaseHTTPMiddleware):
         # require_principal also honors. Production stays strictly closed.
         if path.startswith("/api"):
             configured = _configured_api_token()
-            if token and configured and hmac.compare_digest(token, configured):
+            if token and configured and hmac.compare_digest(token.encode(), configured.encode()):
                 return await call_next(request)  # legacy API_TOKEN, kept for tooling
             if record is None and path.startswith("/api/admin/") and await admin_link.from_the_owner(request):
                 request.state.from_the_owner = True
@@ -663,8 +662,9 @@ class TokenAuthMiddleware(BaseHTTPMiddleware):
                 return await call_next(request)
             try:
                 tok = db.set_active_db_path(db.tenant_db_path(tenant))
-            except Exception:
-                return await call_next(request)
+            except Exception:  # never go on: without a file of its own it would read the main owner's
+                log.exception("the data of %s could not be opened", tenant)
+                return JSONResponse({"detail": "Aapka data abhi nahi khul raha. Ek minute baad dobara koshish karein."}, status_code=503)
             try:
                 return await call_next(request)
             finally:

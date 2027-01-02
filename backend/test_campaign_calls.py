@@ -167,7 +167,7 @@ def rung(monkeypatch):
 
 
 def _api(client, who, method, path, **body):
-    token, _ = auth.issue_session_token(who)
+    token = auth.issue_session(who)[0]
     return client.request(method, path, json=body or None, headers={"Authorization": f"Bearer {token}"})
 
 
@@ -410,7 +410,7 @@ def test_what_somebody_owes_is_not_told_to_whoever_picks_up(tenant, said, them):
 
 
 def test_the_list_endpoint_leaves_out_the_shops_own_numbers(shop, client, reader):
-    token, _ = auth.issue_session_token(shop)
+    token = auth.issue_session(shop)[0]
     ask = lambda **kw: client.post("/api/campaigns/read-list", headers={"Authorization": f"Bearer {token}"}, **kw)  # noqa: E731
     text = f"Shop {OWN[2:]}\nHelpline {BOUGHT[2:]}\nRamesh 98220 41111"
     assert _pairs(ask(data={"text": text}).json()["people"]) == [("Ramesh", "919822041111")]

@@ -4,7 +4,7 @@ Eliminates substring-based routing and guarantees strict configuration,
 failover chaining, and security checks before model activation.
 """
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 
 PROVIDER_REGISTRY: Dict[str, Dict[str, Any]] = {

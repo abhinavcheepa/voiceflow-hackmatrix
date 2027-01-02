@@ -1,16 +1,12 @@
 """Tests for Item 5 (Persona Safety) and Item 6 (Emoji-in-Voice Prosody & Pipeline).
 """
 import asyncio
-import os
-import re
 from unittest.mock import AsyncMock, MagicMock, patch
-import pytest
 
 import brain
 import identity_guard
 import rag
 import voice
-import webcall
 
 
 # ---------------------------------------------------------------------------

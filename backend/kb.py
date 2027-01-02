@@ -106,10 +106,6 @@ def _embed(texts: list[str]):
         return None
 
 
-def embeddings_ready() -> bool:
-    return _get_embedder() is not None
-
-
 # ── Agentic / Corrective retrieval helpers ───────────────────────────────
 # Cosine below this on the top semantic hit means "weak" — the corrective step
 # reformulates the query and retries instead of trusting a poor match.

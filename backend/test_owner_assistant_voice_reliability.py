@@ -1,6 +1,5 @@
 import asyncio
 import io
-import math
 import struct
 import wave
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -145,7 +144,7 @@ def test_vad_silence_wav_rejected_without_llm():
     assert "too quiet" in reason
 
     # transcribe() rejects it before making any external call
-    with patch("brain._transcribe_groq") as mock_groq:
+    with patch("brain._transcribe_groq_detailed") as mock_groq:
         result = asyncio.run(brain.transcribe(audio_bytes))
         assert result == ""
         assert not mock_groq.called

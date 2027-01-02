@@ -208,10 +208,6 @@ def _spent(model: str, r: httpx.Response) -> bool:
 STT_PROVIDER = (os.getenv("STT_PROVIDER") or "auto").lower()
 STT_MODEL = os.getenv("GROQ_STT_MODEL") or "whisper-large-v3-turbo"
 WHISPER_MODEL = os.getenv("WHISPER_MODEL") or os.getenv("LOCAL_STT_MODEL") or "base"
-WHISPER_COMPUTE = os.getenv("WHISPER_COMPUTE") or "int8"
-LOCAL_STT_MODEL = WHISPER_MODEL
-
-
 STYLE_KEY = "writing_style"
 
 # Default writing style. The owner can overwrite it from Voice Studio, which is
@@ -595,27 +591,6 @@ async def close_http() -> None:
 
 # Groq puts the wait in the message: "…Please try again in 5.04s."
 _RETRY_IN = re.compile(r"try again in ([\d.]+)\s*s", re.I)
-
-
-async def check_llm_health() -> dict:
-    """Checks the health and availability of configured LLM endpoint."""
-    providers = chat_providers()
-    if not providers:
-        return {"status": "fail", "reason": "No LLM providers configured"}
-    primary = providers[0]
-    base = primary["base"]
-    key = primary["key"]
-    model = primary["model"]
-    try:
-        from outbound_http import get_policy_client
-        async with get_policy_client(purpose="llm", timeout=5.0) as client:
-            headers = {"Authorization": f"Bearer {key}"} if key else {}
-            r = await client.get(f"{base}/models", headers=headers)
-            if r.status_code == 200:
-                return {"status": "ok", "provider": base, "model": model}
-            return {"status": "degraded", "code": r.status_code, "detail": r.text[:100]}
-    except Exception as e:
-        return {"status": "degraded", "reason": str(e), "provider": base}
 
 
 def get_degraded_llm_reply(phone: str, message: str) -> str:
@@ -1077,17 +1052,6 @@ async def _transcribe_groq_detailed(
     if not cleaned:
         return "", "silence", f"cleaned_hallucination: {raw_text[:40]}"
     return cleaned, "valid", "ok"
-
-
-async def _transcribe_groq(
-    audio: bytes,
-    filename: str,
-    vocab: str = "",
-    language: str | None = None,
-    fallback_language: str | None = None,
-) -> str:
-    text, _, _ = await _transcribe_groq_detailed(audio, filename, vocab, language, fallback_language)
-    return text
 
 
 SARVAM_STT_URL = "https://api.sarvam.ai/speech-to-text"
@@ -1922,7 +1886,7 @@ async def _stream_chat_sentences(messages: list[dict], is_owner: bool = False,
 
                         # Standard sentence boundary detection: . ? ! । \n
                         # Attach any immediately following emoji to this chunk, splitting only when the next word begins
-                        m_sent = re.search(r"([.?!।\n]+[\s\U00010000-\U0010ffff\u2600-\u27bf\ufe0f]*)\s*([A-Za-z0-9\u0900-\u097F]+)", buffer)
+                        m_sent = re.search(r"(?<![.?!।\n])([.?!।\n][.?!।\s\U00010000-\U0010ffff\u2600-\u27bf\ufe0f]*)([A-Za-z0-9\u0900-\u097F]+)", buffer)
                         if m_sent and m_sent.start(1) > 0:
                             split_pos = m_sent.start(2)
                             prefix = buffer[:split_pos].strip()

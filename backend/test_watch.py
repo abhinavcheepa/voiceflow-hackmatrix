@@ -8,8 +8,6 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 import db
-import main
-import push
 import recover
 import watch
 import whatsapp

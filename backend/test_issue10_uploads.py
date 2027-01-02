@@ -3,14 +3,12 @@ and Caddy/Docker owner verification.
 """
 
 import io
-import asyncio
 import pytest
 from fastapi import HTTPException
 from starlette.testclient import TestClient
 from unittest.mock import patch, MagicMock
 
 import assistant_auth
-import main
 from main import app
 import upload_security
 import whatsapp

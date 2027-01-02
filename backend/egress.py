@@ -1,15 +1,10 @@
-"""Outgoing connections go only to the services this app uses. A broken or planted library cannot send data elsewhere.
+"""Outgoing connections go only to the services this app uses. A broken or planted library cannot send data elsewhere."""
 
-The pages a shop asks its agent to read can be anywhere: site_fetch checks those itself, inside anywhere().
-"""
-
-import contextlib
 import ipaddress
 import logging
 import os
 import socket
 from collections import Counter
-from contextvars import ContextVar
 from urllib.parse import urlsplit
 
 log = logging.getLogger("voiceflow.egress")
@@ -23,17 +18,7 @@ KNOWN = (
     "huggingface.co", "hf.co", "github.com", "githubusercontent.com", "pytorch.org", "storage.googleapis.com",  # model files
 )
 refused: Counter = Counter()  # host -> times, since the last restart
-_open: ContextVar[bool] = ContextVar("egress_open", default=False)
 _lookup = socket.getaddrinfo
-
-
-@contextlib.contextmanager
-def anywhere():
-    token = _open.set(True)
-    try:
-        yield
-    finally:
-        _open.reset(token)
 
 
 def _from_settings() -> set[str]:
@@ -54,7 +39,7 @@ def allowed(host) -> bool:
 
 
 def _checked(host, *args, **kwargs):
-    if not _open.get() and not allowed(host):
+    if not allowed(host):
         refused[str(host)] += 1
         log.error("outgoing connection refused: %s (add it to EGRESS_ALLOW if it is wanted)", host)
         raise socket.gaierror(socket.EAI_NONAME, "this host is not on the list of allowed services")

@@ -19,6 +19,8 @@ import secrets
 import time
 from typing import Optional, Tuple, Dict, List, Any
 
+import webcall_gate
+
 log = logging.getLogger("voiceflow.assistant.auth")
 
 MIN_PIN_LENGTH = 8
@@ -46,31 +48,6 @@ KNOWN_DEFAULTS = {
 }
 
 GENERIC_ERROR_MESSAGE = "Invalid credentials or too many failed attempts."
-
-
-def mask_ip(ip: Optional[str]) -> str:
-    """Mask IP for logs to protect user privacy (e.g. 192.168.***.***)."""
-    if not ip:
-        return "unknown"
-    if "." in ip:
-        parts = ip.split(".")
-        if len(parts) == 4:
-            return f"{parts[0]}.{parts[1]}.***.***"
-    if ":" in ip:
-        parts = ip.split(":")
-        if len(parts) >= 2:
-            return f"{parts[0]}:***:***:{parts[-1]}"
-    return ip[:3] + "***"
-
-
-def mask_identifier(ident: Optional[str]) -> str:
-    """Mask client identity (e.g. phone number) for logs."""
-    if not ident:
-        return "unknown"
-    ident = ident.strip()
-    if len(ident) <= 6:
-        return "****"
-    return ident[:2] + "****" + ident[-4:]
 
 
 def verify_pin_constant_time(candidate: Optional[str], configured: Optional[str]) -> bool:
@@ -127,10 +104,6 @@ class AssistantAuthManager:
             return None
         return raw
 
-    def is_pin_configured(self) -> bool:
-        """Return True only if a valid, secure ASSISTANT_PIN is configured."""
-        return self.get_configured_pin() is not None
-
     def check_startup(self) -> bool:
         """Perform startup security check on ASSISTANT_PIN and log appropriate warnings."""
         raw = os.getenv("ASSISTANT_PIN", "").strip()
@@ -169,7 +142,7 @@ class AssistantAuthManager:
             until, count = self._ip_lockouts[ip]
             if now < until:
                 retry_after = max(1, int(until - now + 0.99))
-                log.warning("Assistant PIN auth rejected: IP %s is locked out (%ds remaining)", mask_ip(ip), retry_after)
+                log.warning("Assistant PIN auth rejected: IP %s is locked out (%ds remaining)", webcall_gate.mask_ip(ip), retry_after)
                 return False, None, retry_after, GENERIC_ERROR_MESSAGE
             else:
                 del self._ip_lockouts[ip]
@@ -206,7 +179,7 @@ class AssistantAuthManager:
                 retry_after = int(lockout_duration)
                 log.warning(
                     "Assistant PIN auth locked out for IP %s for %ds (attempt %d)",
-                    mask_ip(ip),
+                    webcall_gate.mask_ip(ip),
                     lockout_duration,
                     fail_count,
                 )
@@ -214,7 +187,7 @@ class AssistantAuthManager:
                 retry_after = min(2 ** (fail_count - 1), 10)
                 log.warning(
                     "Assistant PIN auth failed for IP %s (attempt %d/%d)",
-                    mask_ip(ip),
+                    webcall_gate.mask_ip(ip),
                     fail_count,
                     MAX_FAILURES_BEFORE_LOCKOUT,
                 )
@@ -232,7 +205,7 @@ class AssistantAuthManager:
             "expires_at": now + SESSION_TTL_SECONDS,
             "ip": ip,
         }
-        log.info("Assistant PIN verified successfully for IP %s; issued session token", mask_ip(ip))
+        log.info("Assistant PIN verified successfully for IP %s; issued session token", webcall_gate.mask_ip(ip))
         return True, session_token, 0, ""
 
     def issue_session_token(self, ip: str = "127.0.0.1") -> str:

@@ -123,7 +123,7 @@ def test_voice_reply_and_placeholders_not_training_text(prov_db):
     # Bot sends a voice reply storing spoken text under kind='voice'
     db.add_message(phone, "us", "voice", "Aapka order kal aayega", at=now.isoformat(), wa_id="wamid.voice.1", origin="ai")
     # Bridge history stores voice note with body='Voice note' and type='audio'
-    db.import_whatsapp_history([{
+    db.import_whatsapp_history_detailed([{
         "from": phone,
         "name": "VoiceUser",
         "messages": [

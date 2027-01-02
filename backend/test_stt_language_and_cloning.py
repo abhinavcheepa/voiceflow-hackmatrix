@@ -1,7 +1,6 @@
 """Tests for STT language constraint, doctor --cloning, WhatsApp web mode failure,
 and WhatsApp trace logging.
 """
-import io
 import os
 import sys
 import logging
@@ -225,8 +224,8 @@ async def test_hindi_audio_after_english_misdetection_still_sends_no_forced_en(m
     assert stt_calls[0]["language"] is None, f"Expected language=None (auto), got {stt_calls[0]['language']}"
 
 
-def test_language_refusal_and_fallback_texts():
-    """Refusal and fallback messages adapt to caller's language and script."""
+def test_fallback_texts_follow_the_callers_language():
+    """Fallback messages adapt to caller's language and script."""
     import webcall
 
     # 1. Hindi with Devanagari script query -> Devanagari Hindi text
@@ -234,25 +233,13 @@ def test_language_refusal_and_fallback_texts():
     assert "परेशानी" in hi_dev_fallback
     assert "कोशिश करें" in hi_dev_fallback
 
-    hi_dev_refusal = webcall.get_refusal_text("Hindi", heard="दांत का चार्ज क्या है?")
-    assert "माफ़ कीजिए" in hi_dev_refusal
-    assert "पुष्टि" in hi_dev_refusal
-
     # 2. Hinglish (Latin script) -> Latin script Hinglish
     hinglish_fallback = webcall.get_fallback_text("Hinglish", heard="Appointment chahiye tha")
     assert "takleef" in hinglish_fallback or "try karein" in hinglish_fallback
 
-    hinglish_refusal = webcall.get_refusal_text("Hinglish", heard="Kya discount chal raha hai")
-    assert "Maaf kijiye" in hinglish_refusal
-    assert "confirm" in hinglish_refusal
-
     # 3. English query -> English text
     en_fallback = webcall.get_fallback_text("English", heard="Hello, can I speak to the doctor?")
     assert "difficulties" in en_fallback or "try again" in en_fallback
-
-    en_refusal = webcall.get_refusal_text("English", heard="What is the discount rate?")
-    assert "apologize" in en_refusal
-    assert "confirm" in en_refusal
 
 
 @pytest.mark.anyio

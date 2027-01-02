@@ -96,7 +96,6 @@ import webcall_gate  # noqa: E402
 import upload_security  # noqa: E402
 import whatsapp  # noqa: E402
 import whatsapp_web  # noqa: E402
-import adaptive  # noqa: E402
 import admin_link  # noqa: E402
 import api_keys  # noqa: E402
 import secrets_store  # noqa: E402
@@ -209,66 +208,68 @@ app.add_middleware(
 
 
 ShopId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{0,64}$")]  # becomes part of the login cookie
+Short = Annotated[str, Field(max_length=254)]  # strangers fill these in: 30,000 letters as an email froze the site for seconds
+Token = Annotated[str, Field(max_length=8000)]
 
 
 class LoginRequest(BaseModel):
-    token: str = ""
-    identifier: str = ""      # email OR username
-    username: str = ""        # legacy
-    password: str = ""
-    passphrase: str = ""      # legacy
-    tenant_id: str = "default"
-    code: str = ""            # two-step login
+    token: Short = ""
+    identifier: Short = ""      # email OR username
+    username: Short = ""        # legacy
+    password: Short = ""
+    passphrase: Short = ""      # legacy
+    tenant_id: Short = "default"
+    code: Short = ""            # two-step login
 
 
 class SignupRequest(BaseModel):
-    email: str = ""
-    username: str = ""
-    password: str = ""
+    email: Short = ""
+    username: Short = ""
+    password: Short = ""
 
 
 class VerifyOtpRequest(BaseModel):
-    email: str = ""
-    code: str = ""
+    email: Short = ""
+    code: Short = ""
 
 
 class ResendOtpRequest(BaseModel):
-    email: str = ""
+    email: Short = ""
 
 
 class ForgotRequest(BaseModel):
-    identifier: str = ""      # email OR username
+    identifier: Short = ""      # email OR username
 
 
 class ResetRequest(ForgotRequest):
-    code: str = ""
-    password: str = ""
+    code: Short = ""
+    password: Short = ""
 
 
 class PairRequest(BaseModel):
-    phone: str = ""
+    phone: Short = ""
 
 
 class GoogleLoginRequest(BaseModel):
-    credential: str = ""
-    tenant_id: str = "default"
-    code: str = ""
+    credential: Token = ""
+    tenant_id: Short = "default"
+    code: Short = ""
 
 
 class CustomerLoginRequest(BaseModel):
-    credential: str = ""
-    phone: str = ""
+    credential: Token = ""
+    phone: Short = ""
     tenant_id: ShopId = "default"
 
 
 class PasswordCheck(BaseModel):
-    password: str = ""
-    code: str = ""
+    password: Short = ""
+    code: Short = ""
 
 
 class PasswordChange(BaseModel):
-    current: str = ""
-    new: str = ""
+    current: Short = ""
+    new: Short = ""
 
 
 class BulkAction(BaseModel):
@@ -307,8 +308,8 @@ class PaymentCheck(BaseModel):
 
 
 class BootstrapRequest(BaseModel):
-    username: str = ""
-    passphrase: str
+    username: Short = ""
+    passphrase: Short
     tenant_id: ShopId = "default"
 
 
@@ -316,6 +317,12 @@ def _owner_only() -> None:
     """For what every business shares. 403, not 401: a 401 would sign the dashboard out."""
     if db.current_tenant() != "default":
         raise HTTPException(403, "Owner only")
+
+
+def _needs_credits() -> None:
+    """For what runs on the owner's paid services."""
+    if not db.has_credits(db.current_tenant()):
+        raise HTTPException(429, NO_CREDITS)
 
 
 def _admin_panel_only(request: Request) -> None:
@@ -398,9 +405,9 @@ def _second_step(tenant: str, code: str, request: Request) -> None:
     if not code.strip():
         raise HTTPException(403, detail=asking)
     key = f"code:{tenant}"  # per account: many addresses must not get many guesses
-    wait = auth.check_login_rate_limit(key)
+    wait = auth.take_login_try(key)
     if wait is None and not auth.code_fits(tenant, code):
-        wait = auth.record_login_failure(key)
+        wait = auth.check_login_rate_limit(key)
         db.record_usage_event(tenant, "account", "Login nahi hua: galat code", 0, _device(request))
         if wait is None:
             raise HTTPException(403, detail={**asking, "message": "Ye code galat hai ya purana ho gaya. Naya code daalein."})
@@ -412,14 +419,15 @@ def _second_step(tenant: str, code: str, request: Request) -> None:
 @app.post("/api/auth/login")
 def auth_login(payload: LoginRequest, request: Request, response: Response) -> dict:
     rl_key = auth.login_rate_limit_key(request, "users")
-    retry_after = auth.check_login_rate_limit(rl_key)
+    identifier = (payload.identifier or payload.username or "").strip()
+    one_key = f"{rl_key}:{identifier.lower()}"  # a whole class behind one address may log in at the same moment
+    retry_after = auth.check_login_rate_limit(rl_key) or auth.take_login_try(one_key)
     if retry_after is not None:
         raise HTTPException(
             429, "Bahut baar galat koshish. Thodi der baad try karein.",
             headers={"Retry-After": str(retry_after)},
         )
 
-    identifier = (payload.identifier or payload.username or "").strip()
     password = (payload.password or payload.passphrase or "").strip()
     user = db.get_user_by_login(identifier) if identifier else None
     valid = auth.verify_passphrase(password, user["password_hash"] if user else auth.NOBODY) and bool(user)
@@ -437,6 +445,7 @@ def auth_login(payload: LoginRequest, request: Request, response: Response) -> d
         raise HTTPException(401, detail={"field": "both", "message": "Email/username ya password galat hai"})
 
     auth.clear_login_failures(rl_key)
+    auth.clear_login_failures(one_key)
     if not user.get("verified", 1):
         # Phase 3: email not confirmed yet — send them back to the OTP screen.
         raise HTTPException(403, detail={"field": "both", "message": "Pehle apni email verify karein.", "needsVerification": True, "email": user["email"]})
@@ -548,10 +557,9 @@ def auth_verify_otp(payload: VerifyOtpRequest, request: Request, response: Respo
     if rec["expires_at"] < int(time.time()):
         db.delete_email_otp(email)
         raise HTTPException(400, detail={"field": "code", "message": "Code expire ho gaya. Naya bhejein."})
-    if rec["attempts"] >= 5:
+    if db.bump_email_otp_attempt(email) > 5:  # counted before it is checked: many sent at once get no extra tries
         raise HTTPException(429, detail={"field": "code", "message": "Bahut galat koshish. Naya code bhejein."})
     if not auth.verify_passphrase(code, rec["code_hash"]):
-        db.bump_email_otp_attempt(email)
         auth.record_login_failure(rl_key)
         raise HTTPException(400, detail={"field": "code", "message": "Galat code"})
 
@@ -645,8 +653,9 @@ def auth_reset(payload: ResetRequest, request: Request) -> dict:
     db.mark_user_verified_by_email(user["email"])  # the code came from that mailbox
     db.record_usage_event(tenant, "account", "Email ke code se naya password banaya", 0, _device(request))
     _log_out(tenant, request)
-    for tries in ("users", "reset"):  # the wrong passwords typed before this must not block the login now
-        auth.clear_login_failures(auth.login_rate_limit_key(request, tries))
+    here = auth.login_rate_limit_key(request, "users")
+    for key in (here, auth.login_rate_limit_key(request, "reset"), *(f"{here}:{user[n].lower()}" for n in ("email", "username"))):
+        auth.clear_login_failures(key)  # the wrong passwords typed before this must not block the login now
     return {"ok": True}
 
 
@@ -802,9 +811,9 @@ def _own_password(tenant: str, password: str) -> None:
     if not user:
         return  # the main owner who signs in with Google has none
     key = f"password:{tenant}"
-    wait = auth.check_login_rate_limit(key)
+    wait = auth.take_login_try(key)
     if wait is None and not auth.verify_passphrase(password.strip(), user["password_hash"]):
-        wait = auth.record_login_failure(key)
+        wait = auth.check_login_rate_limit(key)
         if wait is None:  # 403, not 401: a 401 would sign the dashboard out
             raise HTTPException(403, detail={"field": "password", "message": "Password galat hai"})
     if wait is not None:
@@ -1681,7 +1690,7 @@ def _normalize_e164(raw: str) -> str:
     return cleaned
 
 
-@app.post("/api/calls/outbound")
+@app.post("/api/calls/outbound", dependencies=[Depends(_needs_credits)])
 async def outbound(number: str = Body(..., embed=True)) -> dict:
     cleaned = _normalize_e164(number)
     if opt_out.is_number_opted_out(cleaned, channel="voice"):
@@ -1752,7 +1761,7 @@ def _verify_bridge_token(token: str | None) -> None:
         if not is_prod and os.getenv("ALLOW_UNSIGNED_WEBHOOKS", "").lower() in ("true", "1", "yes"):
             return
         raise HTTPException(401, "BRIDGE_SECRET / WA_BRIDGE_TOKEN is unset (fail closed)")
-    if not token or not hmac.compare_digest(token, bridge_secret):
+    if not token or not hmac.compare_digest(token.encode(), bridge_secret.encode()):
         raise HTTPException(401, "bad or missing bridge token")
 
 
@@ -2237,7 +2246,7 @@ async def _maybe_deep_sync_contact(phone: str, limit: int = 40) -> dict:
     return {"synced": True, "messages": count}
 
 
-@app.post("/api/whatsapp/styles/{phone}/refresh")
+@app.post("/api/whatsapp/styles/{phone}/refresh", dependencies=[Depends(_needs_credits)])
 async def refresh_whatsapp_contact_style(
     phone: str,
     tenant_id: str = Depends(auth.require_principal),
@@ -2290,7 +2299,7 @@ def approve_whatsapp_contact_style(
     return {"ok": True, "profile": saved}
 
 
-@app.post("/api/whatsapp/styles/{phone}/preview")
+@app.post("/api/whatsapp/styles/{phone}/preview", dependencies=[Depends(_needs_credits)])
 async def preview_whatsapp_contact_style(
     phone: str,
     payload: dict = Body(...),
@@ -2619,7 +2628,7 @@ async def voices_languages(tenant: str = Depends(auth.require_principal)) -> dic
     return await indicvoice_client.get_languages(tenant_id=tenant)
 
 
-@app.post("/api/voice/preview")
+@app.post("/api/voice/preview", dependencies=[Depends(_needs_credits)])
 async def voice_preview(
     text: str = Body(...),
     voice_id: str = Body(None),
@@ -2634,9 +2643,8 @@ async def voice_preview(
             raise HTTPException(400, f"Unknown TTS provider: {provider!r}")
         if not is_provider_configured(entry):
             raise HTTPException(400, f"TTS provider {chosen_provider!r} is not configured")
-    tenant = db.current_tenant()
-    if not db.has_credits(tenant):
-        raise HTTPException(429, NO_CREDITS)
+    if len(text) > 3000:  # about four minutes of speech, and the owner pays for each letter
+        raise HTTPException(400, "Ek baar mein 3,000 akshar tak likhein.")
     try:
         audio = await voice.synthesize(text, language, as_voice=voice_id, provider=chosen_provider)
     except indicvoice_client.IndicVoiceConsentError as err:
@@ -2645,7 +2653,7 @@ async def voice_preview(
         raise HTTPException(503, "Awaaz time par nahi bani, internet kamzor ho sakta hai. Thodi der baad dobara dabayein.") from e
     except RuntimeError as e:
         raise HTTPException(503, str(e))
-    db.record_usage_event(tenant, "voice", "Awaaz banayi", math.ceil(len(text) / 300))
+    db.record_usage_event(db.current_tenant(), "voice", "Awaaz banayi", math.ceil(len(text) / 300))
     return Response(content=audio, media_type=voice.OUTPUT_MIME)
 
 
@@ -3327,6 +3335,8 @@ def eval_create(
         raise HTTPException(400, "mode must be 'script' or 'simulate'")
     if mode == "script" and not turns.strip():
         raise HTTPException(400, "A script test needs at least one caller line")
+    if len(turns.splitlines()) > 20:  # each line is an answer from a paid model
+        raise HTTPException(400, "A script test can have up to 20 caller lines")
     if mode == "simulate" and not persona.strip():
         raise HTTPException(400, "A simulation needs a caller persona")
     if not name.strip() or not rubric.strip():
@@ -3337,7 +3347,7 @@ def eval_create(
     return {"id": case_id}
 
 
-@app.post("/api/evals/{case_id}/run")
+@app.post("/api/evals/{case_id}/run", dependencies=[Depends(_needs_credits)])
 async def eval_run(case_id: int) -> dict:
     import evals
 
@@ -3467,12 +3477,7 @@ async def web_call(ws: WebSocket) -> None:
     # The whole call runs in the owner's OWN business DB (physical isolation): the
     # dashboard login's tenant, so one business never reaches another's data.
     tenant_tok = db.set_active_tenant(tenant)
-    tenant_db_tok = None
-    if tenant != "default":
-        try:
-            tenant_db_tok = db.set_active_db_path(db.tenant_db_path(tenant))
-        except Exception:
-            tenant_db_tok = None
+    tenant_db_tok = db.set_active_db_path(db.tenant_db_path(tenant)) if tenant != "default" else None
 
     def _reset_tenant() -> None:
         if tenant_db_tok is not None:
@@ -3890,7 +3895,7 @@ OUTCOME_BY_REASON = {
 @app.post("/api/vapi/webhook")
 async def webhook(request: Request, x_vapi_secret: str | None = Header(default=None)) -> dict:
     import hmac
-    if not vapi.WEBHOOK_SECRET or not x_vapi_secret or not hmac.compare_digest(x_vapi_secret, vapi.WEBHOOK_SECRET):
+    if not vapi.WEBHOOK_SECRET or not x_vapi_secret or not hmac.compare_digest(x_vapi_secret.encode(), vapi.WEBHOOK_SECRET.encode()):
         raise HTTPException(401, "bad or missing webhook secret")
 
     msg = (await request.json()).get("message", {})

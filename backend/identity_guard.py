@@ -297,15 +297,12 @@ def sanitize_model_output(
 
     if is_biz_set:
         target_role = f"{b_name} की"
-        target_role_hing = f"{b_name} ki"
         target_role_en = f"for {b_name}"
     elif is_owner_set:
         target_role = f"{o_name_hi} जी की"
-        target_role_hing = f"{o_name} ji ki"
         target_role_en = f"for {o_name}"
     else:
         target_role = "इस बिज़नेस की"
-        target_role_hing = "is business ki"
         target_role_en = "for this business"
 
     # Normalize phonetic Devanagari corruptions of owner name

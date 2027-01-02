@@ -1,4 +1,3 @@
-import os
 import hmac
 import pytest
 from starlette.testclient import TestClient

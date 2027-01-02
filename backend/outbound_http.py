@@ -1,7 +1,7 @@
 import os
 import logging
 import urllib.parse
-from typing import Any, Optional
+from typing import Optional
 import httpx
 
 log = logging.getLogger("voiceflow.outbound_http")
@@ -11,8 +11,6 @@ ALLOW_EXTERNAL_STT = os.getenv("ALLOW_EXTERNAL_STT", "false").lower() in ("true"
 ALLOW_EXTERNAL_LLM = os.getenv("ALLOW_EXTERNAL_LLM", "false").lower() in ("true", "1", "yes")
 ALLOW_EXTERNAL_TTS = os.getenv("ALLOW_EXTERNAL_TTS", "false").lower() in ("true", "1", "yes")
 ALLOW_EXTERNAL_TELEPHONY = os.getenv("ALLOW_EXTERNAL_TELEPHONY", "false").lower() in ("true", "1", "yes")
-ALLOW_EXTERNAL_WEB_CRAWL = os.getenv("ALLOW_EXTERNAL_WEB_CRAWL", "false").lower() in ("true", "1", "yes")
-
 LOCAL_ALLOWED_HOSTS = {
     "localhost",
     "127.0.0.1",
@@ -34,11 +32,6 @@ LOCAL_ALLOWED_HOSTS = {
 
 def check_outbound_url_policy(url: str, purpose: str = "general") -> None:
     """Validates that destination URL conforms to outbound policy switches."""
-    if purpose == "crawl":
-        if not ALLOW_EXTERNAL_WEB_CRAWL:
-            raise RuntimeError("Website crawling blocked by policy (ALLOW_EXTERNAL_WEB_CRAWL=false).")
-        return  # site_fetch validates and pins the destination before connecting.
-
     parsed = urllib.parse.urlparse(url)
     host = (parsed.hostname or "").lower()
 

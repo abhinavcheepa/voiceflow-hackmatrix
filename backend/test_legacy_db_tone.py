@@ -7,7 +7,6 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
 import httpx
-import pytest
 from fastapi.testclient import TestClient
 
 import auth

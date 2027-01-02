@@ -125,7 +125,7 @@ def test_one_agent_at_a_time_answers(shop):
 
 def test_shop_gives_its_number_and_only_the_owner_hands_out_bought_ones(shop, client):
     def call(who, method, path, **body):
-        token, _ = auth.issue_session_token(who)
+        token = auth.issue_session(who)[0]
         return client.request(method, path, json=body or None, headers={"Authorization": f"Bearer {token}"})
 
     assert call(shop, "GET", "/api/phone/line").json() == {"ownNumber": OWN, "number": BOUGHT}

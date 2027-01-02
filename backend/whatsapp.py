@@ -22,7 +22,6 @@ import brain
 import db
 import load
 import events
-import kb
 import voice
 import whatsapp_web
 
@@ -105,7 +104,7 @@ def _headers() -> dict:
 def verify(mode: str, token: str, challenge: str) -> str:
     """Meta's one-time webhook handshake. Must echo the challenge verbatim."""
     import hmac
-    if mode == "subscribe" and token and VERIFY_TOKEN and hmac.compare_digest(token, VERIFY_TOKEN):
+    if mode == "subscribe" and token and VERIFY_TOKEN and hmac.compare_digest(token.encode(), VERIFY_TOKEN.encode()):
         return challenge
     raise PermissionError("verify token mismatch")
 
@@ -131,7 +130,7 @@ def verify_signature(raw_body: bytes, signature_header: str | None) -> bool:
     import hashlib
     import hmac
     expected = hmac.new(app_secret.encode(), raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(signature_header[7:], expected)
+    return hmac.compare_digest(signature_header[7:].encode(), expected.encode())
 
 
 # --- outbound -----------------------------------------------------------

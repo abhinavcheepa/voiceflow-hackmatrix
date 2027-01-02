@@ -8,12 +8,10 @@ Covers:
 5. Mutation checks: verifying forbidden vendor tokens NEVER leak to the caller.
 """
 
-from unittest.mock import AsyncMock, patch
 import pytest
 
 import brain
 import identity_guard
-import webcall
 
 
 def test_identity_block_contains_all_rules():

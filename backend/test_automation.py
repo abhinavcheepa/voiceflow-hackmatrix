@@ -2,7 +2,6 @@ import pytest
 import os
 import json
 import sqlite3
-import asyncio
 from unittest.mock import AsyncMock, patch
 import db
 import automation

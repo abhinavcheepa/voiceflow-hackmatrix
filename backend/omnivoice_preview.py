@@ -142,9 +142,6 @@ def _check_challenge_rate_limit(request: Request, tenant: str) -> None:
         _CHALLENGE_RATE[key] = recent
 
 
-def reset_challenge_rate_limits() -> None:
-    with _lock:
-        _CHALLENGE_RATE.clear()
 _DIGIT_WORDS_EN = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine")
 _DIGIT_WORDS_HI = ("शून्य", "एक", "दो", "तीन", "चार", "पांच", "छह", "सात", "आठ", "नौ")
 

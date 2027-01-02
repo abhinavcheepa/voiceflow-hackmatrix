@@ -27,6 +27,7 @@ PAGES_PER_MINUTE = 4 * PER_MINUTE  # pages, pictures and scripts of the website
 ALL_PER_MINUTE = 20_000  # from everybody together; above it, or
 MAX_BUSY = 300           # with this many requests at work at once, only people who are logged in are served
 MAX_BODY = 40 * 1024 * 1024  # the voice samples for a clone are the biggest upload, 30 MB
+MAX_TEXT = 2 * 1024 * 1024  # anything that is not a file: reading 40 MB of text takes more memory than the server has
 SLOW_MS = 1000
 
 # Lists and pages only. Login answers must stay uncompressed (BREACH), streams and audio must not be buffered.
@@ -150,9 +151,10 @@ class RequestGuard:
                 return await refuse(429, "Ek hi jagah se bheed", "Bahut zyada requests. Ek minute baad try karein.", 60)
             if (_count("everybody") > ALL_PER_MINUTE or _busy >= MAX_BUSY) and not auth.signed_jti(visitor.cookies.get(auth.SESSION_COOKIE_NAME)):
                 return await refuse(503, "Sab jagah se bheed", "Abhi bahut bheed hai. Ek minute baad try karein.", 60)
-            if int(visitor.headers.get("content-length") or 0) > MAX_BODY:
+            most = MAX_BODY if visitor.headers.get("content-type", "").lower().startswith("multipart/") else MAX_TEXT
+            if int(visitor.headers.get("content-length") or 0) > most:
                 return await refuse(413, "Bahut badi file", "File bahut badi hai.")
-            receive = _at_most(receive)
+            receive = _at_most(receive, most)
 
         app = self.gzip if scope["method"] == "GET" and GZIP.fullmatch(path) else self.app
         counts = path != "/api/events"  # open for as long as the page is
@@ -163,7 +165,7 @@ class RequestGuard:
             _busy -= counts
 
 
-def _at_most(receive):
+def _at_most(receive, most):
     """The size again while the body arrives: a sender can leave the length out."""
     size = 0
 
@@ -171,7 +173,7 @@ def _at_most(receive):
         nonlocal size
         message = await receive()
         size += len(message.get("body", b""))
-        return message if size <= MAX_BODY else {"type": "http.disconnect"}
+        return message if size <= most else {"type": "http.disconnect"}
 
     return counted
 

@@ -3,7 +3,6 @@ import pytest
 from unittest.mock import AsyncMock, patch
 
 import db
-import brain
 import whatsapp
 
 

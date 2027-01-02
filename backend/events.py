@@ -59,7 +59,7 @@ def verify_and_consume_ticket(ticket: str | None) -> str | None:
     _cleanup_tickets()
     matched_key = None
     for active_ticket in list(_tickets.keys()):
-        if hmac.compare_digest(active_ticket, ticket):
+        if hmac.compare_digest(active_ticket.encode(), ticket.encode()):
             matched_key = active_ticket
             break
     if matched_key:
