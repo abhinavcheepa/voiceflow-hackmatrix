@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<!-- A pretend WhatsApp Web for test_pretend_whatsapp.test.js: just enough of the real page's inside for whatsapp-web.js
+     to link, receive, send and log out. Made-up people only. Nothing here talks to the internet. -->
+<meta charset="utf-8" /><title>Pretend WhatsApp</title>
+<div id="app"></div>
+<script>
+  const ME = "910000000001", CUSTOMER = "910000000002", FRIEND_LID = "123450000000003", FRIEND = "910000000003";
+  const linked = () => localStorage.getItem("linked") === "yes";
+  const emitter = (o = {}) => Object.assign(o, { handlers: {}, on(names, f) { for (const n of names.split(" ")) (this.handlers[n] ||= []).push(f); }, off() {}, once(n, f) { this.on(n, f); }, emit(n, ...a) { for (const f of this.handlers[n] || []) f(...a); } });
+  // Anything the library asks for that matters to no check below: callable, readable, never a promise.
+  const anything = new Proxy(function () {}, { get: (_, k) => (k === "then" ? undefined : k === Symbol.toPrimitive ? () => "" : k === Symbol.iterator ? [][Symbol.iterator] : anything), apply: () => anything, construct: () => anything });
+  const wid = (address) => { const [user, server] = String(address?._serialized || address).split("@"); return { user, server, _serialized: `${user}@${server}`, isLid: () => server === "lid", isGroup: () => server === "g.us", isStatus: () => false, toString: () => `${user}@${server}` }; };
+  const me = wid(ME + "@c.us"), flat = (w) => ({ user: w.user, server: w.server, _serialized: w._serialized });
+
+  const messages = new Map(), chats = new Map();
+  const Msg = emitter({ get: (id) => messages.get(String(id)), getMessagesById: async (ids) => ({ messages: ids.map((i) => messages.get(i)).filter(Boolean) }) });
+  const chatOf = (w) => {
+    if (!chats.has(w._serialized)) chats.set(w._serialized, { id: w, formattedTitle: "Chat " + w.user.slice(-1), msgs: { list: [], getModelsArray() { return [...this.list]; } }, mute: { expiration: 0 }, get t() { return this.msgs.list.at(-1)?.t; }, serialize() { return { id: flat(w), formattedTitle: this.formattedTitle, t: this.t, unreadCount: 0 }; } });
+    return chats.get(w._serialized);
+  };
+  let count = 0;
+  const arrive = ({ chat, fromMe = false, type = "chat", body = "", audio, old }) => {
+    const key = { fromMe, remote: chat, id: "M" + ++count + (old ? "OLD" : ""), _serialized: `${fromMe}_${chat._serialized}_M${count}${old ? "OLD" : ""}` };
+    const m = emitter({ id: key, type, body, t: Math.floor(Date.now() / 1000) - (old ? 5000 : -1), isNewMsg: !old, audio, mediaData: { mediaStage: "RESOLVED" }, mimetype: "audio/ogg", filename: "voice.ogg", directPath: audio && key._serialized, size: audio?.byteLength,
+      serialize: () => ({ id: { ...key, remote: flat(chat) }, type, body, t: m.t, from: flat(fromMe ? me : chat), to: flat(fromMe ? chat : me), directPath: m.directPath, ack: 1 }) });
+    messages.set(key._serialized, m); chatOf(chat).msgs.list.push(m); Msg.emit("add", m); return m;
+  };
+
+  const Socket = emitter({ state: linked() ? "CONNECTED" : "UNPAIRED", hasSynced: false, async logout() { localStorage.clear(); } });
+  const Cmd = emitter({ refreshQR() {} });
+  const Conn = emitter({ ref: null, platform: "android", serialize: () => ({ pushname: "Pretend Shop", platform: "android" }) });
+  class MsgKey { constructor(o) { Object.assign(this, o, { _serialized: `true_${o.to}_${o.id}` }); } static async newId() { return "OUT" + ++count; } }
+  class Opaque { constructor(b) { this.b = b; this.type = b.type; } static async createFromData(b) { return new Opaque(b); } url() { return "blob:pretend"; } autorelease() {} formData() { return this.b; } }
+  const contact = (w) => ({ id: w, isContactBlocked: false, phoneNumber: w.isLid() ? wid(FRIEND + "@c.us") : undefined, serialize: () => ({ id: flat(w), type: "in" }) });
+  const modules = {
+    WAWebSocketModel: { Socket }, WAWebCmd: { Cmd }, WAWebConnModel: { Conn }, WAWebMsgKey: MsgKey, WAWebMediaOpaqueData: Opaque,
+    WAWebUserPrefsMeUser: { hasLoggedIn: linked, getMaybeMePnUser: () => (linked() ? me : null), getMaybeMeLidUser: () => null },
+    WAWebCollections: { Msg, Chat: emitter({ get: (w) => chats.get(String(w)), getModelsArray: () => [...chats.values()] }), Contact: { find: async (w) => contact(w), get: contact }, Blocklist: { get: () => null } },
+    WAWebWidFactory: { createWid: wid, createWidFromWidLike: wid, asUserWidOrThrow: wid },
+    WAWebFindChatAction: { findOrCreateLatestChat: async (w) => ({ chat: chatOf(w) }) },
+    WAWebQueryExistsJob: { queryWidExists: async (w) => (w.user.startsWith("91") ? { wid: flat(w) } : null) },
+    WALinkify: { findLinks: () => [], findLink: () => null },
+    WAWebChatGetters: { getIsNewsletter: () => false, getIsBroadcast: () => false },
+    WAWebContactGetters: { getIsMe: () => false, getIsUser: () => true, getIsGroup: () => false, getIsWAContact: () => true, getUserid: (c) => c.id.user, getVerifiedName: () => null, getVerifiedLevel: () => 0, getStatusMute: () => false, getName: () => "Ramesh", getShortName: () => "Ramesh", getPushname: () => "Ramesh", getIsEnterprise: () => false },
+    WAWebFrontendContactGetters: { getIsMyContact: () => true },
+    WAWebApiContact: { getAlternateUserWid: () => null, getPhoneNumber: (w) => (w.user === FRIEND_LID ? wid(FRIEND + "@c.us") : null), getCurrentLid: () => null },
+    WAWebGetEphemeralFieldsMsgActionsUtils: { getEphemeralFields: () => ({}) },
+    WAWebChatLoadMessages: { loadEarlierMsgs: async () => [] },
+    WAWebAltDeviceLinkingApi: { setPairingType() {}, async initializeAltDeviceLinking() {}, async startAltLinkingFlow() { setTimeout(link, 1500); return "ABCD1234"; } },
+    WAWebSendMsgChatAction: { addAndSendMsgToChat: (chat, m) => { const sent = arrive({ chat: chat.id, fromMe: true, type: m.type, body: m.body || "", audio: m.sound }); messages.set(m.id._serialized, sent); return [Promise.resolve(sent), Promise.resolve({ messageSendResult: "OK" })]; } },
+    WAWebDownloadManager: { downloadManager: { downloadAndMaybeDecrypt: async ({ directPath }) => messages.get(directPath).audio } },
+    WAWebMmsMediaTypes: { msgToMediaType: () => "ptt", castToV4: () => "ptt" },
+    WAWebMediaDataUtils: { shouldUseMediaCache: () => false },
+    WAWebMediaStorage: { getOrCreateMediaObject: () => ({ type: "ptt", filehash: "h", contentInfo: { waveform: new Uint8Array(4) }, consolidate() {} }) },
+    WAWebPrepRawMedia: { prepRawMedia: (opaque, o) => ({ waitForPrep: async () => { const sound = await opaque.b.arrayBuffer(); return { type: o.isPtt ? "ptt" : "audio", filehash: "h", mediaBlob: opaque, toJSON: () => ({ type: o.isPtt ? "ptt" : "audio", sound }), set() {} }; } }) },
+    WAWebMediaMmsV4Upload: { uploadMedia: async () => ({ mediaEntry: { mmsUrl: "u", directPath: "d" } }) },
+  };
+  window.require = (name) => modules[name] || anything;
+  window.Debug = { VERSION: "2.3000.1017054665" };
+
+  function link() {
+    localStorage.setItem("linked", "yes"); document.querySelector("[data-ref]")?.remove();
+    Socket.state = "CONNECTED"; Socket.hasSynced = true; Socket.emit("change:state", Socket, "CONNECTED"); Socket.emit("change:hasSynced");
+  }
+  if (linked()) Socket.hasSynced = true; else document.getElementById("app").innerHTML = '<div data-ref="pretend-qr-text"></div>';
+  arrive({ chat: wid(CUSTOMER + "@c.us"), body: "an old message", old: true });
+  // Once the library listens: a text, then a big voice note from someone WhatsApp shows only by an inner id.
+  const wait = setInterval(() => {
+    if (!Msg.handlers.add) return;
+    clearInterval(wait);
+    setTimeout(() => arrive({ chat: wid(CUSTOMER + "@c.us"), body: "Kya dukaan khuli hai? 🙏" }), 1500);
+    setTimeout(() => arrive({ chat: wid(FRIEND_LID + "@lid"), type: "ptt", audio: new Uint8Array(3_000_000).fill(7).buffer }), 2000);
+  }, 50);
+</script>

@@ -32,7 +32,7 @@ jobs:
           PUPPETEER_SKIP_DOWNLOAD: "1"
         run: |
           npm ci
-          node --test test_bridge_auth.mjs test_bridge_locks_and_auth.test.js chat_history.test.js logout.test.js test_recovery_cap.js
+          node --test test_bridge_auth.mjs test_bridge_locks_and_auth.test.js chat_history.test.js logout.test.js test_recovery_cap.js test_pretend_whatsapp.test.js
 
   backend-tests:
     runs-on: ubuntu-latest

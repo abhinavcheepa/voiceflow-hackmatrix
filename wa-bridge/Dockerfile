@@ -1,8 +1,8 @@
 # VoiceGuru WhatsApp Web Bridge Dockerfile
-FROM node:20-bookworm-slim
+FROM node:22-bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true \
+    PUPPETEER_SKIP_DOWNLOAD=true \
     CHROME_PATH=/usr/bin/chromium \
     NODE_ENV=production \
     BRIDGE_PORT=8100
@@ -17,9 +17,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Install npm dependencies
-COPY package*.json ./
-RUN npm ci --omit=dev || npm install --production
+# Install npm dependencies; our repairs to whatsapp-web.js go in right after (see PATCHES.md)
+COPY package*.json repair_library.js ./
+COPY repairs ./repairs
+RUN npm ci --omit=dev
 
 # Create persistent directories and assign permissions to non-root node user
 RUN mkdir -p /app/.session /app/.wwebjs_auth && \

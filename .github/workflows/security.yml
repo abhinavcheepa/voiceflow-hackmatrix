@@ -44,9 +44,8 @@ jobs:
         run: pipx run pip-audit -r installed.txt --no-deps --disable-pip --ignore-vuln GHSA-rr9w-vmjp-9cg9
       - name: WhatsApp bridge libraries
         if: always()
-        # shortcut: only critical ones fail the run, the rest wait for a newer whatsapp-web.js than our patched 1.34.7.
         working-directory: wa-bridge
-        run: npm audit --omit=dev --audit-level=critical
+        run: npm audit --omit=dev --audit-level=moderate
       - name: The running site
         if: always()
         run: |

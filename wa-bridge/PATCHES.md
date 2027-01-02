@@ -4,6 +4,16 @@
 - **Package**: `whatsapp-web.js`
 - **Pinned Version**: `1.34.7` (enforced as exact version without caret `^` in `wa-bridge/package.json`)
 
+## How the repairs get in
+- The repaired files are kept in `wa-bridge/repairs/`. After every `npm install` or `npm ci`, `repair_library.js` copies them over the library. Do not edit `node_modules`: change the file in `repairs/` and run `npm install`.
+- If the library has another version than `1.34.7`, the install stops with a message. Take the new version's files, put the repairs in again, then change the version in `repair_library.js`.
+- To see exactly what we changed: `npm pack whatsapp-web.js@1.34.7`, unpack it, and compare its `src` with `repairs/src`. The library is under the Apache 2.0 licence.
+
+## Newer versions of the libraries underneath
+`whatsapp-web.js` 1.34.7 asks for old versions of `puppeteer`, `unzipper`, `archiver` and `minimatch` with known security holes. `overrides` in `package.json` brings the safe ones. `puppeteer` 26 needs Node.js 22.12 or newer and has no `browser.isConnected()` any more, so our `Client.js` reads `browser.connected`.
+
+After any change of a library run `node --test test_pretend_whatsapp.test.js`. It starts the real bridge with a real Chrome in front of a pretend WhatsApp page: QR code, linking, messages, voice notes, sending, restart and logout, without an account or the internet.
+
 ---
 
 ## Patches Applied to Support Modern WhatsApp Web (2.3000.x+)
